@@ -361,7 +361,8 @@ class App {
     bool CanDeleteProbe() const noexcept {
         return !busy_ && !waiting_ && !selected_.empty() && result_.targetIdentityAvailable &&
                !result_.win32Error && !result_.timeout && !result_.canceled &&
-               RevealPathEligible(selected_);
+               RevealPathEligible(selected_) &&
+               std::any_of(result_.targetFileId.begin(), result_.targetFileId.end(), [](uint8_t b) { return b != 0; });
     }
     void UpdateButtons() {
         EnableWindow(retry_, !selected_.empty() && !busy_);

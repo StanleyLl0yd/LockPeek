@@ -796,25 +796,22 @@ DWORD CheckProbePath(const std::wstring& path) {
         if (last) return ERROR_SUCCESS;
     }
 }
-DWORD CheckProbeHandle(HANDLE handle, const std::wstring& path, const TargetIdentity& expected) {
-    if (GetFileType(handle) != FILE_TYPE_DISK) return ERROR_NOT_SUPPORTED;
-    FILE_ATTRIBUTE_TAG_INFO attributes{};
-    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &attributes, sizeof(attributes)))
-        return GetLastError();
-    if (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
-        return ERROR_NOT_SUPPORTED;
-    FILE_ID_INFO identity{};
-    if (!FileIdentity(handle, identity)) return GetLastError();
-    if (IdentityValue(identity) != expected) return ERROR_FILE_INVALID;
-    // Also refuse paths resolving through a different normalized namespace.
-    const auto finalPath = NormalizePath(FinalPath(handle));
-    if (finalPath.empty() || !SamePath(path, finalPath)) return ERROR_NOT_SUPPORTED;
-    return ERROR_SUCCESS;
-}
 WireDeleteProbe ValidationFailure(DWORD error) noexcept {
-    if (error == ERROR_FILE_INVALID) return ProbeReply(DeleteProbeStatus::Changed, error);
     if (error == ERROR_NOT_SUPPORTED) return ProbeReply(DeleteProbeStatus::Unsupported, error);
     return PreflightError(error);
+}
+WireDeleteProbe CheckProbeHandle(HANDLE handle, const TargetIdentity& expected) {
+    if (GetFileType(handle) != FILE_TYPE_DISK) return ValidationFailure(ERROR_NOT_SUPPORTED);
+    FILE_ATTRIBUTE_TAG_INFO attributes{};
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &attributes, sizeof(attributes)))
+        return ValidationFailure(GetLastError());
+    if (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+        return ValidationFailure(ERROR_NOT_SUPPORTED);
+    FILE_ID_INFO identity{};
+    if (!FileIdentity(handle, identity)) return ValidationFailure(GetLastError());
+    if (IdentityValue(identity) != expected)
+        return ProbeReply(DeleteProbeStatus::Changed, ERROR_FILE_INVALID);
+    return ProbeReply(DeleteProbeStatus::Opened, ERROR_SUCCESS, expected);
 }
 WireDeleteProbe ProbeDeleteAccess(const std::wstring& path, const TargetIdentity& expected) {
     // This worker never enables SeDebugPrivilege (or any other privilege).
@@ -823,8 +820,12 @@ WireDeleteProbe ProbeDeleteAccess(const std::wstring& path, const TargetIdentity
     Handle pinned(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
                               nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (!pinned.valid()) return PreflightError(GetLastError());
-    error = CheckProbeHandle(pinned.get(), path, expected);
-    if (error) return ValidationFailure(error);
+    const auto pinnedCheck = CheckProbeHandle(pinned.get(), expected);
+    if (pinnedCheck.error) return pinnedCheck;
+    // Resolve the attribute-only pinned handle, never the transient DELETE
+    // handle, to avoid a potentially slow name query during DELETE sharing.
+    const auto finalPath = NormalizePath(FinalPath(pinned.get()));
+    if (finalPath.empty() || !SamePath(path, finalPath)) return ValidationFailure(ERROR_NOT_SUPPORTED);
     error = CheckProbePath(path);
     if (error) return ValidationFailure(error);
     Handle probe(CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES, kAllFileShares,
@@ -837,9 +838,9 @@ WireDeleteProbe ProbeDeleteAccess(const std::wstring& path, const TargetIdentity
         if (MissingPath(error)) return ProbeReply(DeleteProbeStatus::Missing, error);
         return ProbeReply(DeleteProbeStatus::OpenFailed, error ? error : ERROR_GEN_FAILURE);
     }
-    error = CheckProbeHandle(probe.get(), path, expected);
+    const auto verified = CheckProbeHandle(probe.get(), expected);
     probe.reset(); // Release DELETE access before any further path checks or reply.
-    if (error) return ValidationFailure(error);
+    if (verified.error) return verified;
     error = CheckProbePath(path);
     if (error) return ValidationFailure(error);
     return ProbeReply(DeleteProbeStatus::Opened, ERROR_SUCCESS, expected);
@@ -997,7 +998,8 @@ void PopulateProcessNames(ScanResult& result) {
 
 namespace {
 template<class Wire>
-ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG* cancel, Wire& wire) {
+ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG* cancel, Wire& wire,
+                              DWORD deadlineMs, bool exactReply) {
     ScanResult result{};
     if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
         result.canceled = true;
@@ -1070,7 +1072,7 @@ ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG
         if (wait == WAIT_OBJECT_0) break;
         if (wait == WAIT_FAILED) { result.win32Error = GetLastError(); break; }
         if ((cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) ||
-            GetTickCount64() - started >= kScanDeadlineMs) {
+            GetTickCount64() - started >= deadlineMs) {
             result.canceled = cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0);
             result.timeout = !result.canceled;
             result.partial = true;
@@ -1091,9 +1093,12 @@ ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG
     if (!GetExitCodeProcess(process.get(), &code) || code != 0) {
         result.win32Error = ERROR_GEN_FAILURE; result.partial = true; return result;
     }
+    if (exactReply && cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
+        result.canceled = true; result.partial = true; return result;
+    }
     DWORD available = 0;
-    if (!PeekNamedPipe(read.get(), nullptr, 0, nullptr, &available, nullptr) ||
-        available != sizeof(wire) || !ReadAll(read.get(), &wire, sizeof(wire))) {
+    if ((exactReply && (!PeekNamedPipe(read.get(), nullptr, 0, nullptr, &available, nullptr) ||
+                        available != sizeof(wire))) || !ReadAll(read.get(), &wire, sizeof(wire))) {
         result.win32Error = ERROR_INVALID_DATA; result.partial = true;
     }
     return result;
@@ -1106,7 +1111,8 @@ DeleteProbeResult RunIsolatedDeleteProbe(const std::wstring& filename, const Tar
     if (!RevealPathEligible(filename)) return {DeleteProbeStatus::Unsupported, ERROR_NOT_SUPPORTED};
     WireDeleteProbe wire{};
     const auto transport = RunWorkerTransport(L" --delete-probe-worker " + QuoteArgument(filename) +
-                                               L" " + EncodeIdentity(expected), cancel, wire);
+                                               L" " + EncodeIdentity(expected), cancel, wire,
+                                               kDeleteProbeDeadlineMs, true);
     if (transport.canceled) return {DeleteProbeStatus::Canceled, ERROR_CANCELLED};
     if (transport.timeout) return {DeleteProbeStatus::TimedOut, ERROR_TIMEOUT};
     if (transport.win32Error) return {DeleteProbeStatus::Unavailable, transport.win32Error};
@@ -1116,7 +1122,8 @@ DeleteProbeResult RunIsolatedDeleteProbe(const std::wstring& filename, const Tar
 
 ScanResult RunIsolatedScan(const std::wstring& filename, const volatile LONG* cancel) {
     WireResult wire{};
-    auto result = RunWorkerTransport(L" --scan-worker " + QuoteArgument(filename), cancel, wire);
+    auto result = RunWorkerTransport(L" --scan-worker " + QuoteArgument(filename), cancel, wire,
+                                     kScanDeadlineMs, false);
     if (result.canceled || result.timeout || result.win32Error) return result;
     if (!ValidWire(wire)) {
         result.win32Error = ERROR_INVALID_DATA; result.partial = true; return result;

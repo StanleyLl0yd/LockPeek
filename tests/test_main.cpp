@@ -8,6 +8,8 @@
 #include "../src/diagnostics.h"
 #include <windows.h>
 #include <commctrl.h>
+#include <sddl.h>
+#include <thread>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -498,6 +500,98 @@ void UnitTests() {
         Check(false, "obtain current process identity for basename regression test");
     }
 }
+// Owned disposable fixture: deny DELETE on the file and FILE_DELETE_CHILD
+// on its parent, so neither of the ordinary access routes grants DELETE.
+void DeleteDeniedFixture(const std::wstring& base) {
+    using namespace lockpeek;
+    DWORD flags = 0;
+    if (!GetVolumeInformationW(base.substr(0, 3).c_str(), nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) ||
+        !(flags & FILE_PERSISTENT_ACLS)) {
+        std::puts("SKIP: DELETE denial fixture requires persistent filesystem ACLs");
+        return;
+    }
+    HANDLE raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) { Check(false, "query fixture token"); return; }
+    Handle token(raw);
+    DWORD bytes = 0;
+    GetTokenInformation(token.get(), TokenUser, nullptr, 0, &bytes);
+    std::vector<std::byte> info(bytes);
+    if (!bytes || !GetTokenInformation(token.get(), TokenUser, info.data(), bytes, &bytes)) {
+        Check(false, "query fixture SID"); return;
+    }
+    LPWSTR rawSid = nullptr;
+    if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(info.data())->User.Sid, &rawSid)) {
+        Check(false, "format fixture SID"); return;
+    }
+    const std::wstring sid(rawSid);
+    LocalFree(rawSid);
+    struct Descriptor {
+        PSECURITY_DESCRIPTOR data = nullptr;
+        ~Descriptor() { if (data) LocalFree(data); }
+        bool Init(const std::wstring& sddl) {
+            return ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &data, nullptr) != FALSE;
+        }
+    } dirSecurity, fileSecurity, cleanupSecurity;
+    const auto allow = L"(A;;FA;;;" + sid + L")";
+    if (!dirSecurity.Init(L"D:P(D;;0x00000040;;;" + sid + L")" + allow) ||
+        !fileSecurity.Init(L"D:P(D;;0x00010000;;;" + sid + L")" + allow) ||
+        !cleanupSecurity.Init(L"D:P" + allow)) {
+        Check(false, "construct private fixture ACLs"); return;
+    }
+    const auto dir = base + L"-deny";
+    SECURITY_ATTRIBUTES dirAttrs{sizeof(SECURITY_ATTRIBUTES), dirSecurity.data, FALSE};
+    if (!CreateDirectoryW(dir.c_str(), &dirAttrs)) { Check(false, "create own denied fixture directory"); return; }
+    const auto file = dir + L"\\file.txt";
+    bool created = false;
+    TargetIdentity expected{};
+    {
+        SECURITY_ATTRIBUTES fileAttrs{sizeof(SECURITY_ATTRIBUTES), fileSecurity.data, FALSE};
+        Handle h(CreateFileW(file.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             &fileAttrs, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        created = h.good();
+        FILE_ID_INFO id{};
+        const bool got = created && GetFileInformationByHandleEx(h.get(), FileIdInfo, &id, sizeof(id));
+        Check(got, "create private fixture with denied DELETE and verified identity");
+        if (got) {
+            expected.volume = id.VolumeSerialNumber;
+            std::memcpy(expected.fileId.data(), id.FileId.Identifier, expected.fileId.size());
+        }
+    }
+    if (expected != TargetIdentity{}) {
+        const auto result = RunIsolatedDeleteProbe(file, expected, nullptr);
+        Check(result.status == DeleteProbeStatus::AccessDenied && result.error == ERROR_ACCESS_DENIED,
+              "actual DELETE access denial is distinct from sharing violation");
+    }
+    if (created) Check(SetFileSecurityW(file.c_str(), DACL_SECURITY_INFORMATION, cleanupSecurity.data) != FALSE,
+                       "restore own fixture file ACL for cleanup");
+    Check(SetFileSecurityW(dir.c_str(), DACL_SECURITY_INFORMATION, cleanupSecurity.data) != FALSE,
+          "restore own fixture directory ACL for cleanup");
+    if (created) Check(DeleteFileW(file.c_str()) != FALSE, "delete own denied fixture file");
+    Check(RemoveDirectoryW(dir.c_str()) != FALSE, "remove own denied fixture directory");
+}
+
+void DeleteProbeFaultTests(const std::wstring& path, const lockpeek::TargetIdentity& expected) {
+    using namespace lockpeek;
+    // Fault injection exists ONLY in the test executable's worker dispatcher.
+    constexpr wchar_t fault[] = L"LOCKPEEK_TEST_DELETE_PROBE_FAULT";
+    if (!SetEnvironmentVariableW(fault, L"hang")) { Check(false, "set owned test worker fault"); return; }
+    const auto timeout = RunIsolatedDeleteProbe(path, expected, nullptr);
+    Check(timeout.status == DeleteProbeStatus::TimedOut && timeout.error == ERROR_TIMEOUT,
+          "watchdog bounds hung DELETE probe worker");
+    volatile LONG canceled = 0;
+    std::thread cancel([&] { Sleep(500); InterlockedExchange(&canceled, 1); });
+    const auto stopped = RunIsolatedDeleteProbe(path, expected, &canceled);
+    cancel.join();
+    Check(stopped.status == DeleteProbeStatus::Canceled && stopped.error == ERROR_CANCELLED,
+          "cancel active DELETE probe worker");
+    if (SetEnvironmentVariableW(fault, L"oversized")) {
+        const auto invalid = RunIsolatedDeleteProbe(path, expected, nullptr);
+        Check(invalid.status == DeleteProbeStatus::Unavailable && invalid.error == ERROR_INVALID_DATA,
+              "reject oversized DELETE probe wire reply");
+    } else Check(false, "set oversized reply fixture");
+    SetEnvironmentVariableW(fault, nullptr);
+}
+
 void IntegrationTests() {
     wchar_t directory[MAX_PATH + 1]{};
     if (!GetTempPathW(MAX_PATH, directory)) { Check(false, "get temporary directory"); return; }
@@ -506,8 +600,26 @@ void IntegrationTests() {
     const std::wstring unicodePath = std::wstring(temporary) + L"-тест (два процесса).txt";
     const bool renamed = MoveFileW(temporary, unicodePath.c_str()) != FALSE;
     Check(renamed, "create Unicode temp file path");
-    const std::wstring path = renamed ? unicodePath : temporary;
+    std::wstring path = renamed ? unicodePath : temporary;
+    wchar_t longPath[MAX_PATH]{};
+    const DWORD longLength = GetLongPathNameW(path.c_str(), longPath, MAX_PATH);
+    if (longLength && longLength < MAX_PATH) path = longPath;
     // Test data is created by this test, never an existing user document.
+    constexpr char sentinel[] = "LockPeek disposable probe fixture";
+    FILETIME originalWrite{};
+    {
+        Handle h(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        DWORD written = 0;
+        Check(h.good() && WriteFile(h.get(), sentinel, sizeof(sentinel), &written, nullptr) &&
+              written == sizeof(sentinel), "write disposable fixture contents");
+    }
+    const DWORD originalAttributes = GetFileAttributesW(path.c_str());
+    {
+        Handle h(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        Check(h.good() && GetFileTime(h.get(), nullptr, nullptr, &originalWrite), "record fixture write timestamp");
+    }
     const auto basename = std::wstring(L"Local\\LockPeek-") + std::to_wstring(GetCurrentProcessId()) + L"-" +
                           std::to_wstring(GetTickCount64());
     const auto r1 = basename + L"-ready1", r2 = basename + L"-ready2",
@@ -607,6 +719,47 @@ void IntegrationTests() {
         }
         SetEvent(quit.get());
     }
+    const lockpeek::TargetIdentity expected{cleared.targetVolume, cleared.targetFileId};
+    {
+        Handle h(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        char contents[sizeof(sentinel)]{};
+        DWORD bytes = 0;
+        FILETIME afterWrite{};
+        Check(h.good() && ReadFile(h.get(), contents, sizeof(contents), &bytes, nullptr) &&
+              bytes == sizeof(contents) && std::memcmp(contents, sentinel, sizeof(sentinel)) == 0 &&
+              GetFileTime(h.get(), nullptr, nullptr, &afterWrite) &&
+              CompareFileTime(&afterWrite, &originalWrite) == 0 &&
+              GetFileAttributesW(path.c_str()) == originalAttributes,
+              "probe preserves contents, attributes and write time and closes its DELETE handle");
+    }
+    const auto saved = path + L"-original";
+    if (MoveFileW(path.c_str(), saved.c_str())) {
+        bool replacement = false;
+        {
+            Handle h(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+            replacement = h.good();
+        }
+        Check(replacement, "create distinct replacement while original file remains alive");
+        if (replacement) {
+            Check(lockpeek::RunIsolatedDeleteProbe(path, expected, nullptr).status == lockpeek::DeleteProbeStatus::Changed,
+                  "refuse real replacement of previously selected file");
+            Check(DeleteFileW(path.c_str()) != FALSE, "remove own replacement");
+        }
+        Check(MoveFileW(saved.c_str(), path.c_str()) != FALSE, "restore own original fixture");
+    } else Check(false, "rename original disposable fixture for replacement test");
+    const auto symlink = path + L"-symlink";
+    if (CreateSymbolicLinkW(symlink.c_str(), path.c_str(), 2) ||
+        CreateSymbolicLinkW(symlink.c_str(), path.c_str(), 0)) {
+        Check(lockpeek::RunIsolatedDeleteProbe(symlink, expected, nullptr).status == lockpeek::DeleteProbeStatus::Unsupported,
+              "refuse reparse target even with matching underlying identity");
+        Check(DeleteFileW(symlink.c_str()) != FALSE, "remove own symbolic link");
+    } else std::puts("SKIP: symbolic-link fixture not authorized on this Windows token");
+    Check(lockpeek::RunIsolatedDeleteProbe(path.substr(0, path.find_last_of(L'\\')), expected, nullptr).status ==
+          lockpeek::DeleteProbeStatus::Unsupported, "refuse directory target");
+    DeleteDeniedFixture(path);
+    DeleteProbeFaultTests(path, expected);
     if (hasHardlink) Check(DeleteFileW(alias.c_str()) != FALSE, "clean up test hard link");
     Check(DeleteFileW(path.c_str()) != FALSE, "clean up temporary test file");
     Check(lockpeek::RunIsolatedDeleteProbe(path, {cleared.targetVolume, cleared.targetFileId}, nullptr).status ==
@@ -1032,14 +1185,28 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("GUI LAYOUT SMOKE FAILURES: %d\n", failures);
         return failures ? 9 : 0;
     }
-    if (argc == 4 && std::wstring(argv[1]) == L"--delete-probe-worker")
+    if (argc == 4 && std::wstring(argv[1]) == L"--delete-probe-worker") {
+        wchar_t fault[32]{};
+        const DWORD length = GetEnvironmentVariableW(L"LOCKPEEK_TEST_DELETE_PROBE_FAULT", fault,
+                                                     static_cast<DWORD>(std::size(fault)));
+        if (length && length < std::size(fault)) {
+            if (std::wstring_view(fault) == L"hang") { Sleep(60000); return 5; }
+            if (std::wstring_view(fault) == L"oversized") {
+                std::array<std::byte, sizeof(lockpeek::WireDeleteProbe) + 1> bytes{};
+                DWORD written = 0;
+                return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), bytes.data(), static_cast<DWORD>(bytes.size()),
+                                 &written, nullptr) && written == bytes.size() ? 0 : 6;
+            }
+        }
         return lockpeek::RunDeleteProbeWorker(argv[2], argv[3]);
+    }
     if (argc == 3 && std::wstring(argv[1]) == L"--scan-worker")
         return lockpeek::RunScanWorker(argv[2]);
     if ((argc == 5 || argc == 6) && std::wstring(argv[1]) == L"--hold") {
         if (argc == 6 && std::wstring(argv[5]) != L"--allow-delete") return 2;
         return HoldFile(argv[2], argv[3], argv[4], argc == 6);
     }
+    SetEnvironmentVariableW(L"LOCKPEEK_TEST_DELETE_PROBE_FAULT", nullptr);
     UnitTests();
     IntegrationTests();
     std::printf("TOTAL FAILURES: %d\n", failures);

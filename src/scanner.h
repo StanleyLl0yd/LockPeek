@@ -14,6 +14,7 @@ constexpr unsigned kMaxHits = 128;
 constexpr unsigned kMaxInaccessibleDetails = 256;
 constexpr DWORD kScanDeadlineMs = 26000;
 constexpr DWORD kScanPollMs = 200;
+constexpr DWORD kDeleteProbeDeadlineMs = 8000;
 constexpr unsigned kElevatedScanWorkers = 4; // bounded concurrent inspection
 
 // Only the worker process calls ScanHandles. The UI never calls potentially
