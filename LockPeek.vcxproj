@@ -56,8 +56,8 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="src\main.cpp"/><ClCompile Include="src\app.cpp"/><ClCompile Include="src\scanner.cpp"/><ClCompile Include="src\shell_integration.cpp"/><ClCompile Include="src\settings.cpp"/>
-    <ClInclude Include="src\app.h"/><ClInclude Include="src\scanner.h"/><ClInclude Include="src\version.h"/><ClInclude Include="src\shell_integration.h"/><ClInclude Include="src\settings.h"/>
+    <ClCompile Include="src\main.cpp"/><ClCompile Include="src\app.cpp"/><ClCompile Include="src\scanner.cpp"/><ClCompile Include="src\shell_integration.cpp"/><ClCompile Include="src\settings.cpp"/><ClCompile Include="src\placement.cpp"/>
+    <ClInclude Include="src\app.h"/><ClInclude Include="src\scanner.h"/><ClInclude Include="src\version.h"/><ClInclude Include="src\shell_integration.h"/><ClInclude Include="src\settings.h"/><ClInclude Include="src\placement.h"/>
     <ResourceCompile Include="src\resources.rc" />
     <None Include="src\app.manifest" />
   </ItemGroup>

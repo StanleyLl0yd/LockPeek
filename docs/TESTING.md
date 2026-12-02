@@ -80,6 +80,13 @@ GitHub Actions is configured to build Win32 x64 with `/MT`, run these tests, val
 - Windows startup is OFF in a clean account. Explicit Enable creates only the named current-user Run value with an absolute quoted EXE command and --startup; Disable removes only the exact command. Verify sign-in launches a hidden resident, Windows' own Startup Apps override, and collision/malformed-value refusal. Disable before relocation; no automatic adoption of stale or unrelated startup commands. Elevated settings must never write.
 - No selected file history, telemetry, additional dependencies, or scanner changes. Hosted tests cover pure settings encoding/theme precedence, settings-button geometry, opening/canceling the native dialog, dropdown contents, and disabled mutation controls for elevated runners. They do not write user preferences or startup entries. Actual dialog rendering, persistence and normal-user integration require client evidence.
 
+## M3-B placement acceptance (0.2.1 candidate)
+
+- On an ordinary account resize/move a visible window, close and reopen via tray and Explorer; repeat after restarting the resident. Confirm the normal bounds restore and hidden-only startup/exit does not overwrite existing placement.
+- Move between monitors at different DPI, including negative screen coordinates; close, unplug the saved display, reopen and confirm the window is wholly within an available work area. Reconnect and verify normal restore. Work areas smaller than the minimum may require a reduced window; no promise of readable layout below the supported minimum.
+- Minimized/maximized windows are not saved as normal geometry. No selected file paths or monitor history; only one versioned bounds record. Elevated instances may read geometry, never persist it.
+- Hosted unit tests exercise scaling, negative coordinates, clamping, missing monitors, tiny work areas and invalid records. Real multi-monitor behavior and ordinary-user persistence require client acceptance.
+
 ## Client Windows 10/11 evidence procedure
 
 Use two fresh **x64 client** virtual machines, Windows 10 22H2 and Windows 11. Install neither a standalone VC++ Redistributable nor an additional .NET SDK/Desktop Runtime before the first LockPeek test. Use the **same** unsigned EXE from a single, exact-head, stable-MSVC qualification artifact. Keep its `build-info.txt` and SHA-256. A registry software listing alone cannot establish that an image is clean.
