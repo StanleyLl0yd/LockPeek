@@ -22,8 +22,8 @@ Status: 2026-12-02. Scope: a lightweight, portable native Windows diagnostic uti
 
 Tracked in [#22](https://github.com/StanleyLl0yd/LockPeek/issues/22).
 
-- [ ] M4-A (0.3.0 candidate): diagnostic reason reporting, process details, copy path, ordinary-user Explorer location selection and report usability.
-- [ ] M4-B: distinguish open-file evidence from actual deletion/sharing restrictions within supported Windows semantics.
+- [x] M4-A (0.3.0 published; client acceptance pending in #2): diagnostic reason reporting, process details, copy path, ordinary-user Explorer location selection and report usability.
+- [ ] M4-B (0.3.1 candidate, #28): separate explicit non-mutating DELETE-access diagnostic; isolated worker, pinned identity and separate path-level failure observations. Publication and client acceptance pending.
 - [ ] M4-C: evaluate and implement optional manual process termination and individual file-handle closure, subject to the following mandatory safety gates:
   - Off by default; separate explicit opt-in in Settings and confirmation for every action with data-loss and instability warnings.
   - Revalidate process and selected file/handle identity immediately before acting; refuse stale or ambiguous targets. Document residual races; do not ship handle closure if the safety gate cannot be met.
@@ -31,7 +31,7 @@ Tracked in [#22](https://github.com/StanleyLl0yd/LockPeek/issues/22).
   - No automatic destructive actions or bulk closure/termination. Re-scan and report actual outcome, retaining uncertainty.
   - Dedicated negative tests, isolated disposable-process tests, security review and explicit client acceptance before publication.
 
-M3 remains unchanged. These are planned capabilities, not implemented features. M5 full repository audit and security audit remain mandatory.
+M3 remains unchanged. M4-C is a planned capability, not an implemented feature. M5 full repository audit and security audit remain mandatory.
 
 ## Gates
 

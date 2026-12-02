@@ -213,6 +213,14 @@ void UnitTests() {
     wire.size = sizeof(wire);
     Check(ValidWire(wire), "empty valid IPC payload");
     {
+        Check(DeleteProbeDescription({}, true) == L"Not requested" &&
+              DeleteProbeDescription({}, false) == L"Не запрашивалась", "default probe not requested in both languages");
+        for (uint32_t status = 1; status <= static_cast<uint32_t>(DeleteProbeStatus::Canceled); ++status) {
+            const DeleteProbeResult probeResult{static_cast<DeleteProbeStatus>(status), ERROR_ACCESS_DENIED};
+            Check(DeleteProbeDescription(probeResult, true).find(L"No deletion or rename guarantee") != std::wstring::npos &&
+                  DeleteProbeDescription(probeResult, false).find(L"не гарантировано") != std::wstring::npos,
+                  "probe presentation preserves uncertainty in both languages");
+        }
         TargetIdentity expected{123, {1, 2}};
         WireDeleteProbe probe{};
         probe.size = sizeof(probe);
@@ -627,11 +635,11 @@ bool ChildRect(HWND window, int id, RECT& rect) {
     return child && IsWindowVisible(child) && GetWindowRect(child, &rect);
 }
 bool LayoutAtCurrentSize(HWND window, const char* label) {
-    RECT client{}, choose{}, scan{}, wait{}, copy{}, admin{}, list{}, summary{}, details{}, file{}, mode{};
+    RECT client{}, choose{}, scan{}, wait{}, copy{}, probe{}, admin{}, list{}, summary{}, details{}, file{}, mode{};
     const bool found = ClientRectOnScreen(window, client) &&
         ChildRect(window, 101, choose) && ChildRect(window, 102, scan) &&
         ChildRect(window, 103, wait) && ChildRect(window, 104, copy) &&
-        ChildRect(window, 105, admin) && ChildRect(window, 106, summary) &&
+        ChildRect(window, 112, probe) && ChildRect(window, 105, admin) && ChildRect(window, 106, summary) &&
         ChildRect(window, 107, details) && ChildRect(window, 108, list) &&
         ChildRect(window, 109, file) && ChildRect(window, 110, mode);
     Check(found, label);
@@ -643,8 +651,8 @@ bool LayoutAtCurrentSize(HWND window, const char* label) {
     Check(file.left >= client.left && file.right < choose.left && file.top >= choose.top &&
           file.bottom <= choose.bottom && mode.right <= client.right && mode.bottom < file.top,
           "GUI file field and mode badge fit above the results");
-    Check(scan.top == wait.top && wait.top == copy.top && copy.top == admin.top &&
-          scan.right < wait.left && wait.right < copy.left && copy.right < admin.left,
+    Check(scan.top == wait.top && wait.top == copy.top && copy.top == probe.top && probe.top == admin.top &&
+          scan.right < wait.left && wait.right < copy.left && copy.right < probe.left && probe.right < admin.left,
           "GUI action buttons align and do not overlap");
     Check(list.top >= client.top && list.bottom < summary.top &&
           list.bottom - list.top >= 80 && list.right <= client.right,
@@ -781,6 +789,10 @@ void GuiLayoutSmoke(HWND window) {
               (GetWindowLongPtrW(button, GWL_STYLE) & WS_TABSTOP),
               "GUI action button retains native keyboard access and shared visual style");
     }
+    const HWND probe = GetDlgItem(window, 112);
+    Check(probe && (GetWindowLongPtrW(probe, GWL_STYLE) & WS_TABSTOP) &&
+          (GetWindowLongPtrW(probe, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
+          "explicit probe action is keyboard accessible");
     const HWND settings = GetDlgItem(window, 111);
     Check(settings && IsWindowEnabled(settings) &&
           (GetWindowLongPtrW(settings, GWL_STYLE) & WS_TABSTOP),

@@ -138,3 +138,8 @@ For every test, record PASS/FAIL/NOT-TESTED with screenshots or a reproducible n
 - Exercise waiting with an exclusive file holder, explicit cancellation, holder exit, and path replacement between scans; confirm messages never promise deletion is safe.
 - Check actual memory/CPU at idle and during a scan, and failure behavior against inaccessible processes and a deliberately slow filter/network path.
 - Keep outstanding clean-machine evidence explicitly open. Do not mark manual QA passed based solely on hosted CI or the existence of a release. Publication requires authorization and successful automated release gates.
+
+
+### M4-B (0.3.1 candidate)
+
+Hosted tests exercise LDP1 wire magic, size, status/error combinations and exact identity on success, refusal of identity on failure, independent current-token probes against deterministic non-sharing and delete-sharing disposable holders, wrong identity, missing path, ADS rejection, pre-cancellation, RU/EN diagnostic uncertainty and five-button geometry. Client matrix still required: actual Windows RU/EN result/report, explicit-only action, waiting/scan disabled state, selecting another file while probing, denied/error paths, reparse targets, timeout and no file mutation. Do not equate hosted build or a successful DELETE-access open with deletion success.
