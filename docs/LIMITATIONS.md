@@ -18,3 +18,5 @@
 - A partial scan may show that previously detected handles are no longer visible and stop polling with an **explicitly uncertain** notice; this is not proof of release. Errors, timeouts, truncation, and missing target identity never trigger this observation. Manual Win10/11 GUI verification remains required.
 
 - Optional wait notifications are best effort; Windows can suppress them. The ordinary resident requests a notification on its existing icon, while standalone/elevated windows request bounded taskbar attention. No filename or path is included. Closing/hiding stops repeated waiting; notification settings do not enable implicit monitoring. A notification never guarantees release.
+
+- Explorer selection is an explicit ordinary-user action for a recorded path, not a live process query. It refuses unsupported path syntax, non-fixed drives and observed reparse points. It does not execute the selected file. Windows Shell and filesystem calls may be slow or resolve a path changed after validation; checks do not prove that the selected executable is still the original image. Elevated windows retain details and path copying but do not invoke Shell selection.

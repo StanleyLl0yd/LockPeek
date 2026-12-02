@@ -263,35 +263,18 @@ DWORD SetAutostart(bool enabled) {
 }
 
 namespace {
-INT_PTR CALLBACK AboutProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
+struct TextDialogState {
+    bool english;
+    const wchar_t* caption;
+    const std::wstring& text;
+};
+INT_PTR CALLBACK TextDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     if (message == WM_INITDIALOG) {
-        const bool english = l != 0;
-        constexpr wchar_t en[] =
-            L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
-            L"Windows 10/11 x64 · Native Win32 / C++23\r\n"
-            L"Portable, unsigned EXE; system DLLs only.\r\n\r\n"
-            L"Choose a file or drop it onto the window. Scan again or explicitly start waiting. "
-            L"Matching handles do not prove a deletion lock. Incomplete results may miss holders; "
-            L"wait notifications never prove deletion is safe.\r\n\r\n"
-            L"Before moving or deleting the EXE, use ordinary Settings to disable Windows startup "
-            L"and remove the Explorer menu. Close separate windows and Exit from the tray. "
-            L"After moving, explicitly enable integrations again if wanted. Preferences may remain.\r\n\r\n"
-            L"No telemetry, network access, service or driver. No forced handle closure or termination of other programs.";
-        constexpr wchar_t ru[] =
-            L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
-            L"Windows 10/11 x64 · Win32 / C++23\r\n"
-            L"Портативный EXE без подписи; только системные DLL.\r\n\r\n"
-            L"Выберите файл или перетащите его в окно. Повторите проверку или явно запустите ожидание. "
-            L"Найденные дескрипторы не доказывают блокировку удаления. Неполная проверка может пропустить "
-            L"процессы; уведомление не гарантирует безопасное удаление.\r\n\r\n"
-            L"Перед переносом или удалением EXE в обычных настройках отключите автозапуск Windows "
-            L"и удалите пункт Проводника. Закройте отдельные окна и выберите «Выход» в трее. "
-            L"После переноса включите интеграции снова, если нужны. Настройки могут сохраниться.\r\n\r\n"
-            L"Без телеметрии, сетевых запросов, служб и драйверов. Нет принудительного закрытия чужих дескрипторов или завершения чужих процессов.";
-        SetWindowTextW(dialog, english ? L"LockPeek - About / help" : L"LockPeek - О программе / справка");
-        SetDlgItemTextW(dialog, kAboutText, english ? en : ru);
+        const auto& state = *reinterpret_cast<const TextDialogState*>(l);
+        SetWindowTextW(dialog, state.caption);
+        SetDlgItemTextW(dialog, kAboutText, state.text.c_str());
         SendDlgItemMessageW(dialog, kAboutText, EM_SETSEL, 0, 0);
-        SetDlgItemTextW(dialog, IDOK, english ? L"Close" : L"Закрыть");
+        SetDlgItemTextW(dialog, IDOK, state.english ? L"Close" : L"Закрыть");
         return TRUE;
     }
     if (message == WM_CLOSE || (message == WM_COMMAND && HIWORD(w) == BN_CLICKED &&
@@ -303,9 +286,36 @@ INT_PTR CALLBACK AboutProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
 }
 } // namespace
 
-void ShowAboutDialog(HWND owner, bool english) {
+void ShowReadOnlyTextDialog(HWND owner, bool english, const wchar_t* caption, const std::wstring& text) {
+    const TextDialogState state{english, caption, text};
     DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(kAboutDialog), owner,
-        AboutProc, english ? 1 : 0);
+        TextDialogProc, reinterpret_cast<LPARAM>(&state));
+}
+void ShowAboutDialog(HWND owner, bool english) {
+    constexpr wchar_t en[] =
+        L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
+        L"Windows 10/11 x64 · Native Win32 / C++23\r\n"
+        L"Portable, unsigned EXE; system DLLs only.\r\n\r\n"
+        L"Choose a file or drop it onto the window. Scan again or explicitly start waiting. "
+        L"Matching handles do not prove a deletion lock. Incomplete results may miss holders; "
+        L"wait notifications never prove deletion is safe.\r\n\r\n"
+        L"Before moving or deleting the EXE, use ordinary Settings to disable Windows startup "
+        L"and remove the Explorer menu. Close separate windows and Exit from the tray. "
+        L"After moving, explicitly enable integrations again if wanted. Preferences may remain.\r\n\r\n"
+        L"No telemetry, network access, service or driver. No forced handle closure or termination of other programs.";
+    constexpr wchar_t ru[] =
+        L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
+        L"Windows 10/11 x64 · Win32 / C++23\r\n"
+        L"Портативный EXE без подписи; только системные DLL.\r\n\r\n"
+        L"Выберите файл или перетащите его в окно. Повторите проверку или явно запустите ожидание. "
+        L"Найденные дескрипторы не доказывают блокировку удаления. Неполная проверка может пропустить "
+        L"процессы; уведомление не гарантирует безопасное удаление.\r\n\r\n"
+        L"Перед переносом или удалением EXE в обычных настройках отключите автозапуск Windows "
+        L"и удалите пункт Проводника. Закройте отдельные окна и выберите «Выход» в трее. "
+        L"После переноса включите интеграции снова, если нужны. Настройки могут сохраниться.\r\n\r\n"
+        L"Без телеметрии, сетевых запросов, служб и драйверов. Нет принудительного закрытия чужих дескрипторов или завершения чужих процессов.";
+    ShowReadOnlyTextDialog(owner, english, english ? L"LockPeek - About / help" : L"LockPeek - О программе / справка",
+        english ? en : ru);
 }
 
 bool ShowSettingsDialog(HINSTANCE instance, HWND owner, bool english, bool elevated) {

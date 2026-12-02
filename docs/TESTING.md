@@ -123,6 +123,13 @@ For every test, record PASS/FAIL/NOT-TESTED with screenshots or a reproducible n
 - On a disposable ordinary-user profile, disable startup and remove the Explorer verb before relocation, exit all instances, move the EXE and explicitly enable the intended integrations. Confirm no stale startup command, opt-out retained until explicitly re-enabled, and no unrelated registration removed. Remove integrations and delete the test EXE afterward. Preferences may remain.
 - Hosted GUI smoke opens and closes About/help from Settings without modifying the registry, including the elevated path on an elevated runner. Real tray, DPI, locale and relocation acceptance remains client QA in #2.
 
+## M4-A recorded diagnostics acceptance (0.3.0 candidate)
+
+- With a disposable holder, right-click a matching row and use Enter on the selected row to open read-only process details. Check PID, File ID vs heuristic, recorded path and optional service, snapshot warning and deletion-lock caveat.
+- Copy recorded executable path and verify exact clipboard text; unavailable paths are disabled. Right-clicking an empty row, scan in progress or explicit waiting must not expose stale row actions. No process access or executable launch from these actions. In an ordinary window, select an existing local recorded EXE in Explorer; elevated, unavailable, malformed, UNC/device, overlong and observed reparse-point paths must be disabled or refused. Missing/moved file and Shell errors must not execute a program.
+- Compare reports from complete, partial, truncated, canceled and errored scans; target identity availability, reasons and unverified-handle counts must be explicit, with no safety guarantee.
+- Unit tests cover every reason flag, unavailable metadata, both match types and conservative Explorer path eligibility (including aliases and embedded NUL). Hosted tray/file-invocation smoke additionally holds its own temporary file, selects a real result row with the keyboard, opens and closes the process details dialog, and verifies read-only snapshot text. Actual clipboard, context menu, full keyboard UX and Shell selection remain client checks.
+
 ## Remaining manual QA and future release gates
 
 - For future releases, retain the confirmed stable MSVC 14.52+ `/std:c++23` qualification, exact-head required checks, protected squash merge, source-tree and artifact verification. A 14.51 preview-language build is not release-qualified.

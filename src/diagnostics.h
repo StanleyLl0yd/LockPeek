@@ -1,0 +1,89 @@
+#pragma once
+#include "scanner.h"
+#include <string_view>
+#include <iterator>
+
+namespace lockpeek {
+// Report the same uncertainty for every presentation, including counter-only
+// partial observations and cancellation. Target identity is reported separately.
+constexpr bool DiagnosticIncomplete(const ScanResult& r) noexcept {
+    return r.partial || r.truncated || r.timeout || r.canceled ||
+           r.win32Error || r.ntstatus || r.inaccessible || r.uninspectable ||
+           r.skippedPathQueries;
+}
+inline std::wstring DiagnosticReasons(const ScanResult& r, bool english) {
+    std::wstring reasons;
+    const auto add = [&](const wchar_t* en, const wchar_t* ru) {
+        if (!reasons.empty()) reasons += L"; ";
+        reasons += english ? en : ru;
+    };
+    if (r.canceled) add(L"canceled", L"отменена");
+    if (r.timeout) add(L"time limit reached", L"достигнут лимит времени");
+    if (r.win32Error || r.ntstatus) add(L"scan error", L"ошибка проверки");
+    if (r.truncated) add(L"match limit reached", L"достигнут лимит совпадений");
+    if (r.inaccessible) add(L"inaccessible processes", L"недоступные процессы");
+    if (r.uninspectable) add(L"unverified handles", L"непроверенные дескрипторы");
+    if (r.skippedPathQueries) add(L"path lookups skipped", L"запросы пути пропущены");
+    if (r.partial && reasons.empty()) add(L"other incomplete evidence", L"другие неполные данные");
+    return reasons;
+}
+inline bool RecordedImageAvailable(const Hit& hit) noexcept {
+    return hit.pid != 0 && hit.creation != 0 && !hit.image.empty();
+}
+// Deliberately narrow input for the Shell PIDL API (MAX_PATH including NUL).
+// Copy/details remain available for other recorded paths.
+inline bool RevealPathEligible(std::wstring_view path) noexcept {
+    if (path.size() < 4 || path.size() >= MAX_PATH ||
+        !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) ||
+        path[1] != L':' || path[2] != L'\\') return false;
+    for (size_t first = 3; first < path.size();) {
+        const auto slash = path.find(L'\\', first);
+        const auto end = slash == std::wstring_view::npos ? path.size() : slash;
+        const auto part = path.substr(first, end - first);
+        if (part.empty() || part.back() == L'.' || part.back() == L' ') return false;
+        for (const wchar_t c : part)
+            if (c < 32 || c == L'/' || c == L':' || c == L'"' || c == L'<' ||
+                c == L'>' || c == L'|' || c == L'?' || c == L'*') return false;
+        // Reject DOS device aliases even with an extension or spaces before it.
+        auto stem = part.substr(0, part.find(L'.'));
+        while (!stem.empty() && stem.back() == L' ') stem.remove_suffix(1);
+        wchar_t upper[8]{};
+        if (stem.size() < std::size(upper)) {
+            for (size_t i = 0; i < stem.size(); ++i)
+                upper[i] = stem[i] >= L'a' && stem[i] <= L'z' ? static_cast<wchar_t>(stem[i] - L'a' + L'A') : stem[i];
+            const std::wstring_view name(upper, stem.size());
+            if (name == L"CON" || name == L"PRN" || name == L"AUX" || name == L"NUL" ||
+                name == L"CONIN$" || name == L"CONOUT$" || name == L"CLOCK$" ||
+                (name.size() == 4 && (name.starts_with(L"COM") || name.starts_with(L"LPT")) &&
+                 ((name[3] >= L'0' && name[3] <= L'9') || name[3] == L'¹' ||
+                  name[3] == L'²' || name[3] == L'³'))) return false;
+        }
+        if (slash == std::wstring_view::npos) return true;
+        first = slash + 1;
+    }
+    return false;
+}
+inline std::wstring ProcessDetails(const Hit& hit, bool english) {
+    const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
+    std::wstring detail = text(L"Recorded scan evidence (not a live process query)\r\n\r\n",
+                               L"Данные проверки (не текущий запрос к процессу)\r\n\r\n");
+    detail += L"PID " + std::to_wstring(hit.pid) + L"\r\n";
+    detail += text(L"Match: ", L"Совпадение: ");
+    detail += hit.match == Match::FileId ? text(L"File ID (volume + file identity)", L"File ID (том + идентичность файла)") :
+        text(L"Path (heuristic)", L"Путь (эвристика)");
+    detail += L"\r\n";
+    detail += text(L"Process creation identity: ", L"Идентичность по времени создания процесса: ");
+    detail += hit.creation ? text(L"recorded", L"зафиксирована") : text(L"unavailable", L"недоступна");
+    detail += L"\r\n";
+    detail += text(L"Recorded executable path: ", L"Зафиксированный путь программы: ");
+    detail += RecordedImageAvailable(hit) ? hit.image : text(L"[unavailable]", L"[недоступно]");
+    detail += L"\r\n";
+    if (RecordedImageAvailable(hit) && !hit.service.empty()) {
+        detail += text(L"Reported service name(s): ", L"Полученные имена служб: ");
+        detail += hit.service + L"\r\n";
+    }
+    detail += text(L"\r\nThe process may have exited or changed since inspection. An open handle does not prove a deletion lock.",
+                   L"\r\nПосле проверки процесс мог завершиться или измениться. Открытый дескриптор не доказывает блокировку удаления.");
+    return detail;
+}
+} // namespace lockpeek

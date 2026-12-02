@@ -7,6 +7,7 @@
 #include "settings.h"
 #include "placement.h"
 #include "wait_observation.h"
+#include "diagnostics.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -39,6 +40,7 @@ constexpr UINT kTrayOpen = 201, kTrayChoose = 202, kTrayRegister = 203,
 constexpr wchar_t kTrayMutex[] = L"Local\\StanleyLl0yd.LockPeek.Tray.1";
 constexpr UINT_PTR kWaitTimer = 1;
 constexpr UINT_PTR kCopyFeedbackTimer = 2;
+constexpr UINT kProcessDetails = 401, kProcessCopyPath = 402, kProcessReveal = 403;
 constexpr int kChoose = 101;
 constexpr int kRetry = 102;
 constexpr int kWait = 103;
@@ -413,7 +415,8 @@ class App {
                                 (slash == std::wstring::npos ? hit.image : hit.image.substr(slash + 1));
             if (!hit.service.empty()) base += L" [" + hit.service + L"]";
             LVITEMW item{};
-            item.mask = LVIF_TEXT;
+            item.mask = LVIF_TEXT | LVIF_PARAM;
+            item.lParam = static_cast<LPARAM>(i);
             item.iItem = static_cast<int>(i);
             item.pszText = base.data();
             const int index = ListView_InsertItem(list_, &item);
@@ -450,7 +453,7 @@ class App {
                 summary += number;
             }
         } else if (result_.hits.empty() &&
-                   (result_.partial || result_.truncated || result_.inaccessible || result_.uninspectable)) {
+                   DiagnosticIncomplete(result_)) {
             summary = Text(L"Scan incomplete: no confirmed matches",
                            L"Проверка неполная: совпадения не подтверждены");
         } else if (result_.hits.empty()) {
@@ -459,7 +462,7 @@ class App {
             summary = Text(L"Processes with open handles: ", L"Процессов с открытыми дескрипторами: ") +
                       std::to_wstring(result_.hits.size());
         }
-        if (result_.partial || result_.truncated || result_.inaccessible || result_.uninspectable) {
+        if (DiagnosticIncomplete(result_)) {
             details = std::wstring(Text(L"Scan incomplete. ", L"Проверка неполная. ")) + details;
         }
         if (result_.inaccessible) {
@@ -481,7 +484,7 @@ class App {
                        std::to_wstring(result_.examinedHandles) + L"/" +
                        std::to_wstring(result_.eligibleHandles) + L".";
         }
-        const bool incomplete = result_.partial || result_.truncated || result_.inaccessible || result_.uninspectable;
+        const bool incomplete = DiagnosticIncomplete(result_);
         ShowStatus(summary, details, result_.win32Error ? Tone::Error :
                    (result_.timeout || incomplete) ? Tone::Caution : Tone::Neutral);
     }
@@ -672,10 +675,19 @@ class App {
                       (hit.service.empty() ? L"" :
                        std::wstring(Text(L" | Service: ", L" | Служба: ")) + hit.service) + L"\r\n";
         }
-        if (result_.timeout) {
-            report += Text(L"Scan timed out. Results incomplete.\r\n",
-                           L"Время проверки истекло. Результат неполный.\r\n");
-        }
+        report += Text(L"Target file identity: ", L"Идентичность выбранного файла: ");
+        report += result_.targetIdentityAvailable ?
+            Text(L"verified in scan", L"подтверждена при проверке") :
+            Text(L"unavailable; path matching is heuristic", L"недоступна; сравнение по пути эвристическое");
+        report += L"\r\n";
+        report += Text(L"Observation: ", L"Результат проверки: ");
+        report += DiagnosticIncomplete(result_) ?
+            Text(L"incomplete", L"неполный") : Text(L"no recorded incompleteness indicators", L"признаки неполноты не зарегистрированы");
+        const auto reasons = DiagnosticReasons(result_, english_);
+        if (!reasons.empty()) report += L" (" + reasons + L")";
+        report += L"\r\n";
+        report += Text(L"Unverified handles: ", L"Непроверенные дескрипторы: ") +
+                  std::to_wstring(result_.uninspectable) + L"\r\n";
         report += Text(L"Scan diagnostics: examined ", L"Диагностика сканирования: проверено ") +
                   std::to_wstring(result_.examinedHandles) + L"/" +
                   std::to_wstring(result_.eligibleHandles) +
@@ -753,7 +765,7 @@ class App {
                            L"Ошибки доступа не доказывают защиту PPL или использование выбранного файла.\r\n");
         }
         report += Text(L"Not proof of a deletion lock. ", L"Не доказывает блокировку удаления. ");
-        report += (result_.partial || result_.timeout || result_.win32Error) ?
+        report += DiagnosticIncomplete(result_) ?
                   Text(L"Scan incomplete.", L"Проверка неполная.") :
                   Text(L"No other handles are guaranteed to be absent.", L"Отсутствие других дескрипторов не гарантировано.");
         report += L"\r\n";
@@ -764,15 +776,13 @@ class App {
                                    Text(L"Copy failed", L"Не скопировано"));
         SetTimer(window_, kCopyFeedbackTimer, 1800, nullptr);
     }
-    void Copy() {
-        if (selected_.empty() || busy_) return;
-        const auto report = Report();
-        const size_t bytes = (report.size() + 1) * sizeof(wchar_t);
+    bool CopyText(const std::wstring& text) {
+        const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
         HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if (!mem) { CopyFeedback(false); return; }
+        if (!mem) return false;
         void* ptr = GlobalLock(mem);
-        if (!ptr) { GlobalFree(mem); CopyFeedback(false); return; }
-        std::memcpy(ptr, report.c_str(), bytes);
+        if (!ptr) { GlobalFree(mem); return false; }
+        std::memcpy(ptr, text.c_str(), bytes);
         GlobalUnlock(mem);
         bool copied = false;
         if (OpenClipboard(window_)) {
@@ -783,7 +793,96 @@ class App {
             CloseClipboard();
         }
         if (mem) GlobalFree(mem);
-        CopyFeedback(copied);
+        return copied;
+    }
+    void Copy() {
+        if (selected_.empty() || busy_) return;
+        CopyFeedback(CopyText(Report()));
+    }
+    // Resolve only the row's stored snapshot index, never a PID parsed from
+    // displayed text. During wait/scan or after a new generation, refuse.
+    std::optional<size_t> ProcessIndex(int row) const {
+        if (busy_ || waiting_ || settingsOpen_ || row < 0 ||
+            row >= ListView_GetItemCount(list_)) return {};
+        LVITEMW item{};
+        item.mask = LVIF_PARAM;
+        item.iItem = row;
+        if (!ListView_GetItem(list_, &item) || item.lParam < 0 ||
+            static_cast<size_t>(item.lParam) >= result_.hits.size()) return {};
+        return static_cast<size_t>(item.lParam);
+    }
+    void ShowProcessDetails(int row) {
+        const auto index = ProcessIndex(row);
+        if (!index) return;
+        const auto detail = ProcessDetails(result_.hits[*index], english_);
+        settingsOpen_ = true;
+        ShowReadOnlyTextDialog(window_, english_, Text(L"LockPeek - Process details", L"LockPeek - Сведения о процессе"), detail);
+        settingsOpen_ = false;
+    }
+    void CopyProcessPath(int row) {
+        const auto index = ProcessIndex(row);
+        if (!index || !RecordedImageAvailable(result_.hits[*index])) return;
+        const bool ok = CopyText(result_.hits[*index].image);
+        settingsOpen_ = true;
+        MessageBoxW(window_, ok ? Text(L"Recorded executable path copied.", L"Зафиксированный путь программы скопирован.") :
+            Text(L"Could not copy the path.", L"Не удалось скопировать путь."),
+            L"LockPeek", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+        settingsOpen_ = false;
+    }
+    void RevealProcessLocation(int row) {
+        const auto index = ProcessIndex(row);
+        if (!index || elevated_ || !RecordedImageAvailable(result_.hits[*index])) return;
+        const auto path = result_.hits[*index].image;
+        settingsOpen_ = true;
+        const HRESULT result = RevealRecordedExecutable(path);
+        if (FAILED(result)) {
+            wchar_t code[24]{};
+            swprintf_s(code, L"0x%08X", static_cast<unsigned>(result));
+            const std::wstring message = Text(L"Could not select the recorded executable in Explorer. HRESULT ",
+                L"Не удалось выделить зафиксированный файл программы в Проводнике. HRESULT ") + std::wstring(code);
+            MessageBoxW(window_, message.c_str(), L"LockPeek", MB_OK | MB_ICONWARNING);
+        }
+        settingsOpen_ = false;
+    }
+    void ProcessMenu(LPARAM position) {
+        if (busy_ || waiting_ || settingsOpen_) return;
+        POINT point{static_cast<short>(LOWORD(position)), static_cast<short>(HIWORD(position))};
+        int row = -1;
+        if (point.x == -1 && point.y == -1) {
+            row = ListView_GetNextItem(list_, -1, LVNI_SELECTED);
+            RECT rect{};
+            if (row < 0 || !ListView_GetItemRect(list_, row, &rect, LVIR_BOUNDS)) return;
+            point = {rect.left, rect.bottom};
+            ClientToScreen(list_, &point);
+        } else {
+            LVHITTESTINFO hit{};
+            hit.pt = point;
+            ScreenToClient(list_, &hit.pt);
+            row = ListView_SubItemHitTest(list_, &hit);
+        }
+        const auto index = ProcessIndex(row);
+        if (!index) return;
+        const auto generation = generation_;
+        ListView_SetItemState(list_, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_SetItemState(list_, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING, kProcessDetails, Text(L"Process details", L"Сведения о процессе"));
+        AppendMenuW(menu, MF_STRING | (RecordedImageAvailable(result_.hits[*index]) ? MF_ENABLED : MF_GRAYED),
+            kProcessCopyPath, Text(L"Copy executable path", L"Копировать путь программы"));
+        AppendMenuW(menu, MF_STRING | (!elevated_ && RecordedImageAvailable(result_.hits[*index]) &&
+            RevealPathEligible(result_.hits[*index].image) ? MF_ENABLED : MF_GRAYED),
+            kProcessReveal, Text(L"Open recorded location in Explorer", L"Открыть расположение в Проводнике"));
+        SetMenuDefaultItem(menu, kProcessDetails, FALSE);
+        settingsOpen_ = true;
+        const UINT action = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x, point.y, 0, window_, nullptr));
+        DestroyMenu(menu);
+        settingsOpen_ = false;
+        if (generation_ != generation || ProcessIndex(row) != index) return;
+        if (action == kProcessDetails) ShowProcessDetails(row);
+        else if (action == kProcessCopyPath) CopyProcessPath(row);
+        else if (action == kProcessReveal) RevealProcessLocation(row);
     }
     void Elevate() {
         if (busy_ || elevated_ || Elevated()) return;
@@ -1021,6 +1120,9 @@ public:
                 if (ctrl && msg.wParam == 'O') { Choose(); continue; }
                 if (msg.wParam == VK_F5 && IsWindowEnabled(retry_)) { Start(); continue; }
                 if (ctrl && shift && msg.wParam == 'C' && IsWindowEnabled(copy_)) { Copy(); continue; }
+                if (msg.hwnd == list_ && msg.wParam == VK_RETURN) {
+                    ShowProcessDetails(ListView_GetNextItem(list_, -1, LVNI_SELECTED)); continue;
+                }
             }
             if (!IsDialogMessageW(window_, &msg)) {
                 TranslateMessage(&msg);
@@ -1424,6 +1526,9 @@ private:
             }
             break;
         }
+        case WM_CONTEXTMENU:
+            if (reinterpret_cast<HWND>(w) == list_) { ProcessMenu(l); return 0; }
+            break;
         case WM_NOTIFY: {
             const auto* nm = reinterpret_cast<const NMHDR*>(l);
             if (!nm || nm->hwndFrom != list_) break;

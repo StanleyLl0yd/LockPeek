@@ -5,6 +5,7 @@
 #include "../src/settings.h"
 #include "../src/placement.h"
 #include "../src/wait_observation.h"
+#include "../src/diagnostics.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <array>
@@ -88,6 +89,59 @@ int HoldFile(const wchar_t* filename, const wchar_t* ready, const wchar_t* stop,
     return WaitForSingleObject(stopEvent.get(), 30000) == WAIT_OBJECT_0 ? 0 : 5;
 }
 void UnitTests() {
+    {
+        using namespace lockpeek;
+        ScanResult diagnostic{};
+        Check(!DiagnosticIncomplete(diagnostic) && DiagnosticReasons(diagnostic, true).empty(),
+            "empty diagnostic has no recorded incompleteness indicators");
+        for (int reason = 0; reason < 9; ++reason) {
+            diagnostic = {};
+            switch (reason) {
+            case 0: diagnostic.partial = true; break;
+            case 1: diagnostic.truncated = true; break;
+            case 2: diagnostic.timeout = true; break;
+            case 3: diagnostic.canceled = true; break;
+            case 4: diagnostic.win32Error = ERROR_ACCESS_DENIED; break;
+            case 5: diagnostic.ntstatus = 0xC0000001u; break;
+            case 6: diagnostic.inaccessible = 1; break;
+            case 7: diagnostic.uninspectable = 1; break;
+            case 8: diagnostic.skippedPathQueries = 1; break;
+            }
+            Check(DiagnosticIncomplete(diagnostic) && !DiagnosticReasons(diagnostic, true).empty() &&
+                !DiagnosticReasons(diagnostic, false).empty(), "every diagnostic uncertainty indicator is reported");
+        }
+        Hit hit{42, 0, Match::Path, L"C:\\test\\program.exe", L"Test service"};
+        Check(!RecordedImageAvailable(hit) &&
+            ProcessDetails(hit, true).find(hit.image) == std::wstring::npos &&
+            ProcessDetails(hit, false).find(hit.service) == std::wstring::npos,
+            "unverified process identity does not expose attributed path or service");
+        hit.creation = 123;
+        const auto detail = ProcessDetails(hit, true);
+        Check(RecordedImageAvailable(hit) && detail.find(hit.image) != std::wstring::npos &&
+            detail.find(L"heuristic") != std::wstring::npos && detail.find(L"not a live process query") != std::wstring::npos,
+            "process details preserve snapshot provenance and heuristic match");
+        hit.match = Match::FileId;
+        Check(ProcessDetails(hit, true).find(L"File ID") != std::wstring::npos &&
+            ProcessDetails(hit, false).find(L"не доказывает") != std::wstring::npos,
+            "file ID details preserve deletion-lock warning");
+        hit.image.clear();
+        Check(!RecordedImageAvailable(hit), "missing recorded image disables path copying");
+        Check(RevealPathEligible(L"C:\\Program Files\\Тест, 1\\program.exe") &&
+              RevealPathEligible(L"z:\\program.exe"),
+            "Explorer reveal accepts ordinary absolute drive paths with Unicode and spaces");
+        for (const auto* path : {L"", L"program.exe", L"C:program.exe", L"\\program.exe",
+            L"\\\\server\\share\\program.exe", L"\\\\?\\C:\\program.exe", L"\\\\.\\C:\\program.exe",
+            L"shell:AppsFolder", L"C:\\foo\\..\\program.exe", L"C:\\.\\program.exe",
+            L"C:\\foo\\\\program.exe", L"C:\\foo\\", L"C:\\foo.\\program.exe",
+            L"C:\\foo \\program.exe", L"C:\\foo\\program.exe:stream", L"C:\\a/b.exe",
+            L"C:\\foo\\NUL.txt", L"C:\\foo\\con .exe", L"C:\\COM¹\\program.exe",
+            L"C:\\LPT1.exe", L"C:\\foo\\program?.exe", L"C:\\foo\\bad\"name.exe"})
+            Check(!RevealPathEligible(path), "Explorer reveal rejects ambiguous or non-filesystem path");
+        Check(!RevealPathEligible(L"C:\\" + std::wstring(MAX_PATH, L'x')),
+            "Explorer reveal rejects paths exceeding PIDL API length limit");
+        const std::wstring embedded{L'C', L':', L'\\', L'a', L'\0', L'b'};
+        Check(!RevealPathEligible(embedded), "Explorer reveal rejects embedded NUL");
+    }
     lockpeek::WindowPlacement saved{};
     wcscpy_s(saved.monitor, L"\\\\.\\DISPLAY2");
     saved.x = 100; saved.y = 40;
@@ -756,6 +810,67 @@ void StopOwnedApp(Child& child, HWND window, UINT message, WPARAM w = 0) {
         WaitForSingleObject(child.p, 5000);
     }
 }
+struct ProcessDialogSearch {
+    DWORD pid;
+    HWND owner;
+    HWND dialog = nullptr;
+};
+BOOL CALLBACK FindProcessDialog(HWND window, LPARAM parameter) {
+    auto& search = *reinterpret_cast<ProcessDialogSearch*>(parameter);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid != search.pid || GetWindow(window, GW_OWNER) != search.owner ||
+        !IsWindowVisible(window) || !GetDlgItem(window, 324)) return TRUE;
+    search.dialog = window;
+    return FALSE;
+}
+void ProcessDetailsSmoke(HWND window, DWORD appPid) {
+    const HWND list = GetDlgItem(window, 108);
+    const HWND retry = GetDlgItem(window, 102);
+    DWORD_PTR count = 0;
+    bool ready = false;
+    for (int attempt = 0; list && retry && attempt < 300; ++attempt) {
+        if (IsWindowEnabled(retry) &&
+            SendMessageTimeoutW(list, LVM_GETITEMCOUNT, 0, 0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &count) && count > 0) {
+            ready = true;
+            break;
+        }
+        Sleep(100);
+    }
+    Check(ready, "file invocation displays own test-file holder after completed scan");
+    if (!ready) return;
+    DWORD_PTR ignored = 0, selected = 0;
+    const bool key = SendMessageTimeoutW(list, WM_KEYDOWN, VK_HOME, 0,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &ignored) != 0;
+    const bool row = key && SendMessageTimeoutW(list, LVM_GETNEXTITEM, static_cast<WPARAM>(-1),
+        LVNI_SELECTED, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &selected) &&
+        static_cast<INT_PTR>(selected) >= 0;
+    Check(row, "native list keyboard selects a process row");
+    if (!row) return;
+    const bool opened = PostMessageW(list, WM_KEYDOWN, VK_RETURN, 0) != FALSE;
+    ProcessDialogSearch search{appPid, window};
+    for (int i = 0; opened && !search.dialog && i < 80; ++i) {
+        EnumWindows(FindProcessDialog, reinterpret_cast<LPARAM>(&search));
+        if (!search.dialog) Sleep(50);
+    }
+    Check(search.dialog != nullptr, "Enter opens read-only process details");
+    if (!search.dialog) return;
+    const HWND field = GetDlgItem(search.dialog, 324);
+    wchar_t text[4096]{};
+    DWORD_PTR copied = 0;
+    const bool read = field && SendMessageTimeoutW(field, WM_GETTEXT, std::size(text),
+        reinterpret_cast<LPARAM>(text), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &copied) && copied > 0;
+    const std::wstring detail(text);
+    Check(read && (GetWindowLongPtrW(field, GWL_STYLE) & ES_READONLY) &&
+          detail.find(L"PID ") != std::wstring::npos &&
+          (detail.find(L"not a live process query") != std::wstring::npos ||
+           detail.find(L"не текущий запрос к процессу") != std::wstring::npos),
+          "process dialog contains read-only snapshot evidence and caveat");
+    PostMessageW(search.dialog, WM_CLOSE, 0, 0);
+    for (int i = 0; i < 80 && (IsWindow(search.dialog) || !IsWindowEnabled(window)); ++i) Sleep(50);
+    Check(!IsWindow(search.dialog) && IsWindowEnabled(window), "process details closes and restores owner");
+}
 void TrayLifecycleSmoke(const std::wstring& exe) {
     Child tray;
     if (!LaunchApp(exe, L"", tray)) { Check(false, "start no-argument tray application"); return; }
@@ -805,29 +920,37 @@ void TrayLifecycleSmoke(const std::wstring& exe) {
         DeleteFileW(temp);
         Check(false, "create Unicode and space-containing file path"); return;
     }
-    Child file;
-    if (LaunchApp(exe, L"--file " + lockpeek::QuoteArgument(path), file)) {
-        window = AwaitAppWindow(file);
-        Check(window && AwaitVisibility(window, true), "Explorer file invocation opens visible window");
-        const HWND field = window ? GetDlgItem(window, 109) : nullptr;
-        std::wstring value(path.size() + 1, L'\0');
-        DWORD_PTR length = 0;
-        bool selected = false;
-        for (int attempt = 0; field && attempt < 40; ++attempt) {
-            const LRESULT got = SendMessageTimeoutW(field, WM_GETTEXT,
-                static_cast<WPARAM>(value.size()), reinterpret_cast<LPARAM>(value.data()),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &length);
-            if (got && length == path.size() && std::wstring(value.c_str()) == path) {
-                selected = true;
-                break;
+    {
+        // The test itself owns a read handle to its temporary file. No unrelated
+        // process or persistent state is needed for the real GUI row smoke.
+        Handle holder(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        Check(holder.good(), "hold own temporary file for process-details GUI smoke");
+        Child file;
+        if (LaunchApp(exe, L"--file " + lockpeek::QuoteArgument(path), file)) {
+            window = AwaitAppWindow(file);
+            Check(window && AwaitVisibility(window, true), "Explorer file invocation opens visible window");
+            const HWND field = window ? GetDlgItem(window, 109) : nullptr;
+            std::wstring value(path.size() + 1, L'\0');
+            DWORD_PTR length = 0;
+            bool selected = false;
+            for (int attempt = 0; field && attempt < 40; ++attempt) {
+                const LRESULT got = SendMessageTimeoutW(field, WM_GETTEXT,
+                    static_cast<WPARAM>(value.size()), reinterpret_cast<LPARAM>(value.data()),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &length);
+                if (got && length == path.size() && std::wstring(value.c_str()) == path) {
+                    selected = true;
+                    break;
+                }
+                Sleep(50);
             }
-            Sleep(50);
-        }
-        Check(selected,
-              "Explorer file path selected exactly, including Cyrillic and spaces");
-        StopOwnedApp(file, window, WM_CLOSE);
-    } else Check(false, "launch Explorer file invocation");
-    DeleteFileW(path.c_str());
+            Check(selected,
+                  "Explorer file path selected exactly, including Cyrillic and spaces");
+            if (selected && holder.good()) ProcessDetailsSmoke(window, file.pid);
+            StopOwnedApp(file, window, WM_CLOSE);
+        } else Check(false, "launch Explorer file invocation");
+    }
+    Check(DeleteFileW(path.c_str()) != FALSE, "remove own GUI test file");
 }
 
 } // namespace

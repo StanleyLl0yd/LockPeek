@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <cstdint>
+#include <string>
 
 namespace lockpeek {
 enum class Language : uint32_t { Auto = 0, Russian = 1, English = 2 };
@@ -34,6 +35,7 @@ DWORD RequireOrdinaryToken();
 bool PreferencesEnglish(Preferences preferences);
 DWORD QueryAutostart(bool& enabled);
 DWORD SetAutostart(bool enabled);
+void ShowReadOnlyTextDialog(HWND owner, bool english, const wchar_t* caption, const std::wstring& text);
 void ShowAboutDialog(HWND owner, bool english);
 bool ShowSettingsDialog(HINSTANCE instance, HWND owner, bool english, bool elevated);
 }
