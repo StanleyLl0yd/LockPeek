@@ -22,7 +22,7 @@ Status: 2026-12-02. Scope: a lightweight, portable native Windows diagnostic uti
 
 Tracked in [#22](https://github.com/StanleyLl0yd/LockPeek/issues/22).
 
-- [ ] M4-A (0.3.0 candidate): diagnostic reason reporting, process details, copy path and report usability; explicit Explorer location action remains a separate safety-scoped follow-up.
+- [ ] M4-A (0.3.0 candidate): diagnostic reason reporting, process details, copy path, ordinary-user Explorer location selection and report usability.
 - [ ] M4-B: distinguish open-file evidence from actual deletion/sharing restrictions within supported Windows semantics.
 - [ ] M4-C: evaluate and implement optional manual process termination and individual file-handle closure, subject to the following mandatory safety gates:
   - Off by default; separate explicit opt-in in Settings and confirmation for every action with data-loss and instability warnings.

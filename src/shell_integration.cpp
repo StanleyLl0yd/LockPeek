@@ -3,8 +3,11 @@
 #include "shell_integration.h"
 #include "scanner.h"
 #include "settings.h"
+#include "diagnostics.h"
 #include <shellapi.h>
 #include <shlobj.h>
+#include <objbase.h>
+#pragma comment(lib, "ole32.lib")
 #include <string>
 #include <cwchar>
 
@@ -130,5 +133,40 @@ DWORD SetExplorerMenu(bool enabled) {
     const DWORD error = enabled ? InstallVerb() : RemoveVerb();
     if (error) return error;
     return RememberDisabled(!enabled);
+}
+HRESULT RevealRecordedExecutable(const std::wstring& path) {
+    const DWORD token = RequireOrdinaryToken();
+    if (token) return HRESULT_FROM_WIN32(token);
+    if (!RevealPathEligible(path)) return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+    const auto root = path.substr(0, 3);
+    if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED)
+        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    // Inspect each component before proceeding to the next; fail closed on
+    // observed reparse points, missing entries, or a non-file leaf.
+    // These are point-in-time checks, not a guarantee against replacement.
+    for (size_t first = 3; first < path.size();) {
+        const auto slash = path.find(L'\\', first);
+        const bool leaf = slash == std::wstring::npos;
+        const auto prefix = leaf ? path : path.substr(0, slash);
+        const DWORD attr = GetFileAttributesW(prefix.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            const DWORD error = GetLastError();
+            return HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE);
+        }
+        if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            (leaf && (attr & FILE_ATTRIBUTE_DIRECTORY)) ||
+            (!leaf && !(attr & FILE_ATTRIBUTE_DIRECTORY)))
+            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        if (leaf) break;
+        first = slash + 1;
+    }
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(init)) return init;
+    // Pass an item identifier, not a command line or executable verb.
+    const auto pidl = ILCreateFromPathW(path.c_str());
+    const HRESULT result = pidl ? SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0) : E_FAIL;
+    if (pidl) ILFree(pidl);
+    CoUninitialize();
+    return result;
 }
 } // namespace lockpeek

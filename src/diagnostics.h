@@ -1,5 +1,6 @@
 #pragma once
 #include "scanner.h"
+#include <string_view>
 
 namespace lockpeek {
 // Report the same uncertainty for every presentation, including counter-only
@@ -27,6 +28,39 @@ inline std::wstring DiagnosticReasons(const ScanResult& r, bool english) {
 }
 inline bool RecordedImageAvailable(const Hit& hit) noexcept {
     return hit.pid != 0 && hit.creation != 0 && !hit.image.empty();
+}
+// Deliberately narrow input for the Shell PIDL API (MAX_PATH including NUL).
+// Copy/details remain available for other recorded paths.
+inline bool RevealPathEligible(std::wstring_view path) noexcept {
+    if (path.size() < 4 || path.size() >= MAX_PATH ||
+        !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) ||
+        path[1] != L':' || path[2] != L'\\') return false;
+    for (size_t first = 3; first < path.size();) {
+        const auto slash = path.find(L'\\', first);
+        const auto end = slash == std::wstring_view::npos ? path.size() : slash;
+        const auto part = path.substr(first, end - first);
+        if (part.empty() || part.back() == L'.' || part.back() == L' ') return false;
+        for (const wchar_t c : part)
+            if (c < 32 || c == L'/' || c == L':' || c == L'"' || c == L'<' ||
+                c == L'>' || c == L'|' || c == L'?' || c == L'*') return false;
+        // Reject DOS device aliases even with an extension or spaces before it.
+        auto stem = part.substr(0, part.find(L'.'));
+        while (!stem.empty() && stem.back() == L' ') stem.remove_suffix(1);
+        wchar_t upper[8]{};
+        if (stem.size() < std::size(upper)) {
+            for (size_t i = 0; i < stem.size(); ++i)
+                upper[i] = stem[i] >= L'a' && stem[i] <= L'z' ? static_cast<wchar_t>(stem[i] - L'a' + L'A') : stem[i];
+            const std::wstring_view name(upper, stem.size());
+            if (name == L"CON" || name == L"PRN" || name == L"AUX" || name == L"NUL" ||
+                name == L"CONIN$" || name == L"CONOUT$" || name == L"CLOCK$" ||
+                (name.size() == 4 && (name.starts_with(L"COM") || name.starts_with(L"LPT")) &&
+                 ((name[3] >= L'0' && name[3] <= L'9') || name[3] == L'¹' ||
+                  name[3] == L'²' || name[3] == L'³'))) return false;
+        }
+        if (slash == std::wstring_view::npos) return true;
+        first = slash + 1;
+    }
+    return false;
 }
 inline std::wstring ProcessDetails(const Hit& hit, bool english) {
     const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };

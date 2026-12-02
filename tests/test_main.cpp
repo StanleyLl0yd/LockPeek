@@ -126,6 +126,21 @@ void UnitTests() {
             "file ID details preserve deletion-lock warning");
         hit.image.clear();
         Check(!RecordedImageAvailable(hit), "missing recorded image disables path copying");
+        Check(RevealPathEligible(L"C:\\Program Files\\Тест, 1\\program.exe") &&
+              RevealPathEligible(L"z:\\program.exe"),
+            "Explorer reveal accepts ordinary absolute drive paths with Unicode and spaces");
+        for (const auto* path : {L"", L"program.exe", L"C:program.exe", L"\\program.exe",
+            L"\\\\server\\share\\program.exe", L"\\\\?\\C:\\program.exe", L"\\\\.\\C:\\program.exe",
+            L"shell:AppsFolder", L"C:\\foo\\..\\program.exe", L"C:\\.\\program.exe",
+            L"C:\\foo\\\\program.exe", L"C:\\foo\\", L"C:\\foo.\\program.exe",
+            L"C:\\foo \\program.exe", L"C:\\foo\\program.exe:stream", L"C:\\a/b.exe",
+            L"C:\\foo\\NUL.txt", L"C:\\foo\\con .exe", L"C:\\COM¹\\program.exe",
+            L"C:\\LPT1.exe", L"C:\\foo\\program?.exe", L"C:\\foo\\bad\"name.exe"})
+            Check(!RevealPathEligible(path), "Explorer reveal rejects ambiguous or non-filesystem path");
+        Check(!RevealPathEligible(L"C:\\" + std::wstring(MAX_PATH, L'x')),
+            "Explorer reveal rejects paths exceeding PIDL API length limit");
+        const std::wstring embedded{L'C', L':', L'\\', L'a', L'\0', L'b'};
+        Check(!RevealPathEligible(embedded), "Explorer reveal rejects embedded NUL");
     }
     lockpeek::WindowPlacement saved{};
     wcscpy_s(saved.monitor, L"\\\\.\\DISPLAY2");
