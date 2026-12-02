@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include "../src/scanner.h"
 #include "../src/version.h"
+#include "../src/settings.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <array>
@@ -85,6 +86,28 @@ int HoldFile(const wchar_t* filename, const wchar_t* ready, const wchar_t* stop,
     return WaitForSingleObject(stopEvent.get(), 30000) == WAIT_OBJECT_0 ? 0 : 5;
 }
 void UnitTests() {
+    using lockpeek::Preferences;
+    using lockpeek::Language;
+    using lockpeek::Theme;
+    for (unsigned language = 0; language <= 2; ++language) {
+        for (unsigned theme = 0; theme <= 2; ++theme) {
+            const Preferences choice{static_cast<Language>(language), static_cast<Theme>(theme)};
+            Check(lockpeek::DecodePreferences(lockpeek::EncodePreferences(choice)) == choice,
+                  "UI preference encoding round trips");
+        }
+    }
+    Check(lockpeek::DecodePreferences(0x10000) == Preferences{} &&
+          lockpeek::DecodePreferences(3) == Preferences{} &&
+          lockpeek::DecodePreferences(0x0300) == Preferences{}, "invalid settings fall back to Auto");
+    Check(lockpeek::UseEnglish(Language::English, false) &&
+          !lockpeek::UseEnglish(Language::Russian, true) &&
+          lockpeek::UseEnglish(Language::Auto, true) &&
+          !lockpeek::UseEnglish(Language::Auto, false), "language override and system default");
+    Check(lockpeek::UseDark(Theme::Dark, false, false) &&
+          !lockpeek::UseDark(Theme::Light, true, false) &&
+          lockpeek::UseDark(Theme::Auto, true, false) &&
+          !lockpeek::UseDark(Theme::Dark, true, true), "theme override and high contrast precedence");
+
     using namespace lockpeek;
     WireResult wire{};
     wire.size = sizeof(wire);
@@ -445,6 +468,61 @@ bool LayoutAtCurrentSize(HWND window, const char* label) {
           "GUI summary and details do not overlap action buttons");
     return true;
 }
+struct SettingsSearch { HWND owner; DWORD pid; HWND dialog; };
+BOOL CALLBACK FindSettingsDialog(HWND window, LPARAM data) {
+    auto* search = reinterpret_cast<SettingsSearch*>(data);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid != search->pid || GetWindow(window, GW_OWNER) != search->owner) return TRUE;
+    if (!GetDlgItem(window, 311) || !GetDlgItem(window, 313) ||
+        !GetDlgItem(window, 319) || !GetDlgItem(window, IDCANCEL)) return TRUE;
+    search->dialog = window;
+    return FALSE;
+}
+void SettingsDialogSmoke(HWND owner, HWND button) {
+    if (!button) return;
+    if (!PostMessageW(owner, WM_COMMAND, MAKEWPARAM(111, BN_CLICKED), reinterpret_cast<LPARAM>(button))) {
+        Check(false, "settings command can be posted"); return;
+    }
+    SettingsSearch search{owner, 0, nullptr};
+    GetWindowThreadProcessId(owner, &search.pid);
+    for (int attempt = 0; attempt < 80; ++attempt) {
+        EnumWindows(FindSettingsDialog, reinterpret_cast<LPARAM>(&search));
+        if (search.dialog && IsWindowVisible(search.dialog)) break;
+        search.dialog = nullptr;
+        Sleep(50);
+    }
+    Check(search.dialog != nullptr, "native modal settings dialog opens");
+    if (!search.dialog) return;
+    for (const int id : {311, 313}) {
+        DWORD_PTR count = 0;
+        const HWND combo = GetDlgItem(search.dialog, id);
+        Check(combo && SendMessageTimeoutW(combo, CB_GETCOUNT, 0, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &count) && count == 3,
+            "settings dropdown has three choices");
+    }
+    HANDLE raw = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) {
+        Handle token(raw);
+        TOKEN_ELEVATION elevation{};
+        DWORD bytes = 0;
+        if (GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof(elevation), &bytes) &&
+            elevation.TokenIsElevated) {
+            Check(!IsWindowEnabled(GetDlgItem(search.dialog, 311)) &&
+                  !IsWindowEnabled(GetDlgItem(search.dialog, 313)) &&
+                  !IsWindowEnabled(GetDlgItem(search.dialog, 316)) &&
+                  !IsWindowEnabled(GetDlgItem(search.dialog, 317)) &&
+                  !IsWindowEnabled(GetDlgItem(search.dialog, 319)) &&
+                  !IsWindowEnabled(GetDlgItem(search.dialog, IDOK)),
+                  "elevated settings disables all persistent mutations");
+        }
+    }
+    // Cancel only: this hosted smoke never modifies the caller's registry.
+    PostMessageW(search.dialog, WM_CLOSE, 0, 0);
+    for (int attempt = 0; attempt < 80 && IsWindow(search.dialog); ++attempt) Sleep(50);
+    Check(!IsWindow(search.dialog) && IsWindowEnabled(owner), "cancel closes settings and restores main window");
+}
+
 void GuiLayoutSmoke(HWND window) {
     RECT original{};
     if (!GetWindowRect(window, &original)) {
@@ -472,6 +550,13 @@ void GuiLayoutSmoke(HWND window) {
               (GetWindowLongPtrW(button, GWL_STYLE) & WS_TABSTOP),
               "GUI action button retains native keyboard access and shared visual style");
     }
+    const HWND settings = GetDlgItem(window, 111);
+    Check(settings && IsWindowEnabled(settings) &&
+          (GetWindowLongPtrW(settings, GWL_STYLE) & WS_TABSTOP),
+          "GUI settings button is available and keyboard accessible");
+    RECT settingRect{}, modeRect{};
+    Check(ChildRect(window, 111, settingRect) && ChildRect(window, 110, modeRect) &&
+          settingRect.right <= modeRect.left, "settings button fits before mode badge");
     LayoutAtCurrentSize(window, "GUI layout controls visible at default size");
     // Force the small-window layout and check the same geometry. The main
     // process applies its own DPI-aware minimum bounds through WM_GETMINMAXINFO.
@@ -485,6 +570,7 @@ void GuiLayoutSmoke(HWND window) {
     } else {
         Check(false, "GUI minimum-size resize accepted");
     }
+    SettingsDialogSmoke(window, settings);
 }
 
 bool LaunchApp(const std::wstring& exe, const std::wstring& args, Child& child) {

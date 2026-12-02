@@ -73,6 +73,13 @@ GitHub Actions is configured to build Win32 x64 with `/MT`, run these tests, val
 - Explicit UAC launches a visible independent window with selected file preserved (or empty `--show` window). No cross-integrity forwarding or message filter relaxation. Test cancellation.
 - Hosted tests use `--show` for the existing GUI geometry smoke and a dedicated disposable-runner tray lifecycle/file invocation smoke. If the hosted token is elevated, visible elevated startup is exercised instead; if no notification icon can be created with an ordinary token, visible fallback is exercised; actual Explorer menu appearance and registration lifecycle require normal-user Windows client QA. The QA client script's automated preflight uses `--show`.
 
+## M3-A settings acceptance (0.2.0 candidate)
+
+- Open Settings from the main window and tray; check native keyboard navigation, RU/EN text and the read-only elevated view. Cancel language/theme changes; verify they are not saved. Save Auto/RU/EN and Auto/Light/Dark; restart the resident to apply language and verify high contrast overrides either theme.
+- In an ordinary disposable user account, inspect registration status; add/refresh and remove the Explorer verb, then check the selected language on refresh. Integration actions are immediate; canceling appearance changes does not undo them.
+- Windows startup is OFF in a clean account. Explicit Enable creates only the named current-user Run value with an absolute quoted EXE command and --startup; Disable removes only the exact command. Verify sign-in launches a hidden resident, Windows' own Startup Apps override, and collision/malformed-value refusal. Disable before relocation; no automatic adoption of stale or unrelated startup commands. Elevated settings must never write.
+- No selected file history, telemetry, additional dependencies, or scanner changes. Hosted tests cover pure settings encoding/theme precedence, settings-button geometry, opening/canceling the native dialog, dropdown contents, and disabled mutation controls for elevated runners. They do not write user preferences or startup entries. Actual dialog rendering, persistence and normal-user integration require client evidence.
+
 ## Client Windows 10/11 evidence procedure
 
 Use two fresh **x64 client** virtual machines, Windows 10 22H2 and Windows 11. Install neither a standalone VC++ Redistributable nor an additional .NET SDK/Desktop Runtime before the first LockPeek test. Use the **same** unsigned EXE from a single, exact-head, stable-MSVC qualification artifact. Keep its `build-info.txt` and SHA-256. A registry software listing alone cannot establish that an image is clean.

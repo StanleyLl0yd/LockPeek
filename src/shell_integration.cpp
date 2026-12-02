@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include "shell_integration.h"
 #include "scanner.h"
+#include "settings.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <string>
@@ -23,17 +24,6 @@ public:
     Key(const Key&) = delete;
     Key& operator=(const Key&) = delete;
 };
-
-DWORD OrdinaryToken() {
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return GetLastError();
-    TOKEN_ELEVATION elevation{};
-    DWORD size = 0;
-    const BOOL ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size);
-    const DWORD error = ok ? (elevation.TokenIsElevated ? ERROR_ACCESS_DENIED : ERROR_SUCCESS) : GetLastError();
-    CloseHandle(token);
-    return error;
-}
 
 DWORD WriteString(HKEY key, const wchar_t* name, const std::wstring& value) {
     return static_cast<DWORD>(RegSetValueExW(key, name, 0, REG_SZ,
@@ -75,7 +65,7 @@ DWORD InstallVerb() {
     if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
     const bool created = disposition == REG_CREATED_NEW_KEY;
     DWORD error = created ? WriteString(verb.value, kOwnerName, kOwner) : VerifyOwner(verb.value);
-    const bool russian = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
+    const bool russian = !PreferencesEnglish(LoadPreferences());
     if (!error) error = WriteString(verb.value, L"MUIVerb",
         russian ? L"Проверить, кем занят файл (LockPeek)" : L"Check what is using this file (LockPeek)");
     if (!error) error = WriteString(verb.value, L"Icon", QuoteArgument(exe) + L",0");
@@ -111,8 +101,19 @@ DWORD RemoveVerb() {
 }
 } // namespace
 
+DWORD QueryExplorerMenu(bool& registered) {
+    registered = false;
+    Key verb;
+    const LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, kVerb, 0, KEY_QUERY_VALUE, &verb.value);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
+    if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
+    const DWORD owner = VerifyOwner(verb.value);
+    if (!owner) registered = true;
+    return owner;
+}
+
 DWORD EnsureExplorerMenu() {
-    const DWORD token = OrdinaryToken();
+    const DWORD token = RequireOrdinaryToken();
     if (token) return token;
     DWORD disabled = 0, bytes = sizeof(disabled);
     const LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, kSettings, kDisabled,
@@ -124,7 +125,7 @@ DWORD EnsureExplorerMenu() {
 }
 
 DWORD SetExplorerMenu(bool enabled) {
-    const DWORD token = OrdinaryToken();
+    const DWORD token = RequireOrdinaryToken();
     if (token) return token;
     const DWORD error = enabled ? InstallVerb() : RemoveVerb();
     if (error) return error;
