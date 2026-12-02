@@ -107,7 +107,7 @@ class App {
     int U(int value) const {
         return MulDiv(value, static_cast<int>(WindowDpi(window_)), 96);
     }
-    void Rounded(HDC dc, const RECT& rect, COLORREF fill, COLORREF edge, int radius = 8) const {
+    void Rounded(HDC dc, const RECT& rect, COLORREF fill, COLORREF edge, int radius = 8, int stroke = 1) const {
         if (rect.right <= rect.left || rect.bottom <= rect.top) return;
         const int saved = SaveDC(dc);
         if (!saved) return;
@@ -115,10 +115,13 @@ class App {
         SelectObject(dc, GetStockObject(DC_PEN));
         SetDCBrushColor(dc, fill);
         SetDCPenColor(dc, edge);
+        HPEN outline = stroke > 1 ? CreatePen(PS_SOLID, U(stroke), edge) : nullptr;
+        if (outline) SelectObject(dc, outline);
         const int corner = highContrast_ ? 0 : U(radius);
         if (corner) RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, corner, corner);
         else Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
         RestoreDC(dc, saved);
+        if (outline) DeleteObject(outline);
     }
     static bool SystemPrefersDark() {
         DWORD light = 1;
@@ -860,7 +863,7 @@ private:
             fg = accentInk_;
             edge = fill;
         }
-        if (focused && !disabled) edge = primary ? ink_ : accent_;
+        if (focused && !disabled) edge = primary ? fg : accent_;
         if (highContrast_) {
             fill = disabled ? GetSysColor(COLOR_BTNFACE) :
                    primary || pressed ? GetSysColor(COLOR_HIGHLIGHT) : GetSysColor(COLOR_BTNFACE);
@@ -868,13 +871,13 @@ private:
                  primary || pressed ? GetSysColor(COLOR_HIGHLIGHTTEXT) : GetSysColor(COLOR_BTNTEXT);
             edge = ink_;
         }
-        Rounded(draw.hDC, rect, fill, edge, 10);
-        // The normal focus ring is a single, contrasting inset border, not
-        // a second dotted rectangle around the entire primary action.
+        // A single thick contrasting border replaces the old double focus ring.
         if (focused && !disabled && !highContrast_) {
             RECT ring = rect;
-            InflateRect(&ring, -U(2), -U(2));
-            Rounded(draw.hDC, ring, fill, primary ? fg : accent_, 8);
+            InflateRect(&ring, -U(1), -U(1));
+            Rounded(draw.hDC, ring, fill, edge, 10, 2);
+        } else {
+            Rounded(draw.hDC, rect, fill, edge, 10);
         }
         const int saved = SaveDC(draw.hDC);
         if (!saved) return;
@@ -1196,13 +1199,24 @@ private:
         case WM_NOTIFY: {
             const auto* nm = reinterpret_cast<const NMHDR*>(l);
             if (!nm || nm->hwndFrom != list_) break;
-            if (nm->code == LVN_GETEMPTYMARKUP) return FALSE;
+            if (nm->code == LVN_GETEMPTYMARKUP) {
+                if (!highContrast_) return FALSE;
+                auto* empty = reinterpret_cast<NMLVEMPTYMARKUP*>(l);
+                empty->dwFlags = EMF_CENTERED;
+                const wchar_t* message = busy_ ? Text(L"Scanning…", L"Выполняется проверка…") :
+                    selected_.empty() ? Text(L"Choose or drop a file", L"Выберите или перетащите файл") :
+                    (result_.win32Error || result_.timeout || result_.canceled) ?
+                        Text(L"Scan did not complete", L"Проверка не завершена") :
+                        Text(L"No confirmed matches", L"Подтверждённых совпадений нет");
+                wcscpy_s(empty->szMarkup, message);
+                return TRUE;
+            }
             if (nm->code == NM_CUSTOMDRAW) {
                 auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(l);
                 if (draw->nmcd.dwDrawStage == CDDS_PREPAINT)
                     return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
                 if (draw->nmcd.dwDrawStage == CDDS_POSTPAINT) {
-                    if (ListView_GetItemCount(list_) == 0) DrawEmptyList(draw->nmcd.hdc);
+                    if (!highContrast_ && ListView_GetItemCount(list_) == 0) DrawEmptyList(draw->nmcd.hdc);
                     return CDRF_DODEFAULT;
                 }
                 if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && !highContrast_) {
@@ -1210,6 +1224,9 @@ private:
                     if (!(ListView_GetItemState(list_, item, LVIS_SELECTED) & LVIS_SELECTED)) {
                         draw->clrText = ink_;
                         draw->clrTextBk = item % 2 ? alternate_ : surface_;
+                    } else if (dark_) {
+                        draw->clrText = GetSysColor(COLOR_HIGHLIGHTTEXT);
+                        draw->clrTextBk = GetSysColor(COLOR_HIGHLIGHT);
                     }
                     return CDRF_NEWFONT;
                 }

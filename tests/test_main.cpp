@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "../src/scanner.h"
+#include "../src/version.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <array>
@@ -452,7 +453,7 @@ void GuiLayoutSmoke(HWND window) {
     }
     wchar_t caption[128]{};
     GetWindowTextW(window, caption, static_cast<int>(std::size(caption)));
-    Check(std::wstring(caption).starts_with(L"LockPeek 0.1."), "GUI caption includes numeric application version");
+    Check(std::wstring(caption) == L"LockPeek " LOCKPEEK_VERSION_WIDE, "GUI caption includes numeric application version");
     const HWND file = GetDlgItem(window, 109);
     const HWND list = GetDlgItem(window, 108);
     wchar_t className[64]{};
