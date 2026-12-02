@@ -33,6 +33,14 @@ GitHub Actions is configured to build Win32 x64 with `/MT`, run these tests, val
 - Reject malformed LPK4 IPC (duplicate/zero PIDs, missing Win32 errors, inconsistent counts, excessive detail count). A record count over 256 must be reported as capped, not silently complete.
 - Compare two scans on the same client. Access failure counts are observations and do not establish PPL protection, file ownership or a deletion lock. Nothing is logged persistently or sent over the network.
 
+## Native UI refresh acceptance (v0.1.8)
+
+- Verify the embedded multi-size application icon, initial empty-state instructions, selected file and process list, standard/elevated mode label, and count/elapsed time.
+- Check keyboard navigation (Tab/Shift+Tab, Space), Ctrl+O, F5 and Ctrl+Shift+C; verify that copying reports success only after successful clipboard transfer.
+- Resize the window and move between displays at 100%, 150% and 200% DPI. Verify that long localized status text wraps, controls do not overlap, and list columns remain usable. Check English and Russian; test Windows high contrast and switching back.
+- Exercise file picking, drag/drop, initial command-line file, recheck, waiting/cancellation, UAC acceptance/cancellation, no matches, partial results and error states. The empty-state text must not imply a file is safe to delete. During a recheck, any visible prior results are labelled as previous results.
+- The GUI remains native Win32/Common Controls and GDI. No scanner/IPC/privilege changes or new runtime dependencies.
+
 ## Client Windows 10/11 evidence procedure
 
 Use two fresh **x64 client** virtual machines, Windows 10 22H2 and Windows 11. Install neither a standalone VC++ Redistributable nor an additional .NET SDK/Desktop Runtime before the first LockPeek test. Use the **same** unsigned EXE from a single, exact-head, stable-MSVC qualification artifact. Keep its `build-info.txt` and SHA-256. A registry software listing alone cannot establish that an image is clean.
