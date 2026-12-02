@@ -1,7 +1,7 @@
 #pragma once
 // Keep the window title, copied diagnostics and PE version resource aligned.
-#define LOCKPEEK_VERSION_NUMERIC 0,2,1,0
-#define LOCKPEEK_VERSION_TEXT "0.2.1"
+#define LOCKPEEK_VERSION_NUMERIC 0,2,2,0
+#define LOCKPEEK_VERSION_TEXT "0.2.2"
 #ifndef RC_INVOKED
 #define LOCKPEEK_WIDEN_INNER(s) L##s
 #define LOCKPEEK_WIDEN(s) LOCKPEEK_WIDEN_INNER(s)

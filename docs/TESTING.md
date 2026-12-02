@@ -87,6 +87,13 @@ GitHub Actions is configured to build Win32 x64 with `/MT`, run these tests, val
 - Minimized/maximized windows are not saved as normal geometry. No selected file paths or monitor history; only one versioned bounds record. Elevated instances may read geometry, never persist it.
 - Hosted unit tests exercise scaling, negative coordinates, clamping, missing monitors, tiny work areas and invalid records. Real multi-monitor behavior and ordinary-user persistence require client acceptance.
 
+## M3-C wait notification acceptance (0.2.2 candidate)
+
+- Notification preference is off by default. Enable in ordinary Settings; verify Save persists it, Cancel does not and previous language/theme settings are retained on update. Elevated Settings remains read-only.
+- Select a file held by a disposable test process. Explicitly start waiting, minimize the window, then release the holder. When previously observed matching handles are no longer visible, the ordinary resident requests one system notification; standalone and elevated windows request three taskbar flashes. Windows may suppress notifications. The result status remains authoritative.
+- Verify no notification on ordinary scans, initial absence, canceled waiting, replacement, errors, timeout, truncation or missing current file identity. Hiding to the tray stops repeated waiting as before. No implicit monitoring.
+- Verify partial and unpinned observations retain explicit uncertainty, do not reveal file paths in notifications and never assert successful unlock or deletion safety. Hosted unit tests exercise classification and gating; actual notifications, persistence and Windows suppression behavior require client QA.
+
 ## Client Windows 10/11 evidence procedure
 
 Use two fresh **x64 client** virtual machines, Windows 10 22H2 and Windows 11. Install neither a standalone VC++ Redistributable nor an additional .NET SDK/Desktop Runtime before the first LockPeek test. Use the **same** unsigned EXE from a single, exact-head, stable-MSVC qualification artifact. Keep its `build-info.txt` and SHA-256. A registry software listing alone cannot establish that an image is clean.

@@ -8,17 +8,19 @@ enum class Theme : uint32_t { Auto = 0, Light = 1, Dark = 2 };
 struct Preferences {
     Language language = Language::Auto;
     Theme theme = Theme::Auto;
+    bool waitNotifications = false;
     bool operator==(const Preferences&) const = default;
 };
 
 // Versioned, single DWORD: one coherent update, no file paths or credentials.
 constexpr DWORD EncodePreferences(Preferences p) noexcept {
-    return static_cast<DWORD>(p.language) | (static_cast<DWORD>(p.theme) << 8);
+    return static_cast<DWORD>(p.language) | (static_cast<DWORD>(p.theme) << 8) |
+           (p.waitNotifications ? 0x10000u : 0u);
 }
 constexpr Preferences DecodePreferences(DWORD value) noexcept {
-    if ((value & 0xFFFF0000u) || (value & 0xFFu) > 2 || ((value >> 8) & 0xFFu) > 2)
+    if ((value & 0xFFFE0000u) || (value & 0xFFu) > 2 || ((value >> 8) & 0xFFu) > 2)
         return {};
-    return {static_cast<Language>(value & 0xFFu), static_cast<Theme>((value >> 8) & 0xFFu)};
+    return {static_cast<Language>(value & 0xFFu), static_cast<Theme>((value >> 8) & 0xFFu), (value & 0x10000u) != 0};
 }
 constexpr bool UseEnglish(Language language, bool systemEnglish) noexcept {
     return language == Language::Auto ? systemEnglish : language == Language::English;

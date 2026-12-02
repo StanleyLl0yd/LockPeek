@@ -16,3 +16,5 @@
 - When the initially selected file cannot be opened even for attributes (e.g. exclusive sharing), LockPeek cannot pin its file ID. A later complete scan may report that matching handles are no longer visible **at the path**, but cannot prove the original file identity survived in the meantime. The message is explicitly weaker than a pinned-ID result.
 
 - A partial scan may show that previously detected handles are no longer visible and stop polling with an **explicitly uncertain** notice; this is not proof of release. Errors, timeouts, truncation, and missing target identity never trigger this observation. Manual Win10/11 GUI verification remains required.
+
+- Optional wait notifications are best effort; Windows can suppress them. The ordinary resident requests a notification on its existing icon, while standalone/elevated windows request bounded taskbar attention. No filename or path is included. Closing/hiding stops repeated waiting; notification settings do not enable implicit monitoring. A notification never guarantees release.
