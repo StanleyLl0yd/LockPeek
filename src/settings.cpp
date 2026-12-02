@@ -9,14 +9,15 @@
 namespace lockpeek {
 namespace {
 constexpr wchar_t kSettings[] = L"Software\\StanleyLl0yd\\LockPeek";
-constexpr wchar_t kPreferences[] = L"UiPreferencesV1";
+constexpr wchar_t kPreferences[] = L"UiPreferencesV2";
+constexpr wchar_t kPreviousPreferences[] = L"UiPreferencesV1";
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"StanleyLl0yd.LockPeek";
 constexpr int kDialog = 301, kLanguageLabel = 310, kLanguage = 311,
               kThemeLabel = 312, kTheme = 313, kPreferenceNote = 314,
               kMenuLabel = 315, kMenuAdd = 316, kMenuRemove = 317,
               kStartupLabel = 318, kStartupToggle = 319, kIntegrationNote = 320,
-              kAbout = 321;
+              kAbout = 321, kWaitNotifications = 322;
 
 class Key {
 public:
@@ -117,6 +118,11 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
                         L"В повышенном режиме только просмотр. Измените настройки в обычном окне.") :
             state->Text(L"Theme applies to this window after Save. Language applies to new processes; restart the tray.",
                         L"Тема применяется к этому окну после сохранения. Язык — при новом запуске; перезапустите трей."));
+        SetDlgItemTextW(dialog, kWaitNotifications,
+            state->Text(L"Notify when previously found handles are no longer visible",
+                        L"Уведомлять, если ранее найденные дескрипторы больше не видны"));
+        CheckDlgButton(dialog, kWaitNotifications, state->initial.waitNotifications ? BST_CHECKED : BST_UNCHECKED);
+        EnableWindow(GetDlgItem(dialog, kWaitNotifications), !state->elevated);
         SetDlgItemTextW(dialog, kMenuAdd, state->Text(L"Add / refresh", L"Добавить / обновить"));
         SetDlgItemTextW(dialog, kMenuRemove, state->Text(L"Remove", L"Удалить"));
         SetDlgItemTextW(dialog, kIntegrationNote,
@@ -146,7 +152,8 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
             ErrorBox(dialog, *state, ERROR_INVALID_DATA);
             return TRUE;
         }
-        const Preferences next{static_cast<Language>(language), static_cast<Theme>(theme)};
+        const Preferences next{static_cast<Language>(language), static_cast<Theme>(theme),
+            IsDlgButtonChecked(dialog, kWaitNotifications) == BST_CHECKED};
         const DWORD error = next == state->initial ? ERROR_SUCCESS : SavePreferences(next);
         if (error) ErrorBox(dialog, *state, error);
         else EndDialog(dialog, IDOK);
@@ -181,8 +188,15 @@ DWORD RequireOrdinaryToken() {
 
 Preferences LoadPreferences() {
     DWORD value = 0, bytes = sizeof(value);
-    return RegGetValueW(HKEY_CURRENT_USER, kSettings, kPreferences,
-        RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS ? DecodePreferences(value) : Preferences{};
+    LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, kSettings, kPreferences,
+        RRF_RT_REG_DWORD, nullptr, &value, &bytes);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
+        bytes = sizeof(value);
+        status = RegGetValueW(HKEY_CURRENT_USER, kSettings, kPreviousPreferences,
+            RRF_RT_REG_DWORD, nullptr, &value, &bytes);
+        if (status == ERROR_SUCCESS && (value & 0xFFFF0000u)) return {};
+    }
+    return status == ERROR_SUCCESS ? DecodePreferences(value) : Preferences{};
 }
 
 DWORD SavePreferences(Preferences preferences) {

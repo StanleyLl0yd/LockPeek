@@ -6,6 +6,7 @@
 #include "shell_integration.h"
 #include "settings.h"
 #include "placement.h"
+#include "wait_observation.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -484,6 +485,28 @@ class App {
         ShowStatus(summary, details, result_.win32Error ? Tone::Error :
                    (result_.timeout || incomplete) ? Tone::Caution : Tone::Neutral);
     }
+    void NotifyWait(const wchar_t* summary, const wchar_t* details, WaitObservation observation) {
+        if (!NotifyWaitObservation(preferences_.waitNotifications, observation)) return;
+        // Only the ordinary resident owns a notification icon. Separate
+        // and elevated windows use bounded taskbar attention instead.
+        if (resident_ && trayAdded_ && !elevated_) {
+            NOTIFYICONDATAW icon{};
+            icon.cbSize = sizeof(icon);
+            icon.hWnd = window_;
+            icon.uID = kTrayIconId;
+            icon.uFlags = NIF_INFO;
+            wcsncpy_s(icon.szInfoTitle, summary, _TRUNCATE);
+            wcsncpy_s(icon.szInfo, details, _TRUNCATE);
+            icon.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME;
+            if (Shell_NotifyIconW(NIM_MODIFY, &icon)) return;
+        }
+        FLASHWINFO flash{};
+        flash.cbSize = sizeof(flash);
+        flash.hwnd = window_;
+        flash.dwFlags = FLASHW_TRAY;
+        flash.uCount = 3;
+        FlashWindowEx(&flash);
+    }
     void Finish() {
         if (thread_.joinable()) thread_.join();
         busy_ = false;
@@ -493,8 +516,9 @@ class App {
             return;
         }
         RefreshList();
-        if (waiting_ && waitIdentityPinned_ && result_.targetIdentityAvailable &&
-            (waitVolume_ != result_.targetVolume || waitFileId_ != result_.targetFileId)) {
+        const auto observation = EvaluateWaitObservation(waiting_, hadMatches_, waitIdentityPinned_,
+            waitVolume_, waitFileId_, result_);
+        if (observation == WaitObservation::Replaced) {
             waiting_ = false;
             KillTimer(window_, kWaitTimer);
             ShowStatus(Text(L"Waiting stopped: file changed", L"Ожидание остановлено: файл заменён"),
@@ -509,31 +533,36 @@ class App {
             waitFileId_ = result_.targetFileId;
             waitIdentityPinned_ = true;
         }
-        // A previously unopenable file can become inspectable after its owner
-        // closes an exclusive handle. Do not wait forever just because we could
-        // not pin its ID in the initial scan. The weaker conclusion is explicitly
-        // labelled as path-based and never asserts release of the original file.
-        if (waiting_ && hadMatches_ && NoMatchingHandlesObserved(result_)) {
+        if (observation != WaitObservation::None) {
             waiting_ = false;
             KillTimer(window_, kWaitTimer);
-            if (result_.partial || result_.inaccessible || result_.uninspectable) {
-                ShowStatus(Text(L"Previously found handles are no longer visible",
-                                L"Ранее найденные дескрипторы больше не видны"),
-                           waitIdentityPinned_ ?
-                           Text(L"Scan incomplete; the file may still be held. Deletion is not guaranteed.",
-                                L"Проверка неполная. Файл может всё ещё удерживаться. Удаление не гарантировано.") :
-                           Text(L"Scan incomplete and original file identity unknown. It may still be held or replaced.",
-                                L"Проверка неполная, исходный файл не опознан. Он мог измениться или всё ещё удерживаться."));
-            } else if (waitIdentityPinned_) {
-                ShowStatus(Text(L"Previously found handles are no longer visible",
-                                L"Ранее найденные дескрипторы больше не видны"),
-                           Text(L"Release cannot be guaranteed; deletion may still be blocked.",
-                                L"Освобождение не гарантировано, удаление всё ещё может быть заблокировано."));
-            } else {
-                ShowStatus(Text(L"No matching handles visible at this path",
-                                L"По этому пути совпадающих дескрипторов не видно"),
-                           Text(L"The original file identity could not be verified; it may have changed.",
-                                L"Исходная идентичность файла не подтверждена. Он мог измениться."));
+            const wchar_t* summary = Text(L"Previously found handles are no longer visible",
+                                          L"Ранее найденные дескрипторы больше не видны");
+            const wchar_t* details = nullptr;
+            switch (observation) {
+            case WaitObservation::PartialPinned:
+                details = Text(L"Scan incomplete; the file may still be held. Deletion is not guaranteed.",
+                               L"Проверка неполная. Файл может всё ещё удерживаться. Удаление не гарантировано.");
+                break;
+            case WaitObservation::PartialUnpinned:
+                details = Text(L"Scan incomplete and original file identity unknown. It may still be held or replaced.",
+                               L"Проверка неполная, исходный файл не опознан. Он мог измениться или всё ещё удерживаться.");
+                break;
+            case WaitObservation::MissingPinned:
+                details = Text(L"Release cannot be guaranteed; deletion may still be blocked.",
+                               L"Освобождение не гарантировано, удаление всё ещё может быть заблокировано.");
+                break;
+            case WaitObservation::MissingUnpinned:
+                summary = Text(L"No matching handles visible at this path",
+                               L"По этому пути совпадающих дескрипторов не видно");
+                details = Text(L"The original file identity could not be verified; it may have changed.",
+                               L"Исходная идентичность файла не подтверждена. Он мог измениться.");
+                break;
+            default: break;
+            }
+            if (details) {
+                ShowStatus(summary, details);
+                NotifyWait(summary, details, observation);
             }
         }
         if (!result_.hits.empty()) hadMatches_ = true;

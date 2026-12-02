@@ -4,6 +4,7 @@
 #include "../src/version.h"
 #include "../src/settings.h"
 #include "../src/placement.h"
+#include "../src/wait_observation.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <array>
@@ -136,9 +137,14 @@ void UnitTests() {
                   "UI preference encoding round trips");
         }
     }
-    Check(lockpeek::DecodePreferences(0x10000) == Preferences{} &&
+    Check(lockpeek::DecodePreferences(0x20000) == Preferences{} &&
           lockpeek::DecodePreferences(3) == Preferences{} &&
           lockpeek::DecodePreferences(0x0300) == Preferences{}, "invalid settings fall back to Auto");
+    Check(lockpeek::DecodePreferences(0x10000).waitNotifications &&
+          !lockpeek::DecodePreferences(0).waitNotifications &&
+          lockpeek::DecodePreferences(lockpeek::EncodePreferences({Language::Russian, Theme::Dark, true})) ==
+              Preferences{Language::Russian, Theme::Dark, true},
+          "notification preference is opt-in and round trips");
     Check(lockpeek::UseEnglish(Language::English, false) &&
           !lockpeek::UseEnglish(Language::Russian, true) &&
           lockpeek::UseEnglish(Language::Auto, true) &&
@@ -315,6 +321,46 @@ void UnitTests() {
           "reject extended GLOBALROOT device namespace");
     Check(NormalizePath(L"\\\\?\\Volume{11111111-1111-1111-1111-111111111111}\\x").empty(),
           "reject extended volume namespace rather than misresolve it");
+    {
+        using lockpeek::WaitObservation;
+        const std::array<uint8_t, 16> id{};
+        ScanResult result{};
+        result.targetIdentityAvailable = true;
+        auto evaluate = [&](bool waiting, bool had, bool pinned) {
+            return lockpeek::EvaluateWaitObservation(waiting, had, pinned, 0, id, result);
+        };
+        Check(evaluate(false, true, true) == WaitObservation::None &&
+              evaluate(true, false, true) == WaitObservation::None,
+              "notification requires explicit waiting and previous matches");
+        Check(evaluate(true, true, true) == WaitObservation::MissingPinned &&
+              evaluate(true, true, false) == WaitObservation::MissingUnpinned,
+              "notification distinguishes original identity from path observation");
+        result.partial = true;
+        Check(evaluate(true, true, true) == WaitObservation::PartialPinned &&
+              evaluate(true, true, false) == WaitObservation::PartialUnpinned,
+              "notification retains partial-scan uncertainty");
+        result.targetVolume = 1;
+        Check(evaluate(true, true, true) == WaitObservation::Replaced,
+              "changed file identity suppresses release observation");
+        result.targetVolume = 0;
+        result.timeout = true;
+        Check(evaluate(true, true, true) == WaitObservation::None, "no notification on timeout");
+        result.timeout = false; result.canceled = true;
+        Check(evaluate(true, true, true) == WaitObservation::None, "no notification on cancellation");
+        result.canceled = false; result.truncated = true;
+        Check(evaluate(true, true, true) == WaitObservation::None, "no notification on truncation");
+        result.truncated = false; result.win32Error = ERROR_ACCESS_DENIED;
+        Check(evaluate(true, true, true) == WaitObservation::None, "no notification on Win32 error");
+        result.win32Error = 0; result.ntstatus = 1;
+        Check(evaluate(true, true, true) == WaitObservation::None, "no notification on NTSTATUS error");
+        result.ntstatus = 0; result.targetIdentityAvailable = false;
+        Check(evaluate(true, true, true) == WaitObservation::None, "no notification without current identity");
+        Check(!lockpeek::NotifyWaitObservation(false, WaitObservation::MissingPinned) &&
+              !lockpeek::NotifyWaitObservation(true, WaitObservation::None) &&
+              !lockpeek::NotifyWaitObservation(true, WaitObservation::Replaced) &&
+              lockpeek::NotifyWaitObservation(true, WaitObservation::PartialUnpinned),
+              "notification gate rejects opt-out, no observation and replacement");
+    }
     ScanResult observed{};
     Check(!NoMatchingHandlesObserved(observed), "waiting does not infer release without file identity");
     observed.targetIdentityAvailable = true;
@@ -553,6 +599,7 @@ void SettingsDialogSmoke(HWND owner, HWND button) {
                   !IsWindowEnabled(GetDlgItem(search.dialog, 316)) &&
                   !IsWindowEnabled(GetDlgItem(search.dialog, 317)) &&
                   !IsWindowEnabled(GetDlgItem(search.dialog, 319)) &&
+                  !IsWindowEnabled(GetDlgItem(search.dialog, 322)) &&
                   !IsWindowEnabled(GetDlgItem(search.dialog, IDOK)),
                   "elevated settings disables all persistent mutations");
         }
