@@ -4,14 +4,22 @@
 
 `LockPeekTests.exe` performs deterministic unit checks for IPC validation, native-handle buffer bounds, path and command-line escaping, and Unicode acceptance. It then creates **its own** temporary file and launches two child file holders without delete sharing. Where the filesystem supports hard links, the test also checks volume/file-ID matching through an alternative path. A third file holder allows delete sharing to confirm that the scanner reports an open handle without assuming that it blocks deletion. `RunIsolatedScan` must discover both child PIDs; after cooperative release it must stop listing them. A missing file must report a Win32 error. All temporary files and handles are owned and cleaned up by the test program.
 
-GitHub Actions is configured to build Win32 x64 with `/MT`, run these tests, validate imports, PE hardening and file size, and upload the unsigned binary and diagnostic report as CI artifacts. When the runner has stable MSVC 14.51 rather than 14.52+, CI uses an explicitly marked **provisional** `/std:c++23preview` development run. That run can validate behavior but cannot qualify a 1.0 release. Workflows have only `contents: read` permissions.
+GitHub Actions is configured to build Win32 x64 with `/MT`, run these tests, validate imports, PE hardening and file size, and upload the unsigned binary and diagnostic report as CI artifacts. When the runner has stable MSVC 14.51 rather than 14.52+, CI uses an explicitly marked **provisional** `/std:c++23preview` development run. That run can validate behavior but cannot qualify a published release. The build/test workflows have only `contents: read` permissions; publication is separately authorized.
 
-## Provisional Windows verification (11 November 2026)
+## Historical provisional Windows verification (11 November 2026)
 
 - [Exact-head Windows CI #20](https://github.com/StanleyLl0yd/LockPeek/actions/runs/42992621400) passed **47/47** native unit/integration checks on PR head `18b3273598ccb51391fea5d5ee3e72e33e99ea60`, including the bounded IPC scanner, waiting uncertainty gates, Unicode, two holders, hard links, delete sharing, missing files and cancellation.
 - Windows Server 2025 hosted runner; Visual Studio 2026/MSVC 19.51.36260, **provisional** `/std:c++23preview`.
 - Executable: 230,400 bytes; only seven Windows system DLL imports. No dynamic VC++ CRT imports; manifest/CFG/ASLR/DEP checks passed. GUI idle startup and forged-message smoke passed on the server runner. The binary's SHA-256 must be read from the corresponding run's `build-info.txt`.
 - **None** of these checks qualifies a clean Windows 10/11 client deployment or a stable 14.52+ C++23 build.
+
+## Latest release qualification (0.1.10, 2 December 2026)
+
+- [Windows CI](https://github.com/StanleyLl0yd/LockPeek/actions/runs/46862371796) and [Stable MSVC C++23](https://github.com/StanleyLl0yd/LockPeek/actions/runs/46862371813) passed on exact PR #14 head `750a39b4848fd56af23e8d6a066ac25248a0dc04`. Stable compiler: 19.52.37029, `/std:c++23`, native failures 0, GUI layout smoke failures 0.
+- [Publisher](https://github.com/StanleyLl0yd/LockPeek/actions/runs/46862671795) succeeded: protected squash merge, matching source tree, verified release assets and tag `v0.1.10` pointing to `a2b47489719eb30909a3656b93648117ecf84db2`.
+- Released EXE SHA-256: `f40d458d03e5b95a79a3c36415dd950eedf61967cf8c1633a44c008547a227b5`. Qualification refers to the tested tree; do not describe it as a separate post-merge CI run.
+- Client evidence already confirms the 0.1.7 performance fix for the owner's workload: 172 ms ordinary / 187 ms elevated, same Excel PID/File ID, 177 versus 13 inaccessible PIDs, 17 versus 37 deliberately skipped pathname queries. SeDebugPrivilege was enabled and verified. Both results were explicitly incomplete. Later versions preserve the scanner.
+- Owner screenshot review accepted the 0.1.9 design as a basis and requested smaller text/controls. Visual acceptance of 0.1.10 remains open.
 
 ## Slow final-path regression acceptance (v0.1.7)
 
@@ -30,7 +38,7 @@ GitHub Actions is configured to build Win32 x64 with `/MT`, run these tests, val
 
 - Copy report after ordinary and elevated scans. Check `PROCESS_DUP_HANDLE` access failure total, per-error counts, and individual PID/error records; preserve the existing one-line GUI summary.
 - Check that a PID whose creation time cannot be verified appears as `[name unavailable]`, not a potentially reused image name; name attribution must not request extra privileges or misidentify the process.
-- Reject malformed LPK4 IPC (duplicate/zero PIDs, missing Win32 errors, inconsistent counts, excessive detail count). A record count over 256 must be reported as capped, not silently complete.
+- Reject malformed IPC (originally LPK4, currently LPK6) (duplicate/zero PIDs, missing Win32 errors, inconsistent counts, excessive detail count). A record count over 256 must be reported as capped, not silently complete.
 - Compare two scans on the same client. Access failure counts are observations and do not establish PPL protection, file ownership or a deletion lock. Nothing is logged persistently or sent over the network.
 
 ## Native UI refresh acceptance (v0.1.8)
@@ -76,13 +84,13 @@ The script rejects a hash mismatch, Windows Server and non-x64 machines, then st
 6. Explicit UAC acceptance and user-cancelled UAC. Elevated drag/drop from unelevated Explorer may be blocked by UIPI; it must not be represented as supported.
 7. Idle and scanning CPU/memory, GUI responsiveness, and absence of orphaned scanner workers after normal completion/cancellation.
 
-For every test, record PASS/FAIL/NOT-TESTED with screenshots or a reproducible note. Attach both VM reports and the manual test matrix to PR #1. The release gate is **not** closed when any mandatory case is missing.
+For every test, record PASS/FAIL/NOT-TESTED with screenshots or a reproducible note. Attach both VM reports and the manual test matrix to [issue #2](https://github.com/StanleyLl0yd/LockPeek/issues/2). Full client acceptance is **not** complete when any mandatory case is missing.
 
-## Remaining release blockers and manual QA
+## Remaining manual QA and future release gates
 
-- Build with **confirmed stable** MSVC 14.52+ using `/std:c++23`. A 14.51 preview-language build is not release-qualified.
+- For future releases, retain the confirmed stable MSVC 14.52+ `/std:c++23` qualification, exact-head required checks, protected squash merge, source-tree and artifact verification. A 14.51 preview-language build is not release-qualified.
 - Boot clean **Windows 10 x64** and **Windows 11 x64** systems without VC++ Redistributable or .NET installations; verify standalone startup and that only system DLLs are needed.
 - Exercise GUI selection, Explorer drag/drop, keyboard access, copy-to-clipboard, recheck, scaling at 100%/150%/200%, Russian/English UI, Unicode and extended paths, and user-canceled UAC.
 - Exercise waiting with an exclusive file holder, explicit cancellation, holder exit, and path replacement between scans; confirm messages never promise deletion is safe.
 - Check actual memory/CPU at idle and during a scan, and failure behavior against inaccessible processes and a deliberately slow filter/network path.
-- Before merge, attach clean-machine QA evidence, require successful exact-head CI in the main branch ruleset, and perform the final repository-wide verification. Do not create a GitHub Release without separate authorization.
+- Keep outstanding clean-machine evidence explicitly open. Do not mark manual QA passed based solely on hosted CI or the existence of a release. Publication requires authorization and successful automated release gates.
