@@ -41,6 +41,14 @@ GitHub Actions is configured to build Win32 x64 with `/MT`, run these tests, val
 - Exercise file picking, drag/drop, initial command-line file, recheck, waiting/cancellation, UAC acceptance/cancellation, no matches, partial results and error states. The empty-state text must not imply a file is safe to delete. During a recheck, any visible prior results are labelled as previous results.
 - The GUI remains native Win32/Common Controls and GDI. No scanner/IPC/privilege changes or new runtime dependencies.
 
+## Native theme polish acceptance (v0.1.9)
+
+- Verify Windows Explorer EXE Details, window caption and copied report identify the same version. Confirm the application icon remains embedded.
+- Verify unified buttons (enabled/disabled/hover/pressed/keyboard focus), the UAC shield, rounded file field with visible placeholder, mode pill, status icon, softened table header and larger native report rows.
+- Switch Windows app color mode from light to dark and back while the application is open. High contrast takes precedence over both. Windows 11 supports the documented DWM caption attribute; on older builds, the native title bar and system dialogs/scrollbars may retain their system style. No private DWM or UxTheme ordinals, no theme setting writes.
+- Check empty, scanning, canceled/error and confirmed-match states, and the explicit partial-result warning. The edit remains read-only and selectable; the list remains a native accessible report control. Test keyboard navigation and copy, EN/RU labels, mixed 100%/150%/200% DPI, default/minimum size and long status details.
+- Automated GUI smoke checks native control types, read-only path field, versioned caption and basic geometry. They do not prove theme rendering, screen-reader behavior or visual acceptance. Use actual client Windows for those checks.
+
 ## Client Windows 10/11 evidence procedure
 
 Use two fresh **x64 client** virtual machines, Windows 10 22H2 and Windows 11. Install neither a standalone VC++ Redistributable nor an additional .NET SDK/Desktop Runtime before the first LockPeek test. Use the **same** unsigned EXE from a single, exact-head, stable-MSVC qualification artifact. Keep its `build-info.txt` and SHA-256. A registry software listing alone cannot establish that an image is clean.

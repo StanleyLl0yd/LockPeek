@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include "../src/scanner.h"
 #include <windows.h>
+#include <commctrl.h>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -416,18 +417,22 @@ bool ChildRect(HWND window, int id, RECT& rect) {
     return child && IsWindowVisible(child) && GetWindowRect(child, &rect);
 }
 bool LayoutAtCurrentSize(HWND window, const char* label) {
-    RECT client{}, choose{}, scan{}, wait{}, copy{}, admin{}, list{}, summary{}, details{};
+    RECT client{}, choose{}, scan{}, wait{}, copy{}, admin{}, list{}, summary{}, details{}, file{}, mode{};
     const bool found = ClientRectOnScreen(window, client) &&
         ChildRect(window, 101, choose) && ChildRect(window, 102, scan) &&
         ChildRect(window, 103, wait) && ChildRect(window, 104, copy) &&
         ChildRect(window, 105, admin) && ChildRect(window, 106, summary) &&
-        ChildRect(window, 107, details) && ChildRect(window, 108, list);
+        ChildRect(window, 107, details) && ChildRect(window, 108, list) &&
+        ChildRect(window, 109, file) && ChildRect(window, 110, mode);
     Check(found, label);
     if (!found) return false;
     Check(choose.left >= client.left && choose.right <= client.right &&
           choose.top >= client.top && choose.bottom <= client.bottom &&
           admin.left >= client.left && admin.right <= client.right &&
           admin.bottom <= client.bottom, "GUI controls remain within client bounds");
+    Check(file.left >= client.left && file.right < choose.left && file.top >= choose.top &&
+          file.bottom <= choose.bottom && mode.right <= client.right && mode.bottom < file.top,
+          "GUI file field and mode badge fit above the results");
     Check(scan.top == wait.top && wait.top == copy.top && copy.top == admin.top &&
           scan.right < wait.left && wait.right < copy.left && copy.right < admin.left,
           "GUI action buttons align and do not overlap");
@@ -444,6 +449,27 @@ void GuiLayoutSmoke(HWND window) {
     if (!GetWindowRect(window, &original)) {
         Check(false, "GUI window rectangle available");
         return;
+    }
+    wchar_t caption[128]{};
+    GetWindowTextW(window, caption, static_cast<int>(std::size(caption)));
+    Check(std::wstring(caption).starts_with(L"LockPeek 0.1."), "GUI caption includes numeric application version");
+    const HWND file = GetDlgItem(window, 109);
+    const HWND list = GetDlgItem(window, 108);
+    wchar_t className[64]{};
+    if (file) GetClassNameW(file, className, static_cast<int>(std::size(className)));
+    Check(file && _wcsicmp(className, L"Edit") == 0 &&
+          (GetWindowLongPtrW(file, GWL_STYLE) & ES_READONLY),
+          "GUI file field remains a native read-only edit");
+    className[0] = L'\0';
+    if (list) GetClassNameW(list, className, static_cast<int>(std::size(className)));
+    Check(list && _wcsicmp(className, L"SysListView32") == 0 &&
+          (GetWindowLongPtrW(list, GWL_STYLE) & LVS_TYPEMASK) == LVS_REPORT,
+          "GUI results remain a native report list");
+    for (int id = 101; id <= 105; ++id) {
+        const HWND button = GetDlgItem(window, id);
+        Check(button && (GetWindowLongPtrW(button, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW &&
+              (GetWindowLongPtrW(button, GWL_STYLE) & WS_TABSTOP),
+              "GUI action button retains native keyboard access and shared visual style");
     }
     LayoutAtCurrentSize(window, "GUI layout controls visible at default size");
     // Force the small-window layout and check the same geometry. The main
