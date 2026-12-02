@@ -2,13 +2,12 @@
 #define NOMINMAX
 #include "app.h"
 #include "scanner.h"
+#include "shell_integration.h"
 #include <shellapi.h>
 #include <string>
 #pragma comment(lib, "shell32.lib")
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
-    // No process elevation or persistent services by default.
-    // Per-monitor v2 DPI awareness is available on supported Windows 10/11.
     using SetDpiContext = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
     auto* setDpi = reinterpret_cast<SetDpiContext>(
         GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext"));
@@ -16,17 +15,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         SetProcessDPIAware();
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return 2;
     std::wstring path;
-    bool worker = false;
-    if (argv) {
-        if (argc == 3 && std::wstring(argv[1]) == L"--scan-worker") {
-            worker = true;
-            path = argv[2];
-        } else if (argc == 2) {
-            path = argv[1];
-        }
-        LocalFree(argv);
+    enum class Mode { Tray, Window, Worker, Register, Unregister, Invalid };
+    Mode mode = Mode::Invalid;
+    if (argc == 1) mode = Mode::Tray;
+    else if (argc == 2) {
+        const std::wstring arg = argv[1];
+        if (arg == L"--show") mode = Mode::Window;
+        else if (arg == L"--register-menu") mode = Mode::Register;
+        else if (arg == L"--unregister-menu") mode = Mode::Unregister;
+        else if (!arg.empty() && !arg.starts_with(L"--")) { path = arg; mode = Mode::Window; }
+    } else if (argc == 3) {
+        const std::wstring arg = argv[1];
+        if (arg == L"--scan-worker") { mode = Mode::Worker; path = argv[2]; }
+        else if (arg == L"--file" && argv[2][0]) { mode = Mode::Window; path = argv[2]; }
     }
-    if (worker) return lockpeek::RunScanWorker(path);
-    return lockpeek::RunApplication(instance, path, show);
+    LocalFree(argv);
+    if (mode == Mode::Invalid) return 2;
+    if (mode == Mode::Worker) return lockpeek::RunScanWorker(path);
+    if (mode == Mode::Register || mode == Mode::Unregister)
+        return static_cast<int>(lockpeek::SetExplorerMenu(mode == Mode::Register));
+    return lockpeek::RunApplication(instance, path, show, mode == Mode::Tray);
 }

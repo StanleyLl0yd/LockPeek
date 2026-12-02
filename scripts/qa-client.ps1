@@ -49,7 +49,7 @@ $workingSet = $null
 $privateBytes = $null
 $windowFound = $false
 try {
-  $proc = Start-Process -FilePath $exePath -PassThru
+  $proc = Start-Process -FilePath $exePath -ArgumentList '--show' -PassThru
   Start-Sleep -Milliseconds 1600
   $proc.Refresh()
   if ($proc.HasExited) { throw "LockPeek exited early with code $($proc.ExitCode)" }

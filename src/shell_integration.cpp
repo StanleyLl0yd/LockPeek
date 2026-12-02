@@ -1,0 +1,133 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "shell_integration.h"
+#include "scanner.h"
+#include <shellapi.h>
+#include <shlobj.h>
+#include <string>
+#include <cwchar>
+
+namespace lockpeek {
+namespace {
+constexpr wchar_t kVerb[] = L"Software\\Classes\\*\\shell\\StanleyLl0yd.LockPeek.CheckFile";
+constexpr wchar_t kSettings[] = L"Software\\StanleyLl0yd\\LockPeek";
+constexpr wchar_t kDisabled[] = L"ExplorerMenuDisabled";
+constexpr wchar_t kOwnerName[] = L"LockPeekOwner";
+constexpr wchar_t kOwner[] = L"StanleyLl0yd/LockPeek";
+
+class Key {
+public:
+    HKEY value = nullptr;
+    ~Key() { if (value) RegCloseKey(value); }
+    Key() = default;
+    Key(const Key&) = delete;
+    Key& operator=(const Key&) = delete;
+};
+
+DWORD OrdinaryToken() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return GetLastError();
+    TOKEN_ELEVATION elevation{};
+    DWORD size = 0;
+    const BOOL ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size);
+    const DWORD error = ok ? (elevation.TokenIsElevated ? ERROR_ACCESS_DENIED : ERROR_SUCCESS) : GetLastError();
+    CloseHandle(token);
+    return error;
+}
+
+DWORD WriteString(HKEY key, const wchar_t* name, const std::wstring& value) {
+    return static_cast<DWORD>(RegSetValueExW(key, name, 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(value.c_str()),
+        static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))));
+}
+
+DWORD VerifyOwner(HKEY key) {
+    wchar_t owner[64]{};
+    DWORD bytes = sizeof(owner);
+    const LSTATUS status = RegGetValueW(key, nullptr, kOwnerName, RRF_RT_REG_SZ,
+                                       nullptr, owner, &bytes);
+    if (status != ERROR_SUCCESS || std::wcscmp(owner, kOwner) != 0)
+        return ERROR_ACCESS_DENIED;
+    return ERROR_SUCCESS;
+}
+
+DWORD RememberDisabled(bool disabled) {
+    Key settings;
+    const LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, kSettings, 0, nullptr, 0,
+                                         KEY_SET_VALUE, nullptr, &settings.value, nullptr);
+    if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
+    const DWORD value = disabled ? 1u : 0u;
+    return static_cast<DWORD>(RegSetValueExW(settings.value, kDisabled, 0, REG_DWORD,
+        reinterpret_cast<const BYTE*>(&value), sizeof(value)));
+}
+
+DWORD InstallVerb() {
+    std::wstring exe(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    if (!length || length >= exe.size()) return ERROR_BAD_PATHNAME;
+    exe.resize(length);
+    // Percent placeholders belong to the shell verb template, not the EXE path.
+    if (exe.find(L'%') != std::wstring::npos) return ERROR_INVALID_NAME;
+    Key verb;
+    DWORD disposition = 0;
+    LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, kVerb, 0, nullptr, 0,
+        KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_CREATE_SUB_KEY, nullptr, &verb.value, &disposition);
+    if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
+    const bool created = disposition == REG_CREATED_NEW_KEY;
+    DWORD error = created ? WriteString(verb.value, kOwnerName, kOwner) : VerifyOwner(verb.value);
+    const bool russian = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
+    if (!error) error = WriteString(verb.value, L"MUIVerb",
+        russian ? L"Проверить, кем занят файл (LockPeek)" : L"Check what is using this file (LockPeek)");
+    if (!error) error = WriteString(verb.value, L"Icon", QuoteArgument(exe) + L",0");
+    if (!error) error = WriteString(verb.value, L"MultiSelectModel", L"Single");
+    if (!error) {
+        Key command;
+        status = RegCreateKeyExW(verb.value, L"command", 0, nullptr, 0, KEY_SET_VALUE,
+                                 nullptr, &command.value, nullptr);
+        error = static_cast<DWORD>(status);
+        if (!error) error = WriteString(command.value, nullptr, QuoteArgument(exe) + L" --file \"%1\"");
+    }
+    if (error && created) {
+        RegCloseKey(verb.value);
+        verb.value = nullptr;
+        RegDeleteTreeW(HKEY_CURRENT_USER, kVerb);
+    }
+    if (!error) SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return error;
+}
+
+DWORD RemoveVerb() {
+    Key verb;
+    const LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, kVerb, 0, KEY_QUERY_VALUE, &verb.value);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
+    if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
+    const DWORD owner = VerifyOwner(verb.value);
+    if (owner) return owner;
+    RegCloseKey(verb.value);
+    verb.value = nullptr;
+    const DWORD error = static_cast<DWORD>(RegDeleteTreeW(HKEY_CURRENT_USER, kVerb));
+    if (!error) SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return error;
+}
+} // namespace
+
+DWORD EnsureExplorerMenu() {
+    const DWORD token = OrdinaryToken();
+    if (token) return token;
+    DWORD disabled = 0, bytes = sizeof(disabled);
+    const LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, kSettings, kDisabled,
+                                       RRF_RT_REG_DWORD, nullptr, &disabled, &bytes);
+    if (status == ERROR_SUCCESS && disabled) return ERROR_SUCCESS;
+    if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND)
+        return static_cast<DWORD>(status);
+    return InstallVerb();
+}
+
+DWORD SetExplorerMenu(bool enabled) {
+    const DWORD token = OrdinaryToken();
+    if (token) return token;
+    const DWORD error = enabled ? InstallVerb() : RemoveVerb();
+    if (error) return error;
+    return RememberDisabled(!enabled);
+}
+} // namespace lockpeek

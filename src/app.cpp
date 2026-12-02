@@ -3,6 +3,7 @@
 #include "app.h"
 #include "scanner.h"
 #include "version.h"
+#include "shell_integration.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -28,6 +29,11 @@
 namespace lockpeek {
 namespace {
 constexpr UINT kResultMessage = WM_APP + 7;
+constexpr UINT kTrayMessage = WM_APP + 8;
+constexpr UINT kTrayIconId = 1;
+constexpr UINT kTrayOpen = 201, kTrayChoose = 202, kTrayRegister = 203,
+               kTrayUnregister = 204, kTrayExit = 205;
+constexpr wchar_t kTrayMutex[] = L"Local\\StanleyLl0yd.LockPeek.Tray.1";
 constexpr UINT_PTR kWaitTimer = 1;
 constexpr UINT_PTR kCopyFeedbackTimer = 2;
 constexpr int kChoose = 101;
@@ -56,6 +62,10 @@ class App {
     enum class Tone { Neutral, Active, Caution, Error };
     Tone tone_ = Tone::Neutral;
     bool highContrast_ = false, dark_ = false, elevated_ = false;
+    bool resident_ = false, trayAdded_ = false, trayVersion4_ = false;
+    UINT taskbarCreated_ = 0;
+    HANDLE trayMutex_ = nullptr;
+    DWORD integrationError_ = ERROR_SUCCESS;
     HBRUSH backgroundBrush_ = nullptr, surfaceBrush_ = nullptr;
     COLORREF background_ = RGB(245, 247, 250), surface_ = RGB(255, 255, 255);
     COLORREF ink_ = RGB(25, 39, 55), muted_ = RGB(77, 91, 109);
@@ -743,14 +753,14 @@ class App {
         DWORD n = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
         if (!n || n >= exe.size()) return;
         exe.resize(n);
-        const auto quoted = QuoteArgument(selected_);
+        const auto quoted = selected_.empty() ? std::wstring(L"--show") : L"--file " + QuoteArgument(selected_);
         SHELLEXECUTEINFOW info{};
         info.cbSize = sizeof(info);
         info.fMask = SEE_MASK_NOCLOSEPROCESS;
         info.hwnd = window_;
         info.lpVerb = L"runas";
         info.lpFile = exe.c_str();
-        info.lpParameters = selected_.empty() ? nullptr : quoted.c_str();
+        info.lpParameters = quoted.c_str();
         info.nShow = SW_SHOWNORMAL;
         if (ShellExecuteExW(&info)) {
             if (info.hProcess) CloseHandle(info.hProcess);
@@ -759,6 +769,94 @@ class App {
             if (err != ERROR_CANCELLED) ShowStatus(Text(L"Elevation failed: ", L"Не удалось повысить права: ") + std::to_wstring(err));
         }
     }
+
+    bool AddTrayIcon() {
+        NOTIFYICONDATAW icon{};
+        icon.cbSize = sizeof(icon);
+        icon.hWnd = window_;
+        icon.uID = kTrayIconId;
+        icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        icon.uCallbackMessage = kTrayMessage;
+        icon.hIcon = static_cast<HICON>(LoadImageW(instance_, MAKEINTRESOURCEW(kAppIcon),
+                       IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+        if (!icon.hIcon) icon.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        wcscpy_s(icon.szTip, L"LockPeek " LOCKPEEK_VERSION_WIDE);
+        trayAdded_ = Shell_NotifyIconW(NIM_ADD, &icon) != FALSE;
+        trayVersion4_ = false;
+        if (trayAdded_) {
+            icon.uVersion = NOTIFYICON_VERSION_4;
+            trayVersion4_ = Shell_NotifyIconW(NIM_SETVERSION, &icon) != FALSE;
+        }
+        return trayAdded_;
+    }
+    void RemoveTrayIcon() {
+        if (!trayAdded_) return;
+        NOTIFYICONDATAW icon{};
+        icon.cbSize = sizeof(icon);
+        icon.hWnd = window_;
+        icon.uID = kTrayIconId;
+        Shell_NotifyIconW(NIM_DELETE, &icon);
+        trayAdded_ = trayVersion4_ = false;
+    }
+    void ShowMainWindow() {
+        if (IsIconic(window_)) ShowWindow(window_, SW_RESTORE);
+        else ShowWindow(window_, SW_SHOW);
+        SetForegroundWindow(window_);
+        SetFocus(choose_);
+    }
+    void HideMainWindow() {
+        // Stop repeated monitoring. Let an explicitly requested scan finish,
+        // including a pending selection change, so its result cannot be
+        // attributed to the wrong file when the resident is reopened.
+        waiting_ = false;
+        KillTimer(window_, kWaitTimer);
+        UpdateButtons();
+        ShowWindow(window_, SW_HIDE);
+    }
+    void TrayMenu(POINT point) {
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING, kTrayOpen, Text(L"Open LockPeek", L"Открыть LockPeek"));
+        AppendMenuW(menu, MF_STRING, kTrayChoose, Text(L"Choose file…", L"Выбрать файл…"));
+        SetMenuDefaultItem(menu, kTrayOpen, FALSE);
+        if (!elevated_) {
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING, kTrayRegister,
+                Text(L"Add / refresh Explorer menu", L"Добавить / обновить меню Проводника"));
+            AppendMenuW(menu, MF_STRING, kTrayUnregister,
+                Text(L"Remove Explorer menu", L"Удалить пункт меню Проводника"));
+            if (integrationError_) AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
+                Text(L"Explorer integration unavailable", L"Интеграция с Проводником недоступна"));
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kTrayExit, Text(L"Exit", L"Выход"));
+        SetForegroundWindow(window_);
+        const UINT action = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                           point.x, point.y, 0, window_, nullptr));
+        DestroyMenu(menu);
+        PostMessageW(window_, WM_NULL, 0, 0);
+        switch (action) {
+        case kTrayOpen: ShowMainWindow(); break;
+        case kTrayChoose: ShowMainWindow(); Choose(); break;
+        case kTrayRegister:
+        case kTrayUnregister: {
+            if (elevated_) break;
+            integrationError_ = SetExplorerMenu(action == kTrayRegister);
+            const std::wstring message = integrationError_ ?
+                Text(L"Explorer integration error: ", L"Ошибка интеграции с Проводником: ") +
+                    std::to_wstring(integrationError_) :
+                (action == kTrayRegister ?
+                    Text(L"Explorer menu is enabled.", L"Пункт меню Проводника добавлен.") :
+                    Text(L"Explorer menu is removed.", L"Пункт меню Проводника удалён."));
+            MessageBoxW(window_, message.c_str(), L"LockPeek", MB_OK |
+                        (integrationError_ ? MB_ICONWARNING : MB_ICONINFORMATION));
+            break;
+        }
+        case kTrayExit: DestroyWindow(window_); break;
+        default: break;
+        }
+    }
+
 
 public:
     explicit App(HINSTANCE instance) : instance_(instance) {
@@ -774,8 +872,19 @@ public:
         if (backgroundBrush_) DeleteObject(backgroundBrush_);
         if (surfaceBrush_) DeleteObject(surfaceBrush_);
         if (rowHeightImages_) ImageList_Destroy(rowHeightImages_);
+        if (trayMutex_) CloseHandle(trayMutex_);
     }
-    int Run(const std::wstring& initialFile, int show) {
+    int Run(const std::wstring& initialFile, int show, bool resident) {
+        // Explorer's medium-integrity notification callbacks are not an
+        // activation channel for elevated windows. Never hide an elevated
+        // instance behind an icon that would require relaxing UIPI.
+        resident_ = resident && !elevated_;
+        if (resident_) {
+            trayMutex_ = CreateMutexW(nullptr, FALSE, kTrayMutex);
+            if (trayMutex_ && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+            if (!trayMutex_) resident_ = false; // visible fallback rather than an unreachable process
+            taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
+        }
         INITCOMMONCONTROLSEX cc{sizeof(cc), ICC_LISTVIEW_CLASSES};
         InitCommonControlsEx(&cc);
         WNDCLASSEXW wc{};
@@ -805,9 +914,12 @@ public:
                                  workHeight > 0 ? std::min(initialHeight, workHeight) : initialHeight,
                                  nullptr, nullptr, instance_, this);
         if (!window_) return 2;
-        ShowWindow(window_, show);
-        UpdateWindow(window_);
-        SetFocus(choose_);
+        if (resident_ && !elevated_) integrationError_ = EnsureExplorerMenu();
+        if (!resident_ || !AddTrayIcon()) {
+            ShowWindow(window_, show == SW_HIDE ? SW_SHOWNORMAL : show);
+            UpdateWindow(window_);
+            SetFocus(choose_);
+        }
         if (!initialFile.empty()) Select(initialFile);
         MSG msg{};
         BOOL received = 0;
@@ -1063,7 +1175,29 @@ private:
         return self ? self->Dispatch(h, m, w, l) : DefWindowProcW(h, m, w, l);
     }
     LRESULT Dispatch(HWND h, UINT m, WPARAM w, LPARAM l) {
+        if (resident_ && taskbarCreated_ && m == taskbarCreated_) {
+            RemoveTrayIcon();
+            if (!AddTrayIcon()) ShowMainWindow(); // never strand a hidden resident
+            return 0;
+        }
         switch (m) {
+        case kTrayMessage: {
+            if (!resident_ || !trayAdded_) return 0;
+            const UINT event = trayVersion4_ ? LOWORD(l) : static_cast<UINT>(l);
+            const UINT id = trayVersion4_ ? HIWORD(l) : static_cast<UINT>(w);
+            if (id != kTrayIconId) return 0;
+            if (event == NIN_SELECT || event == NIN_KEYSELECT ||
+                (!trayVersion4_ && event == WM_LBUTTONDBLCLK)) ShowMainWindow();
+            else if (event == WM_CONTEXTMENU || (!trayVersion4_ && event == WM_RBUTTONUP)) {
+                POINT point{};
+                if (trayVersion4_) {
+                    point.x = static_cast<short>(LOWORD(w));
+                    point.y = static_cast<short>(HIWORD(w));
+                } else GetCursorPos(&point);
+                TrayMenu(point);
+            }
+            return 0;
+        }
         case WM_CREATE: {
             title_ = Make(L"STATIC", L"LockPeek", SS_LEFT | SS_NOPREFIX);
             mode_ = Make(L"STATIC", elevated_ ? Text(L"Administrator mode", L"Режим администратора") :
@@ -1264,12 +1398,17 @@ private:
             return 0;
         }
         case WM_CLOSE:
+            if (resident_ && trayAdded_) { HideMainWindow(); return 0; }
             InterlockedExchange(&stop_, 1);
             waiting_ = false;
             KillTimer(h, kWaitTimer);
             DestroyWindow(h);
             return 0;
+        case WM_ENDSESSION:
+            if (w) DestroyWindow(h);
+            return 0;
         case WM_DESTROY: {
+            RemoveTrayIcon();
             InterlockedExchange(&stop_, 1);
             if (thread_.joinable()) thread_.join();
             // Drain notifications; their LPARAM never carries owned memory.
@@ -1286,8 +1425,8 @@ private:
 };
 } // namespace
 
-int RunApplication(HINSTANCE instance, const std::wstring& initialFile, int show) {
+int RunApplication(HINSTANCE instance, const std::wstring& initialFile, int show, bool resident) {
     App app(instance);
-    return app.Run(initialFile, show);
+    return app.Run(initialFile, show, resident);
 }
 } // namespace lockpeek
