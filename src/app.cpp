@@ -195,7 +195,7 @@ class App {
     }
     void RebuildRowHeight() {
         if (!list_) return;
-        const HIMAGELIST next = ImageList_Create(U(1), U(28), ILC_COLOR32 | ILC_MASK, 1, 1);
+        const HIMAGELIST next = ImageList_Create(U(1), U(22), ILC_COLOR32 | ILC_MASK, 1, 1);
         if (!next) return;
         // A 1-pixel-wide, unused image slot sets native report-row height
         // without replacing the real list control or its accessibility.
@@ -210,12 +210,12 @@ class App {
         if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0)) return;
         const int dpi = static_cast<int>(WindowDpi(window_));
         LOGFONTW base = metrics.lfMessageFont;
-        base.lfHeight = -MulDiv(11, dpi, 72);
+        base.lfHeight = -MulDiv(9, dpi, 72);
         base.lfWeight = FW_NORMAL;
         wcscpy_s(base.lfFaceName, L"Segoe UI");
         HFONT next = CreateFontIndirectW(&base);
         LOGFONTW large = base;
-        large.lfHeight = -MulDiv(22, dpi, 72);
+        large.lfHeight = -MulDiv(18, dpi, 72);
         large.lfWeight = FW_SEMIBOLD;
         HFONT nextHeading = CreateFontIndirectW(&large);
         LOGFONTW emphasis = base;
@@ -270,59 +270,59 @@ class App {
         const int width = static_cast<int>(rc.right);
         const int height = static_cast<int>(rc.bottom);
         if (width <= 0 || height <= 0) return;
-        const bool compact = height < u(510);
-        const int gap = u(compact ? 16 : 24);
+        const bool compact = height < u(450);
+        const int gap = u(compact ? 14 : 20);
         const int inner = std::max(u(300), width - gap * 2);
-        const int modeWidth = u(210);
-        const int shift = compact ? 26 : 0;
-        MoveWindow(title_, gap, u(compact ? 10 : 17), std::max(u(150), inner - modeWidth), u(39), TRUE);
-        MoveWindow(mode_, width - gap - modeWidth, u(compact ? 16 : 24), modeWidth, u(30), TRUE);
-        MoveWindow(hint_, gap, u(compact ? 46 : 58), inner, u(24), TRUE);
-        MoveWindow(fileLabel_, gap, u(98 - shift), inner, u(23), TRUE);
-        const int buttonChoose = u(166);
-        fileArea_ = RECT{gap, u(120 - shift), width - gap - buttonChoose - u(10), u(160 - shift)};
-        const int editInset = u(8);
-        MoveWindow(file_, fileArea_.left + editInset, fileArea_.top + u(8),
-                   fileArea_.right - fileArea_.left - editInset * 2, u(24), TRUE);
-        MoveWindow(choose_, width - gap - buttonChoose, u(120 - shift), buttonChoose, u(40), TRUE);
+        const int modeWidth = u(176);
+        const int shift = compact ? 16 : 0;
+        MoveWindow(title_, gap, u(compact ? 8 : 13), std::max(u(150), inner - modeWidth), u(32), TRUE);
+        MoveWindow(mode_, width - gap - modeWidth, u(compact ? 12 : 19), modeWidth, u(26), TRUE);
+        MoveWindow(hint_, gap, u(compact ? 39 : 47), inner, u(20), TRUE);
+        MoveWindow(fileLabel_, gap, u(78 - shift), inner, u(18), TRUE);
+        const int buttonChoose = u(140);
+        fileArea_ = RECT{gap, u(98 - shift), width - gap - buttonChoose - u(8), u(130 - shift)};
+        const int editInset = u(7);
+        MoveWindow(file_, fileArea_.left + editInset, fileArea_.top + u(6),
+                   fileArea_.right - fileArea_.left - editInset * 2, u(20), TRUE);
+        MoveWindow(choose_, width - gap - buttonChoose, u(98 - shift), buttonChoose, u(32), TRUE);
         SendMessageW(file_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                      MAKELPARAM(u(3), u(3)));
-        const int metricWidth = u(280);
-        MoveWindow(section_, gap, u(182 - shift), std::max(u(150), inner - metricWidth), u(25), TRUE);
-        MoveWindow(metrics_, width - gap - metricWidth, u(182 - shift), metricWidth, u(25), TRUE);
+        const int metricWidth = u(240);
+        MoveWindow(section_, gap, u(148 - shift), std::max(u(150), inner - metricWidth), u(21), TRUE);
+        MoveWindow(metrics_, width - gap - metricWidth, u(148 - shift), metricWidth, u(21), TRUE);
 
-        const int actionsY = height - u(compact ? 12 : 20) - u(38);
-        const int textWidth = std::max(u(150), inner - u(56));
-        const int summaryHeight = MeasureText(status_, emphasisFont_, textWidth, u(23));
-        const int detailHeight = MeasureText(statusDetails_, font_, textWidth, u(22));
-        const int statusHeight = std::max(u(compact ? 77 : 90), summaryHeight + detailHeight + u(33));
-        const int statusTop = actionsY - u(compact ? 10 : 16) - statusHeight;
-        const int listTop = u(211 - shift);
-        const int listHeight = std::max(0, statusTop - listTop - u(compact ? 8 : 14));
+        const int actionsY = height - u(compact ? 10 : 16) - u(32);
+        const int textWidth = std::max(u(150), inner - u(46));
+        const int summaryHeight = MeasureText(status_, emphasisFont_, textWidth, u(19));
+        const int detailHeight = MeasureText(statusDetails_, font_, textWidth, u(18));
+        const int statusHeight = std::max(u(compact ? 62 : 70), summaryHeight + detailHeight + u(25));
+        const int statusTop = actionsY - u(compact ? 8 : 12) - statusHeight;
+        const int listTop = u(173 - shift);
+        const int listHeight = std::max(0, statusTop - listTop - u(compact ? 8 : 12));
         listArea_ = RECT{gap, listTop, width - gap, listTop + listHeight};
         MoveWindow(list_, gap + 1, listTop + 1, std::max(0, inner - 2), std::max(0, listHeight - 2), TRUE);
         statusArea_ = RECT{gap, statusTop, width - gap, statusTop + statusHeight};
-        MoveWindow(status_, gap + u(40), statusTop + u(12), textWidth, summaryHeight, TRUE);
-        MoveWindow(statusDetails_, gap + u(40), statusTop + u(16) + summaryHeight,
+        MoveWindow(status_, gap + u(33), statusTop + u(9), textWidth, summaryHeight, TRUE);
+        MoveWindow(statusDetails_, gap + u(33), statusTop + u(12) + summaryHeight,
                    textWidth, detailHeight + u(2), TRUE);
 
-        const int step = u(8);
-        const int admin = u(174);
+        const int step = u(7);
+        const int admin = u(150);
         const int available = inner - admin - step * 3;
-        const int first = std::min(u(156), available / 3);
-        const int second = std::min(u(184), (available - first) / 2);
-        const int third = std::min(u(166), available - first - second);
-        MoveWindow(retry_, gap, actionsY, first, u(38), TRUE);
-        MoveWindow(wait_, gap + first + step, actionsY, second, u(38), TRUE);
-        MoveWindow(copy_, gap + first + second + step * 2, actionsY, third, u(38), TRUE);
-        MoveWindow(elevate_, width - gap - admin, actionsY, admin, u(38), TRUE);
+        const int first = std::min(u(132), available / 3);
+        const int second = std::min(u(158), (available - first) / 2);
+        const int third = std::min(u(142), available - first - second);
+        MoveWindow(retry_, gap, actionsY, first, u(32), TRUE);
+        MoveWindow(wait_, gap + first + step, actionsY, second, u(32), TRUE);
+        MoveWindow(copy_, gap + first + second + step * 2, actionsY, third, u(32), TRUE);
+        MoveWindow(elevate_, width - gap - admin, actionsY, admin, u(32), TRUE);
 
         RECT listClient{};
         GetClientRect(list_, &listClient);
         const int listWidth = static_cast<int>(listClient.right);
-        const int firstCol = std::max(u(150), listWidth / 4);
-        const int pidCol = u(76);
-        const int matchCol = u(130);
+        const int firstCol = std::max(u(130), listWidth / 4);
+        const int pidCol = u(64);
+        const int matchCol = u(110);
         ListView_SetColumnWidth(list_, 0, firstCol);
         ListView_SetColumnWidth(list_, 1, pidCol);
         ListView_SetColumnWidth(list_, 2, matchCol);
@@ -795,8 +795,8 @@ public:
         const int dpi = systemDpi ? static_cast<int>(systemDpi()) : 96;
         RECT work{};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-        const int initialWidth = MulDiv(1000, dpi, 96);
-        const int initialHeight = MulDiv(640, dpi, 96);
+        const int initialWidth = MulDiv(900, dpi, 96);
+        const int initialHeight = MulDiv(560, dpi, 96);
         const int workWidth = static_cast<int>(work.right - work.left);
         const int workHeight = static_cast<int>(work.bottom - work.top);
         window_ = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"LockPeek " LOCKPEEK_VERSION_WIDE,
@@ -933,24 +933,24 @@ private:
                 Text(L"See the status below for details", L"Подробности в статусе ниже");
         const int cy = (area.top + area.bottom) / 2;
         const int available = area.bottom - area.top;
-        if (available >= U(100)) {
+        if (available >= U(84)) {
             // Small native GDI document glyph; no external assets or icon font.
             const int cx = (area.left + area.right) / 2;
-            RECT icon{cx - U(15), cy - U(49), cx + U(15), cy - U(13)};
+            RECT icon{cx - U(12), cy - U(39), cx + U(12), cy - U(11)};
             Rounded(dc, icon, headerFill_, muted_, 6);
             SelectObject(dc, GetStockObject(DC_PEN));
             SetDCPenColor(dc, muted_);
             for (int line = 0; line < 3; ++line) {
-                MoveToEx(dc, icon.left + U(7), icon.top + U(10 + 7 * line), nullptr);
-                LineTo(dc, icon.right - U(7), icon.top + U(10 + 7 * line));
+                MoveToEx(dc, icon.left + U(5), icon.top + U(7 + 5 * line), nullptr);
+                LineTo(dc, icon.right - U(5), icon.top + U(7 + 5 * line));
             }
         }
-        RECT mainText{area.left + U(6), cy - U(9), area.right - U(6), cy + U(13)};
+        RECT mainText{area.left + U(6), cy - U(7), area.right - U(6), cy + U(11)};
         if (emphasisFont_) SelectObject(dc, emphasisFont_);
         SetTextColor(dc, ink_);
         DrawTextW(dc, title, -1, &mainText, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-        if (available >= U(56)) {
-            RECT subText{area.left + U(6), cy + U(16), area.right - U(6), cy + U(37)};
+        if (available >= U(48)) {
+            RECT subText{area.left + U(6), cy + U(13), area.right - U(6), cy + U(31)};
             if (font_) SelectObject(dc, font_);
             SetTextColor(dc, muted_);
             DrawTextW(dc, detail, -1, &subText, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -1119,8 +1119,8 @@ private:
         case WM_GETMINMAXINFO: {
             auto* info = reinterpret_cast<MINMAXINFO*>(l);
             const int scale = static_cast<int>(WindowDpi(h));
-            info->ptMinTrackSize.x = MulDiv(770, scale, 96);
-            info->ptMinTrackSize.y = MulDiv(510, scale, 96);
+            info->ptMinTrackSize.x = MulDiv(740, scale, 96);
+            info->ptMinTrackSize.y = MulDiv(480, scale, 96);
             return 0;
         }
         case WM_DROPFILES: {
@@ -1154,9 +1154,9 @@ private:
             Rounded(dc, listArea_, surface_, border_, 4);
             Rounded(dc, statusArea_, surface_, border_, 12);
             if (statusArea_.bottom > statusArea_.top) {
-                RECT icon{statusArea_.left + U(13), statusArea_.top + U(13),
-                          statusArea_.left + U(31), statusArea_.top + U(31)};
-                Rounded(dc, icon, surface_, ToneColor(), 18);
+                RECT icon{statusArea_.left + U(10), statusArea_.top + U(10),
+                          statusArea_.left + U(26), statusArea_.top + U(26)};
+                Rounded(dc, icon, surface_, ToneColor(), 16);
                 const wchar_t* symbol = tone_ == Tone::Caution || tone_ == Tone::Error ? L"!" :
                                         tone_ == Tone::Active ? L"·" : L"i";
                 const int saved = SaveDC(dc);

@@ -49,6 +49,13 @@ GitHub Actions is configured to build Win32 x64 with `/MT`, run these tests, val
 - Check empty, scanning, canceled/error and confirmed-match states, and the explicit partial-result warning. The edit remains read-only and selectable; the list remains a native accessible report control. Test keyboard navigation and copy, EN/RU labels, mixed 100%/150%/200% DPI, default/minimum size and long status details.
 - Automated GUI smoke checks native control types, read-only path field, versioned caption and basic geometry. They do not prove theme rendering, screen-reader behavior or visual acceptance. Use actual client Windows for those checks.
 
+## Compact native layout acceptance (v0.1.10)
+
+- At 96 DPI, the base Segoe UI font is 9 pt (12 px logical height), title 18 pt, action buttons 32 px and report row image height 22 px. Default outer window is 900 × 560 logical pixels; minimum track size 740 × 480.
+- Verify Russian and English button labels, header text, placeholder, status warnings, empty-state icon and multiline status remain readable and do not clip at default and minimum sizes. Test system light/dark, high contrast and 100%/150%/200% DPI; do not confuse smaller logical dimensions with disabling DPI scaling.
+- Existing GUI smoke exercises default and compact minimum dimensions. Actual rendering and localized text fit still require client Windows visual acceptance.
+- Scanner behavior, privilege activation and safety warnings are unchanged.
+
 ## Client Windows 10/11 evidence procedure
 
 Use two fresh **x64 client** virtual machines, Windows 10 22H2 and Windows 11. Install neither a standalone VC++ Redistributable nor an additional .NET SDK/Desktop Runtime before the first LockPeek test. Use the **same** unsigned EXE from a single, exact-head, stable-MSVC qualification artifact. Keep its `build-info.txt` and SHA-256. A registry software listing alone cannot establish that an image is clean.

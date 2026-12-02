@@ -475,7 +475,7 @@ void GuiLayoutSmoke(HWND window) {
     LayoutAtCurrentSize(window, "GUI layout controls visible at default size");
     // Force the small-window layout and check the same geometry. The main
     // process applies its own DPI-aware minimum bounds through WM_GETMINMAXINFO.
-    if (SetWindowPos(window, nullptr, 0, 0, 760, 510,
+    if (SetWindowPos(window, nullptr, 0, 0, 740, 480,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) {
         Sleep(250);
         LayoutAtCurrentSize(window, "GUI controls visible after minimizing window dimensions");
