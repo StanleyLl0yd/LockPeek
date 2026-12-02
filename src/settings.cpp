@@ -50,7 +50,8 @@ DWORD QueryRunValue(HKEY key, const std::wstring& command, bool& enabled) {
     if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
     // Never adopt, overwrite or delete a different command, even if the
     // name collides or the program has been relocated.
-    if (command != current) return ERROR_ALREADY_EXISTS;
+    if (bytes != (command.size() + 1) * sizeof(wchar_t) || command != current)
+        return ERROR_ALREADY_EXISTS;
     enabled = true;
     return ERROR_SUCCESS;
 }
@@ -103,7 +104,8 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         SetWindowTextW(dialog, state->Text(L"LockPeek settings", L"Настройки LockPeek"));
         SetDlgItemTextW(dialog, kLanguageLabel, state->Text(L"Language:", L"Язык:"));
         SetDlgItemTextW(dialog, kThemeLabel, state->Text(L"Theme:", L"Тема:"));
-        for (const int id : {kLanguage, kTheme}) AddChoice(dialog, id, state->Text(L"System (Auto)", L"Системная (Auto)"));
+        AddChoice(dialog, kLanguage, state->Text(L"System (Auto)", L"Системный (Auto)"));
+        AddChoice(dialog, kTheme, state->Text(L"System (Auto)", L"Системная (Auto)"));
         AddChoice(dialog, kLanguage, L"Русский");
         AddChoice(dialog, kLanguage, L"English");
         AddChoice(dialog, kTheme, state->Text(L"Light", L"Светлая"));

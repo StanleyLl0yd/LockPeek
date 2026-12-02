@@ -468,6 +468,61 @@ bool LayoutAtCurrentSize(HWND window, const char* label) {
           "GUI summary and details do not overlap action buttons");
     return true;
 }
+struct SettingsSearch { HWND owner; DWORD pid; HWND dialog; };
+BOOL CALLBACK FindSettingsDialog(HWND window, LPARAM data) {
+    auto* search = reinterpret_cast<SettingsSearch*>(data);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid != search->pid || GetWindow(window, GW_OWNER) != search->owner) return TRUE;
+    if (!GetDlgItem(window, 311) || !GetDlgItem(window, 313) ||
+        !GetDlgItem(window, 319) || !GetDlgItem(window, IDCANCEL)) return TRUE;
+    search->dialog = window;
+    return FALSE;
+}
+void SettingsDialogSmoke(HWND owner, HWND button) {
+    if (!button) return;
+    if (!PostMessageW(owner, WM_COMMAND, MAKEWPARAM(111, BN_CLICKED), reinterpret_cast<LPARAM>(button))) {
+        Check(false, "settings command can be posted"); return;
+    }
+    SettingsSearch search{owner, 0, nullptr};
+    GetWindowThreadProcessId(owner, &search.pid);
+    for (int attempt = 0; attempt < 80; ++attempt) {
+        EnumWindows(FindSettingsDialog, reinterpret_cast<LPARAM>(&search));
+        if (search.dialog && IsWindowVisible(search.dialog)) break;
+        search.dialog = nullptr;
+        Sleep(50);
+    }
+    Check(search.dialog != nullptr, "native modal settings dialog opens");
+    if (!search.dialog) return;
+    for (const int id : {311, 313}) {
+        DWORD_PTR count = 0;
+        const HWND combo = GetDlgItem(search.dialog, id);
+        Check(combo && SendMessageTimeoutW(combo, CB_GETCOUNT, 0, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &count) && count == 3,
+            "settings dropdown has three choices");
+    }
+    HANDLE raw = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) {
+        Handle token(raw);
+        TOKEN_ELEVATION elevation{};
+        DWORD bytes = 0;
+        if (GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof(elevation), &bytes) &&
+            elevation.TokenIsElevated) {
+            Check(!IsWindowEnabled(GetDlgItem(search.dialog, 311)) &&
+                  !IsWindowEnabled(GetDlgItem(search.dialog, 313)) &&
+                  !IsWindowEnabled(GetDlgItem(search.dialog, 316)) &&
+                  !IsWindowEnabled(GetDlgItem(search.dialog, 317)) &&
+                  !IsWindowEnabled(GetDlgItem(search.dialog, 319)) &&
+                  !IsWindowEnabled(GetDlgItem(search.dialog, IDOK)),
+                  "elevated settings disables all persistent mutations");
+        }
+    }
+    // Cancel only: this hosted smoke never modifies the caller's registry.
+    PostMessageW(search.dialog, WM_CLOSE, 0, 0);
+    for (int attempt = 0; attempt < 80 && IsWindow(search.dialog); ++attempt) Sleep(50);
+    Check(!IsWindow(search.dialog) && IsWindowEnabled(owner), "cancel closes settings and restores main window");
+}
+
 void GuiLayoutSmoke(HWND window) {
     RECT original{};
     if (!GetWindowRect(window, &original)) {
@@ -515,6 +570,7 @@ void GuiLayoutSmoke(HWND window) {
     } else {
         Check(false, "GUI minimum-size resize accepted");
     }
+    SettingsDialogSmoke(window, settings);
 }
 
 bool LaunchApp(const std::wstring& exe, const std::wstring& args, Child& child) {
