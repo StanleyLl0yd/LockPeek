@@ -546,7 +546,17 @@ void TrayLifecycleSmoke(const std::wstring& exe) {
     Check(window != nullptr, "no-argument process creates a recoverable main window");
     if (!window) { StopOwnedApp(tray, nullptr, WM_CLOSE); return; }
     Sleep(500);
+    HANDLE rawToken = nullptr;
+    TOKEN_ELEVATION elevation{};
+    DWORD returned = 0;
+    const bool opened = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken) != FALSE;
+    Handle token(rawToken);
+    const bool known = opened && GetTokenInformation(token.get(), TokenElevation,
+        &elevation, sizeof(elevation), &returned);
+    Check(known, "identify test token elevation");
+    const bool elevated = known && elevation.TokenIsElevated != 0;
     const bool hidden = !IsWindowVisible(window);
+    if (elevated) Check(!hidden, "elevated no-argument startup remains visible without UIPI relaxation");
     if (hidden) {
         // Wake the real notification-icon callback in either documented
         // encoding. It only opens the same process's window.
@@ -556,15 +566,17 @@ void TrayLifecycleSmoke(const std::wstring& exe) {
         PostMessageW(window, WM_CLOSE, 0, 0);
         Check(AwaitVisibility(window, false), "resident close returns to tray");
         Check(WaitForSingleObject(tray.p, 0) == WAIT_TIMEOUT, "resident survives window close");
-    } else {
+    } else if (!elevated) {
         std::puts("SKIP: tray icon unavailable in hosted session; visible fallback retained");
     }
-    Child duplicate;
-    if (LaunchApp(exe, L"", duplicate)) {
-        const bool exits = WaitForSingleObject(duplicate.p, 4000) == WAIT_OBJECT_0;
-        Check(exits, "second no-argument invocation does not create another resident");
-        if (!exits) { TerminateProcess(duplicate.p, 10); WaitForSingleObject(duplicate.p, 5000); }
-    } else Check(false, "launch duplicate resident");
+    if (known && !elevated) {
+        Child duplicate;
+        if (LaunchApp(exe, L"", duplicate)) {
+            const bool exits = WaitForSingleObject(duplicate.p, 4000) == WAIT_OBJECT_0;
+            Check(exits, "second no-argument invocation does not create another resident");
+            if (!exits) { TerminateProcess(duplicate.p, 10); WaitForSingleObject(duplicate.p, 5000); }
+        } else Check(false, "launch duplicate resident");
+    } else std::puts("SKIP: ordinary-user resident singleton requires an ordinary token");
     StopOwnedApp(tray, window, hidden ? WM_ENDSESSION : WM_CLOSE, hidden ? TRUE : 0);
 
     wchar_t directory[MAX_PATH]{}, temp[MAX_PATH]{};

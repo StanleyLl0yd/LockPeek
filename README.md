@@ -7,7 +7,7 @@ LockPeek is a diagnostic tool. An open file handle **does not prove** that a pro
 ## Features
 
 - Native C++23 and Win32 GUI, x64 Windows 10/11, Russian and English (OS UI language).
-- Start `LockPeek.exe` with no arguments to run in the notification area without opening a window. Click its tray icon to open the UI; right-click for file selection, Explorer integration or Exit.
+- Start `LockPeek.exe` normally with no arguments to run in the notification area without opening a window. An explicitly elevated launch stays visible to preserve UIPI isolation. Click its tray icon to open the UI; right-click for file selection, Explorer integration or Exit.
 - Select a single file, drop one from Explorer, or use `LockPeek.exe --file "C:\path\report.xlsx"` (the original bare-file argument also works). `--show` opens a standalone empty window.
 - On normal tray startup, register a per-user Explorer file verb. On Windows 11 it appears under **Show more options**; it is a static command, not an in-process Explorer extension. Selecting it opens a separate scan window immediately. Tray menu or `--unregister-menu` removes the verb and remembers opt-out; `--register-menu` re-enables it. Run those commands non-elevated. Launch again after moving the EXE to refresh its registered path. There is no automatic Windows sign-in launch.
 - Enumerate open file handles using `NtQuerySystemInformation(SystemExtendedHandleInformation)`, duplicate accessible file handles and compare by file identity or, when necessary, a clearly labelled heuristic path match. **No Restart Manager fallback.**

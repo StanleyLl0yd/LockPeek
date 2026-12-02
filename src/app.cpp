@@ -875,7 +875,10 @@ public:
         if (trayMutex_) CloseHandle(trayMutex_);
     }
     int Run(const std::wstring& initialFile, int show, bool resident) {
-        resident_ = resident;
+        // Explorer's medium-integrity notification callbacks are not an
+        // activation channel for elevated windows. Never hide an elevated
+        // instance behind an icon that would require relaxing UIPI.
+        resident_ = resident && !elevated_;
         if (resident_) {
             trayMutex_ = CreateMutexW(nullptr, FALSE, kTrayMutex);
             if (trayMutex_ && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
@@ -1173,7 +1176,7 @@ private:
     }
     LRESULT Dispatch(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (resident_ && taskbarCreated_ && m == taskbarCreated_) {
-            trayAdded_ = false;
+            RemoveTrayIcon();
             if (!AddTrayIcon()) ShowMainWindow(); // never strand a hidden resident
             return 0;
         }

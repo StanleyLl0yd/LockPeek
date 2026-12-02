@@ -66,12 +66,12 @@ GitHub Actions is configured to build Win32 x64 with `/MT`, run these tests, val
 
 ## Tray and Explorer integration acceptance (0.1.11)
 
-- Launch without arguments: icon in notification area (including overflow), no taskbar/main window, no unsolicited scan. A second default launch must not add another resident. If the notification area is unavailable, the window stays visible.
+- Launch without arguments using an ordinary token: icon in notification area (including overflow), no taskbar/main window, no unsolicited scan. A second default launch must not add another resident. If the notification area is unavailable, the window stays visible. Direct elevated startup must also stay visible, without registering a tray icon.
 - Click tray icon to open; close the resident window to hide; right-click to choose a file or exit. Closing stops periodic waiting; a requested scan may finish. Exit removes icon and stops the worker. Restart Explorer and verify icon restoration.
 - In ordinary user mode the static file verb appears after startup; on Windows 11 use Show more options. Choose one ordinary file with spaces/Cyrillic and verify a standalone visible window immediately selects and scans it. Multiple-file selections must not be supported. The separate window exits on close; the tray resident remains independent.
 - Remove the file verb in tray menu, restart and verify opt-out persists; re-enable it, relocate EXE and verify refresh. Check explicit `--register-menu` / `--unregister-menu` in a non-elevated process. No changes to HKLM, Run keys or Explorer process. Reject an unowned verb collision, report registry failures and do not register in an elevated process.
 - Explicit UAC launches a visible independent window with selected file preserved (or empty `--show` window). No cross-integrity forwarding or message filter relaxation. Test cancellation.
-- Hosted tests use `--show` for the existing GUI geometry smoke and a dedicated disposable-runner tray lifecycle/file invocation smoke. If no notification icon can be created, visible fallback is exercised instead; actual Explorer menu appearance and registration lifecycle require normal-user Windows client QA. The QA client script's automated preflight uses `--show`.
+- Hosted tests use `--show` for the existing GUI geometry smoke and a dedicated disposable-runner tray lifecycle/file invocation smoke. If the hosted token is elevated, visible elevated startup is exercised instead; if no notification icon can be created with an ordinary token, visible fallback is exercised; actual Explorer menu appearance and registration lifecycle require normal-user Windows client QA. The QA client script's automated preflight uses `--show`.
 
 ## Client Windows 10/11 evidence procedure
 
