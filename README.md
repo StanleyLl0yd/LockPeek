@@ -18,6 +18,10 @@ LockPeek is a diagnostic tool. An open file handle **does not prove** that a pro
 - A separate, disposable invocation of **the same EXE** performs low-level scanning. A parent watchdog limits long-running/hung native requests; it may terminate **only its own worker process**, never another program holding a file.
 - No installer, service, driver, telemetry, network request, process kill or force-close-handle feature. Only the owned per-user Explorer verb, opt-out setting, language/theme preferences, one normal-window placement record and explicitly enabled current-user startup command persist. Disable startup and remove the Explorer verb before relocating/deleting the EXE. An existing conflicting startup command is not overwritten or removed.
 
+### Process diagnostics
+
+After a completed scan (not while scanning or waiting), right-click a matching row for **Process details** or **Copy executable path**; select a row and press Enter for details. These are recorded observations, not live process queries. Unverified or unavailable executable paths cannot be copied. Reports explicitly state target identity availability, incompleteness indicators and unverified-handle counts; absence of recorded indicators is not proof of release.
+
 ## About, relocation and removal
 
 Open **Settings → About / help** (including in an elevated read-only window), or use **About / help** in the resident tray menu. The native help shows the version, supported platform, system-only dependencies and diagnostic limitations; it does not open a website or write preferences.

@@ -5,6 +5,7 @@
 #include "../src/settings.h"
 #include "../src/placement.h"
 #include "../src/wait_observation.h"
+#include "../src/diagnostics.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <array>
@@ -88,6 +89,44 @@ int HoldFile(const wchar_t* filename, const wchar_t* ready, const wchar_t* stop,
     return WaitForSingleObject(stopEvent.get(), 30000) == WAIT_OBJECT_0 ? 0 : 5;
 }
 void UnitTests() {
+    {
+        using namespace lockpeek;
+        ScanResult diagnostic{};
+        Check(!DiagnosticIncomplete(diagnostic) && DiagnosticReasons(diagnostic, true).empty(),
+            "empty diagnostic has no recorded incompleteness indicators");
+        for (int reason = 0; reason < 9; ++reason) {
+            diagnostic = {};
+            switch (reason) {
+            case 0: diagnostic.partial = true; break;
+            case 1: diagnostic.truncated = true; break;
+            case 2: diagnostic.timeout = true; break;
+            case 3: diagnostic.canceled = true; break;
+            case 4: diagnostic.win32Error = ERROR_ACCESS_DENIED; break;
+            case 5: diagnostic.ntstatus = 0xC0000001u; break;
+            case 6: diagnostic.inaccessible = 1; break;
+            case 7: diagnostic.uninspectable = 1; break;
+            case 8: diagnostic.skippedPathQueries = 1; break;
+            }
+            Check(DiagnosticIncomplete(diagnostic) && !DiagnosticReasons(diagnostic, true).empty() &&
+                !DiagnosticReasons(diagnostic, false).empty(), "every diagnostic uncertainty indicator is reported");
+        }
+        Hit hit{42, 0, Match::Path, L"C:\\test\\program.exe", L"Test service"};
+        Check(!RecordedImageAvailable(hit) &&
+            ProcessDetails(hit, true).find(hit.image) == std::wstring::npos &&
+            ProcessDetails(hit, false).find(hit.service) == std::wstring::npos,
+            "unverified process identity does not expose attributed path or service");
+        hit.creation = 123;
+        const auto detail = ProcessDetails(hit, true);
+        Check(RecordedImageAvailable(hit) && detail.find(hit.image) != std::wstring::npos &&
+            detail.find(L"heuristic") != std::wstring::npos && detail.find(L"not a live process query") != std::wstring::npos,
+            "process details preserve snapshot provenance and heuristic match");
+        hit.match = Match::FileId;
+        Check(ProcessDetails(hit, true).find(L"File ID") != std::wstring::npos &&
+            ProcessDetails(hit, false).find(L"не доказывает") != std::wstring::npos,
+            "file ID details preserve deletion-lock warning");
+        hit.image.clear();
+        Check(!RecordedImageAvailable(hit), "missing recorded image disables path copying");
+    }
     lockpeek::WindowPlacement saved{};
     wcscpy_s(saved.monitor, L"\\\\.\\DISPLAY2");
     saved.x = 100; saved.y = 40;
