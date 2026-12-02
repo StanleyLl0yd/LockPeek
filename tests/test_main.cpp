@@ -8,6 +8,8 @@
 #include "../src/diagnostics.h"
 #include <windows.h>
 #include <commctrl.h>
+#include <sddl.h>
+#include <thread>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -212,6 +214,55 @@ void UnitTests() {
     WireResult wire{};
     wire.size = sizeof(wire);
     Check(ValidWire(wire), "empty valid IPC payload");
+    {
+        Check(DeleteProbeDescription({}, true) == L"Not requested" &&
+              DeleteProbeDescription({}, false) == L"Не запрашивалась", "default probe not requested in both languages");
+        for (uint32_t status = 1; status <= static_cast<uint32_t>(DeleteProbeStatus::Canceled); ++status) {
+            const DeleteProbeResult probeResult{static_cast<DeleteProbeStatus>(status), ERROR_ACCESS_DENIED};
+            Check(DeleteProbeDescription(probeResult, true).find(L"No deletion or rename guarantee") != std::wstring::npos &&
+                  DeleteProbeDescription(probeResult, false).find(L"не гарантировано") != std::wstring::npos,
+                  "probe presentation preserves uncertainty in both languages");
+        }
+        TargetIdentity expected{123, {1, 2}};
+        ScanResult selected{};
+        selected.targetIdentityAvailable = true;
+        selected.targetVolume = expected.volume;
+        selected.targetFileId = expected.fileId;
+        Check(DeleteProbeResultCurrent(false, 7, 7, expected, selected), "accept same generation and selected file identity");
+        Check(!DeleteProbeResultCurrent(true, 7, 7, expected, selected), "discard superseded selection even with same identity");
+        Check(!DeleteProbeResultCurrent(false, 7, 8, expected, selected), "discard previous probe generation");
+        ++selected.targetVolume;
+        Check(!DeleteProbeResultCurrent(false, 7, 7, expected, selected), "discard result when selected identity changed");
+        selected.targetVolume = expected.volume;
+        selected.targetIdentityAvailable = false;
+        Check(!DeleteProbeResultCurrent(false, 7, 7, expected, selected), "discard result when selected identity unavailable");
+        WireDeleteProbe probe{};
+        probe.size = sizeof(probe);
+        probe.status = static_cast<uint32_t>(DeleteProbeStatus::Opened);
+        probe.verified = expected;
+        Check(ValidDeleteProbeWire(probe, expected), "accept identity-verified DELETE-access observation");
+        ++probe.verified.volume;
+        Check(!ValidDeleteProbeWire(probe, expected), "reject mismatched probe identity");
+        probe.verified = {};
+        probe.status = static_cast<uint32_t>(DeleteProbeStatus::SharingViolation);
+        probe.error = ERROR_SHARING_VIOLATION;
+        Check(ValidDeleteProbeWire(probe, expected), "accept path-only sharing failure");
+        probe.verified = expected;
+        Check(!ValidDeleteProbeWire(probe, expected), "reject identity attribution to failed probe");
+        probe.verified = {};
+        probe.error = ERROR_ACCESS_DENIED;
+        Check(!ValidDeleteProbeWire(probe, expected), "reject contradictory probe status/error");
+        probe.status = static_cast<uint32_t>(DeleteProbeStatus::AccessDenied);
+        Check(ValidDeleteProbeWire(probe, expected), "accept distinct access denial");
+        probe.status = 99;
+        Check(!ValidDeleteProbeWire(probe, expected), "reject unknown probe status");
+        probe.status = static_cast<uint32_t>(DeleteProbeStatus::AccessDenied);
+        --probe.size;
+        Check(!ValidDeleteProbeWire(probe, expected), "reject incorrect probe wire size");
+        ++probe.size;
+        ++probe.magic;
+        Check(!ValidDeleteProbeWire(probe, expected), "reject unknown probe wire version");
+    }
     wire.eligibleHandles = 2;
     wire.examinedHandles = 3;
     Check(!ValidWire(wire), "reject IPC examined handle count beyond eligible");
@@ -461,6 +512,98 @@ void UnitTests() {
         Check(false, "obtain current process identity for basename regression test");
     }
 }
+// Owned disposable fixture: deny DELETE on the file and FILE_DELETE_CHILD
+// on its parent, so neither of the ordinary access routes grants DELETE.
+void DeleteDeniedFixture(const std::wstring& base) {
+    using namespace lockpeek;
+    DWORD flags = 0;
+    if (!GetVolumeInformationW(base.substr(0, 3).c_str(), nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) ||
+        !(flags & FILE_PERSISTENT_ACLS)) {
+        std::puts("SKIP: DELETE denial fixture requires persistent filesystem ACLs");
+        return;
+    }
+    HANDLE raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) { Check(false, "query fixture token"); return; }
+    Handle token(raw);
+    DWORD bytes = 0;
+    GetTokenInformation(token.get(), TokenUser, nullptr, 0, &bytes);
+    std::vector<std::byte> info(bytes);
+    if (!bytes || !GetTokenInformation(token.get(), TokenUser, info.data(), bytes, &bytes)) {
+        Check(false, "query fixture SID"); return;
+    }
+    LPWSTR rawSid = nullptr;
+    if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(info.data())->User.Sid, &rawSid)) {
+        Check(false, "format fixture SID"); return;
+    }
+    const std::wstring sid(rawSid);
+    LocalFree(rawSid);
+    struct Descriptor {
+        PSECURITY_DESCRIPTOR data = nullptr;
+        ~Descriptor() { if (data) LocalFree(data); }
+        bool Init(const std::wstring& sddl) {
+            return ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &data, nullptr) != FALSE;
+        }
+    } dirSecurity, fileSecurity, cleanupSecurity;
+    const auto allow = L"(A;;FA;;;" + sid + L")";
+    if (!dirSecurity.Init(L"D:P(D;;0x00000040;;;" + sid + L")" + allow) ||
+        !fileSecurity.Init(L"D:P(D;;0x00010000;;;" + sid + L")" + allow) ||
+        !cleanupSecurity.Init(L"D:P" + allow)) {
+        Check(false, "construct private fixture ACLs"); return;
+    }
+    const auto dir = base + L"-deny";
+    SECURITY_ATTRIBUTES dirAttrs{sizeof(SECURITY_ATTRIBUTES), dirSecurity.data, FALSE};
+    if (!CreateDirectoryW(dir.c_str(), &dirAttrs)) { Check(false, "create own denied fixture directory"); return; }
+    const auto file = dir + L"\\file.txt";
+    bool created = false;
+    TargetIdentity expected{};
+    {
+        SECURITY_ATTRIBUTES fileAttrs{sizeof(SECURITY_ATTRIBUTES), fileSecurity.data, FALSE};
+        Handle h(CreateFileW(file.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             &fileAttrs, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        created = h.good();
+        FILE_ID_INFO id{};
+        const bool got = created && GetFileInformationByHandleEx(h.get(), FileIdInfo, &id, sizeof(id));
+        Check(got, "create private fixture with denied DELETE and verified identity");
+        if (got) {
+            expected.volume = id.VolumeSerialNumber;
+            std::memcpy(expected.fileId.data(), id.FileId.Identifier, expected.fileId.size());
+        }
+    }
+    if (expected != TargetIdentity{}) {
+        const auto result = RunIsolatedDeleteProbe(file, expected, nullptr);
+        Check(result.status == DeleteProbeStatus::AccessDenied && result.error == ERROR_ACCESS_DENIED,
+              "actual DELETE access denial is distinct from sharing violation");
+    }
+    if (created) Check(SetFileSecurityW(file.c_str(), DACL_SECURITY_INFORMATION, cleanupSecurity.data) != FALSE,
+                       "restore own fixture file ACL for cleanup");
+    Check(SetFileSecurityW(dir.c_str(), DACL_SECURITY_INFORMATION, cleanupSecurity.data) != FALSE,
+          "restore own fixture directory ACL for cleanup");
+    if (created) Check(DeleteFileW(file.c_str()) != FALSE, "delete own denied fixture file");
+    Check(RemoveDirectoryW(dir.c_str()) != FALSE, "remove own denied fixture directory");
+}
+
+void DeleteProbeFaultTests(const std::wstring& path, const lockpeek::TargetIdentity& expected) {
+    using namespace lockpeek;
+    // Fault injection exists ONLY in the test executable's worker dispatcher.
+    constexpr wchar_t fault[] = L"LOCKPEEK_TEST_DELETE_PROBE_FAULT";
+    if (!SetEnvironmentVariableW(fault, L"hang")) { Check(false, "set owned test worker fault"); return; }
+    const auto timeout = RunIsolatedDeleteProbe(path, expected, nullptr);
+    Check(timeout.status == DeleteProbeStatus::TimedOut && timeout.error == ERROR_TIMEOUT,
+          "watchdog bounds hung DELETE probe worker");
+    volatile LONG canceled = 0;
+    std::thread cancel([&] { Sleep(500); InterlockedExchange(&canceled, 1); });
+    const auto stopped = RunIsolatedDeleteProbe(path, expected, &canceled);
+    cancel.join();
+    Check(stopped.status == DeleteProbeStatus::Canceled && stopped.error == ERROR_CANCELLED,
+          "cancel active DELETE probe worker");
+    if (SetEnvironmentVariableW(fault, L"oversized")) {
+        const auto invalid = RunIsolatedDeleteProbe(path, expected, nullptr);
+        Check(invalid.status == DeleteProbeStatus::Unavailable && invalid.error == ERROR_INVALID_DATA,
+              "reject oversized DELETE probe wire reply");
+    } else Check(false, "set oversized reply fixture");
+    SetEnvironmentVariableW(fault, nullptr);
+}
+
 void IntegrationTests() {
     wchar_t directory[MAX_PATH + 1]{};
     if (!GetTempPathW(MAX_PATH, directory)) { Check(false, "get temporary directory"); return; }
@@ -469,8 +612,26 @@ void IntegrationTests() {
     const std::wstring unicodePath = std::wstring(temporary) + L"-тест (два процесса).txt";
     const bool renamed = MoveFileW(temporary, unicodePath.c_str()) != FALSE;
     Check(renamed, "create Unicode temp file path");
-    const std::wstring path = renamed ? unicodePath : temporary;
+    std::wstring path = renamed ? unicodePath : temporary;
+    wchar_t longPath[MAX_PATH]{};
+    const DWORD longLength = GetLongPathNameW(path.c_str(), longPath, MAX_PATH);
+    if (longLength && longLength < MAX_PATH) path = longPath;
     // Test data is created by this test, never an existing user document.
+    constexpr char sentinel[] = "LockPeek disposable probe fixture";
+    FILETIME originalWrite{};
+    {
+        Handle h(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        DWORD written = 0;
+        Check(h.good() && WriteFile(h.get(), sentinel, sizeof(sentinel), &written, nullptr) &&
+              written == sizeof(sentinel), "write disposable fixture contents");
+    }
+    const DWORD originalAttributes = GetFileAttributesW(path.c_str());
+    {
+        Handle h(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        Check(h.good() && GetFileTime(h.get(), nullptr, nullptr, &originalWrite), "record fixture write timestamp");
+    }
     const auto basename = std::wstring(L"Local\\LockPeek-") + std::to_wstring(GetCurrentProcessId()) + L"-" +
                           std::to_wstring(GetTickCount64());
     const auto r1 = basename + L"-ready1", r2 = basename + L"-ready2",
@@ -505,6 +666,9 @@ void IntegrationTests() {
                   (single.debugPrivilegeError == 0 && single.workersUsed == lockpeek::kElevatedScanWorkers),
                   "verified SeDebugPrivilege uses elevated parallel scan");
             Check(single.targetIdentityAvailable, "test target identity captured across IPC");
+            const auto probe = lockpeek::RunIsolatedDeleteProbe(path, {single.targetVolume, single.targetFileId}, nullptr);
+            Check(probe.status == lockpeek::DeleteProbeStatus::SharingViolation &&
+                  probe.error == ERROR_SHARING_VIOLATION, "explicit DELETE access observes non-sharing holder");
         }
         const bool second = LaunchHold(path, r2, stop, b) &&
                             WaitForSingleObject(ready2.get(), 10000) == WAIT_OBJECT_0;
@@ -552,11 +716,66 @@ void IntegrationTests() {
             for (const auto& hit : scan.hits) if (hit.pid == permissive.pid) found = true;
             Check(!scan.win32Error && !scan.timeout && found,
                   "report open handles even when deletion sharing is allowed");
+            const auto probe = lockpeek::RunIsolatedDeleteProbe(path, {scan.targetVolume, scan.targetFileId}, nullptr);
+            Check(probe.status == lockpeek::DeleteProbeStatus::Opened && !probe.error,
+                  "explicit DELETE access succeeds with permissive holder");
+            auto wrong = lockpeek::TargetIdentity{scan.targetVolume, scan.targetFileId};
+            ++wrong.volume;
+            Check(lockpeek::RunIsolatedDeleteProbe(path, wrong, nullptr).status == lockpeek::DeleteProbeStatus::Changed,
+                  "reject mismatched pinned target before DELETE access");
+            Check(lockpeek::RunIsolatedDeleteProbe(path + L":stream", {scan.targetVolume, scan.targetFileId}, nullptr).status ==
+                  lockpeek::DeleteProbeStatus::Unsupported, "reject alternate data stream");
+            volatile LONG canceled = 1;
+            Check(lockpeek::RunIsolatedDeleteProbe(path, {scan.targetVolume, scan.targetFileId}, &canceled).status ==
+                  lockpeek::DeleteProbeStatus::Canceled, "pre-canceled probe does not launch worker");
         }
         SetEvent(quit.get());
     }
+    const lockpeek::TargetIdentity expected{cleared.targetVolume, cleared.targetFileId};
+    {
+        Handle h(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        char contents[sizeof(sentinel)]{};
+        DWORD bytes = 0;
+        FILETIME afterWrite{};
+        Check(h.good() && ReadFile(h.get(), contents, sizeof(contents), &bytes, nullptr) &&
+              bytes == sizeof(contents) && std::memcmp(contents, sentinel, sizeof(sentinel)) == 0 &&
+              GetFileTime(h.get(), nullptr, nullptr, &afterWrite) &&
+              CompareFileTime(&afterWrite, &originalWrite) == 0 &&
+              GetFileAttributesW(path.c_str()) == originalAttributes,
+              "probe preserves contents, attributes and write time and closes its DELETE handle");
+    }
+    const auto saved = path + L"-original";
+    if (MoveFileW(path.c_str(), saved.c_str())) {
+        bool replacement = false;
+        {
+            Handle h(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+            replacement = h.good();
+        }
+        Check(replacement, "create distinct replacement while original file remains alive");
+        if (replacement) {
+            Check(lockpeek::RunIsolatedDeleteProbe(path, expected, nullptr).status == lockpeek::DeleteProbeStatus::Changed,
+                  "refuse real replacement of previously selected file");
+            Check(DeleteFileW(path.c_str()) != FALSE, "remove own replacement");
+        }
+        Check(MoveFileW(saved.c_str(), path.c_str()) != FALSE, "restore own original fixture");
+    } else Check(false, "rename original disposable fixture for replacement test");
+    const auto symlink = path + L"-symlink";
+    if (CreateSymbolicLinkW(symlink.c_str(), path.c_str(), 2) ||
+        CreateSymbolicLinkW(symlink.c_str(), path.c_str(), 0)) {
+        Check(lockpeek::RunIsolatedDeleteProbe(symlink, expected, nullptr).status == lockpeek::DeleteProbeStatus::Unsupported,
+              "refuse reparse target even with matching underlying identity");
+        Check(DeleteFileW(symlink.c_str()) != FALSE, "remove own symbolic link");
+    } else std::puts("SKIP: symbolic-link fixture not authorized on this Windows token");
+    Check(lockpeek::RunIsolatedDeleteProbe(path.substr(0, path.find_last_of(L'\\')), expected, nullptr).status ==
+          lockpeek::DeleteProbeStatus::Unsupported, "refuse directory target");
+    DeleteDeniedFixture(path);
+    DeleteProbeFaultTests(path, expected);
     if (hasHardlink) Check(DeleteFileW(alias.c_str()) != FALSE, "clean up test hard link");
     Check(DeleteFileW(path.c_str()) != FALSE, "clean up temporary test file");
+    Check(lockpeek::RunIsolatedDeleteProbe(path, {cleared.targetVolume, cleared.targetFileId}, nullptr).status ==
+          lockpeek::DeleteProbeStatus::Missing, "missing path is not a deletion-sharing conclusion");
     const auto absent = lockpeek::RunIsolatedScan(path, nullptr);
     Check(absent.win32Error == ERROR_FILE_NOT_FOUND || absent.win32Error == ERROR_PATH_NOT_FOUND,
           "missing file reports precise error");
@@ -581,11 +800,11 @@ bool ChildRect(HWND window, int id, RECT& rect) {
     return child && IsWindowVisible(child) && GetWindowRect(child, &rect);
 }
 bool LayoutAtCurrentSize(HWND window, const char* label) {
-    RECT client{}, choose{}, scan{}, wait{}, copy{}, admin{}, list{}, summary{}, details{}, file{}, mode{};
+    RECT client{}, choose{}, scan{}, wait{}, copy{}, probe{}, admin{}, list{}, summary{}, details{}, file{}, mode{};
     const bool found = ClientRectOnScreen(window, client) &&
         ChildRect(window, 101, choose) && ChildRect(window, 102, scan) &&
         ChildRect(window, 103, wait) && ChildRect(window, 104, copy) &&
-        ChildRect(window, 105, admin) && ChildRect(window, 106, summary) &&
+        ChildRect(window, 112, probe) && ChildRect(window, 105, admin) && ChildRect(window, 106, summary) &&
         ChildRect(window, 107, details) && ChildRect(window, 108, list) &&
         ChildRect(window, 109, file) && ChildRect(window, 110, mode);
     Check(found, label);
@@ -597,8 +816,8 @@ bool LayoutAtCurrentSize(HWND window, const char* label) {
     Check(file.left >= client.left && file.right < choose.left && file.top >= choose.top &&
           file.bottom <= choose.bottom && mode.right <= client.right && mode.bottom < file.top,
           "GUI file field and mode badge fit above the results");
-    Check(scan.top == wait.top && wait.top == copy.top && copy.top == admin.top &&
-          scan.right < wait.left && wait.right < copy.left && copy.right < admin.left,
+    Check(scan.top == wait.top && wait.top == copy.top && copy.top == probe.top && probe.top == admin.top &&
+          scan.right < wait.left && wait.right < copy.left && copy.right < probe.left && probe.right < admin.left,
           "GUI action buttons align and do not overlap");
     Check(list.top >= client.top && list.bottom < summary.top &&
           list.bottom - list.top >= 80 && list.right <= client.right,
@@ -735,6 +954,11 @@ void GuiLayoutSmoke(HWND window) {
               (GetWindowLongPtrW(button, GWL_STYLE) & WS_TABSTOP),
               "GUI action button retains native keyboard access and shared visual style");
     }
+    const HWND probe = GetDlgItem(window, 112);
+    Check(probe && (GetWindowLongPtrW(probe, GWL_STYLE) & WS_TABSTOP) &&
+          (GetWindowLongPtrW(probe, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
+          "explicit probe action is keyboard accessible");
+    Check(probe && !IsWindowEnabled(probe), "empty window has no enabled DELETE-access action");
     const HWND settings = GetDlgItem(window, 111);
     Check(settings && IsWindowEnabled(settings) &&
           (GetWindowLongPtrW(settings, GWL_STYLE) & WS_TABSTOP),
@@ -824,6 +1048,59 @@ BOOL CALLBACK FindProcessDialog(HWND window, LPARAM parameter) {
     search.dialog = window;
     return FALSE;
 }
+std::wstring ReadControlText(HWND control) {
+    wchar_t text[2048]{};
+    DWORD_PTR count = 0;
+    if (!control || !SendMessageTimeoutW(control, WM_GETTEXT, std::size(text), reinterpret_cast<LPARAM>(text),
+                                         SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &count)) return {};
+    return text;
+}
+bool ClickOwnedButton(HWND window, int id) {
+    const HWND button = GetDlgItem(window, id);
+    DWORD_PTR ignored = 0;
+    return button && IsWindowEnabled(button) &&
+           SendMessageTimeoutW(window, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), reinterpret_cast<LPARAM>(button),
+                               SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &ignored) != 0;
+}
+bool AwaitEnabled(HWND control) {
+    for (int attempt = 0; control && attempt < 300; ++attempt) {
+        if (IsWindowEnabled(control)) return true;
+        Sleep(100);
+    }
+    return false;
+}
+void DeleteProbeGuiSmoke(HWND window) {
+    const HWND probe = GetDlgItem(window, 112);
+    const HWND retry = GetDlgItem(window, 102);
+    const HWND summary = GetDlgItem(window, 106);
+    const HWND details = GetDlgItem(window, 107);
+    Check(AwaitEnabled(probe), "completed scan enables explicit DELETE-access check");
+    if (!probe || !IsWindowEnabled(probe)) return;
+    Check(ReadControlText(summary).find(L"DELETE") == std::wstring::npos &&
+          ReadControlText(details).find(L"DELETE") == std::wstring::npos,
+          "ordinary scan does not display a requested DELETE-access observation");
+    if (ClickOwnedButton(window, 103)) {
+        Check(!IsWindowEnabled(probe), "waiting disables explicit DELETE-access check");
+        Check(ClickOwnedButton(window, 103), "stop waiting in owned test window");
+        Check(AwaitEnabled(retry), "normal scan finishes after stopping waiting");
+        Check(ClickOwnedButton(window, 102), "re-scan own file after canceled waiting");
+        Check(AwaitEnabled(probe), "completed re-scan enables explicit probe");
+    } else Check(false, "start waiting in owned test window");
+    if (!ClickOwnedButton(window, 112)) { Check(false, "invoke explicit DELETE-access action"); return; }
+    Check(AwaitEnabled(probe), "explicit DELETE-access worker completes");
+    const auto title = ReadControlText(summary);
+    const auto result = ReadControlText(details);
+    Check(title.find(L"DELETE") != std::wstring::npos &&
+          (result.find(L"open succeeded for the verified file") != std::wstring::npos ||
+           result.find(L"удалось для проверенного файла") != std::wstring::npos) &&
+          (result.find(L"No deletion or rename guarantee") != std::wstring::npos ||
+           result.find(L"не гарантировано") != std::wstring::npos),
+          "real GUI probe presents verified open and no-deletion guarantee");
+    Check(ClickOwnedButton(window, 102), "normal re-scan after explicit probe");
+    Check(AwaitEnabled(probe), "normal re-scan finishes without implicit probe");
+    Check(ReadControlText(summary).find(L"DELETE") == std::wstring::npos,
+          "ordinary re-scan clears recorded DELETE-access observation");
+}
 void ProcessDetailsSmoke(HWND window, DWORD appPid) {
     const HWND list = GetDlgItem(window, 108);
     const HWND retry = GetDlgItem(window, 102);
@@ -870,6 +1147,7 @@ void ProcessDetailsSmoke(HWND window, DWORD appPid) {
     PostMessageW(search.dialog, WM_CLOSE, 0, 0);
     for (int i = 0; i < 80 && (IsWindow(search.dialog) || !IsWindowEnabled(window)); ++i) Sleep(50);
     Check(!IsWindow(search.dialog) && IsWindowEnabled(window), "process details closes and restores owner");
+    if (!IsWindow(search.dialog) && IsWindowEnabled(window)) DeleteProbeGuiSmoke(window);
 }
 void TrayLifecycleSmoke(const std::wstring& exe) {
     Child tray;
@@ -915,11 +1193,14 @@ void TrayLifecycleSmoke(const std::wstring& exe) {
     if (!GetTempPathW(MAX_PATH, directory) || !GetTempFileNameW(directory, L"lpk", 0, temp)) {
         Check(false, "create own temporary file for Explorer invocation"); return;
     }
-    const std::wstring path = std::wstring(temp) + L" файл с пробелами.txt";
+    std::wstring path = std::wstring(temp) + L" файл с пробелами.txt";
     if (!MoveFileW(temp, path.c_str())) {
         DeleteFileW(temp);
         Check(false, "create Unicode and space-containing file path"); return;
     }
+    wchar_t longPath[MAX_PATH]{};
+    const DWORD longLength = GetLongPathNameW(path.c_str(), longPath, MAX_PATH);
+    if (longLength && longLength < MAX_PATH) path = longPath;
     {
         // The test itself owns a read handle to its temporary file. No unrelated
         // process or persistent state is needed for the real GUI row smoke.
@@ -974,12 +1255,28 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("GUI LAYOUT SMOKE FAILURES: %d\n", failures);
         return failures ? 9 : 0;
     }
+    if (argc == 4 && std::wstring(argv[1]) == L"--delete-probe-worker") {
+        wchar_t fault[32]{};
+        const DWORD length = GetEnvironmentVariableW(L"LOCKPEEK_TEST_DELETE_PROBE_FAULT", fault,
+                                                     static_cast<DWORD>(std::size(fault)));
+        if (length && length < std::size(fault)) {
+            if (std::wstring_view(fault) == L"hang") { Sleep(60000); return 5; }
+            if (std::wstring_view(fault) == L"oversized") {
+                std::array<std::byte, sizeof(lockpeek::WireDeleteProbe) + 1> bytes{};
+                DWORD written = 0;
+                return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), bytes.data(), static_cast<DWORD>(bytes.size()),
+                                 &written, nullptr) && written == bytes.size() ? 0 : 6;
+            }
+        }
+        return lockpeek::RunDeleteProbeWorker(argv[2], argv[3]);
+    }
     if (argc == 3 && std::wstring(argv[1]) == L"--scan-worker")
         return lockpeek::RunScanWorker(argv[2]);
     if ((argc == 5 || argc == 6) && std::wstring(argv[1]) == L"--hold") {
         if (argc == 6 && std::wstring(argv[5]) != L"--allow-delete") return 2;
         return HoldFile(argv[2], argv[3], argv[4], argc == 6);
     }
+    SetEnvironmentVariableW(L"LOCKPEEK_TEST_DELETE_PROBE_FAULT", nullptr);
     UnitTests();
     IntegrationTests();
     std::printf("TOTAL FAILURES: %d\n", failures);

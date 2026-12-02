@@ -52,6 +52,7 @@ constexpr int kProcessList = 108;
 constexpr int kFileField = 109;
 constexpr int kModeLabel = 110;
 constexpr int kSettingsButton = 111;
+constexpr int kDeleteProbeButton = 112;
 constexpr UINT_PTR kUiSubclass = 1;
 constexpr DWORD kDwmImmersiveDarkMode = 20;
 constexpr int kAppIcon = 201;
@@ -81,6 +82,7 @@ class App {
     COLORREF disabledInk_ = RGB(112, 124, 137), accentInk_ = RGB(255, 255, 255);
     COLORREF accentHover_ = RGB(24, 78, 142), accentPressed_ = RGB(20, 67, 123);
     HWND choose_ = nullptr, retry_ = nullptr, wait_ = nullptr, copy_ = nullptr, elevate_ = nullptr, settings_ = nullptr;
+    HWND deleteProbeButton_ = nullptr;
     Preferences preferences_{};
     std::optional<WindowPlacement> normalPlacement_;
     bool placementDirty_ = false, restoringPlacement_ = false;
@@ -93,6 +95,13 @@ class App {
     // a WM_APP message that another process could forge.
     std::mutex resultMutex_;
     std::unique_ptr<ScanResult> pendingResult_;
+    struct PendingDeleteProbe {
+        TargetIdentity expected{};
+        DeleteProbeResult observation{};
+    };
+    std::optional<PendingDeleteProbe> pendingDeleteProbe_;
+    DeleteProbeResult deleteProbe_{};
+    bool probeBusy_ = false;
     uint64_t pendingGeneration_ = 0;
     volatile LONG stop_ = 0;
     bool busy_ = false;
@@ -254,7 +263,7 @@ class App {
         headingFont_ = nextHeading;
         emphasisFont_ = nextEmphasis;
         for (HWND c : {file_, list_, hint_, fileLabel_, statusDetails_, choose_,
-                       retry_, wait_, copy_, elevate_, metrics_, settings_})
+                       retry_, wait_, copy_, elevate_, metrics_, settings_, deleteProbeButton_})
             SetFont(c);
         SetFont(title_, headingFont_);
         SetFont(section_, emphasisFont_);
@@ -330,13 +339,15 @@ class App {
 
         const int step = u(7);
         const int admin = u(150);
-        const int available = inner - admin - step * 3;
-        const int first = std::min(u(132), available / 3);
-        const int second = std::min(u(158), (available - first) / 2);
+        const int probeWidth = u(120);
+        const int available = inner - admin - probeWidth - step * 4;
+        const int first = std::min(u(132), available * 30 / 100);
+        const int second = std::min(u(158), (available - first) * 55 / 100);
         const int third = std::min(u(142), available - first - second);
         MoveWindow(retry_, gap, actionsY, first, u(32), TRUE);
         MoveWindow(wait_, gap + first + step, actionsY, second, u(32), TRUE);
         MoveWindow(copy_, gap + first + second + step * 2, actionsY, third, u(32), TRUE);
+        MoveWindow(deleteProbeButton_, width - gap - admin - step - probeWidth, actionsY, probeWidth, u(32), TRUE);
         MoveWindow(elevate_, width - gap - admin, actionsY, admin, u(32), TRUE);
 
         RECT listClient{};
@@ -351,15 +362,23 @@ class App {
         ListView_SetColumnWidth(list_, 3, std::max(u(130), listWidth - firstCol - pidCol - matchCol - u(3)));
         InvalidateRect(window_, nullptr, TRUE);
     }
+    bool CanDeleteProbe() const noexcept {
+        return !busy_ && !waiting_ && !selected_.empty() && result_.targetIdentityAvailable &&
+               !result_.win32Error && !result_.timeout && !result_.canceled &&
+               RevealPathEligible(selected_) &&
+               std::any_of(result_.targetFileId.begin(), result_.targetFileId.end(), [](uint8_t b) { return b != 0; });
+    }
     void UpdateButtons() {
         EnableWindow(retry_, !selected_.empty() && !busy_);
-        EnableWindow(wait_, !selected_.empty());
+        EnableWindow(wait_, !selected_.empty() && !probeBusy_);
+        EnableWindow(deleteProbeButton_, CanDeleteProbe());
         EnableWindow(copy_, !selected_.empty() && !busy_);
         EnableWindow(elevate_, !busy_ && !elevated_);
         SetWindowTextW(wait_, waiting_ ? Text(L"Stop waiting", L"Остановить ожидание") :
                                        Text(L"Wait for release", L"Ждать освобождения"));
         std::wstring metrics;
-        if (busy_) metrics = result_.hits.empty() ?
+        if (probeBusy_) metrics = Text(L"DELETE-access check…", L"Проверка DELETE-доступа…");
+        else if (busy_) metrics = result_.hits.empty() ?
             Text(L"Scanning…", L"Проверка…") :
             Text(L"Previous result · scanning…", L"Прежний результат · проверка…");
         else if (!selected_.empty()) {
@@ -370,7 +389,7 @@ class App {
                 metrics += L" · " + std::to_wstring(result_.elapsedMs) + Text(L" ms", L" мс");
         }
         SetWindowTextW(metrics_, metrics.c_str());
-        for (HWND button : {choose_, retry_, wait_, copy_, elevate_}) InvalidateRect(button, nullptr, TRUE);
+        for (HWND button : {choose_, retry_, wait_, copy_, elevate_, deleteProbeButton_}) InvalidateRect(button, nullptr, TRUE);
         InvalidateRect(list_, nullptr, TRUE);
     }
     static bool Elevated() {
@@ -573,6 +592,7 @@ class App {
     }
     void Start() {
         if (selected_.empty()) return;
+        deleteProbe_ = {};
         if (busy_) {
             pending_ = true;
             InterlockedExchange(&stop_, 1);
@@ -619,12 +639,73 @@ class App {
             RefreshList();
         }
     }
+    void StartDeleteProbe() {
+        if (!CanDeleteProbe()) return;
+        if (thread_.joinable()) thread_.join();
+        InterlockedExchange(&stop_, 0);
+        busy_ = probeBusy_ = true;
+        deleteProbe_ = {};
+        const auto currentGeneration = ++generation_;
+        const auto path = selected_;
+        const TargetIdentity expected{result_.targetVolume, result_.targetFileId};
+        HWND destination = window_;
+        KillTimer(window_, kCopyFeedbackTimer);
+        SetWindowTextW(copy_, Text(L"Copy report", L"Копировать отчёт"));
+        ShowStatus(Text(L"Checking DELETE access…", L"Проверка DELETE-доступа…"),
+                   Text(L"Explicit open only; no deletion or rename.", L"Только открытие; без удаления и переименования."), Tone::Active);
+        UpdateButtons();
+        try {
+            thread_ = std::thread([this, destination, path, expected, currentGeneration]() {
+                DeleteProbeResult probe{DeleteProbeStatus::Unavailable, ERROR_GEN_FAILURE};
+                try {
+                    probe = RunIsolatedDeleteProbe(path, expected, &stop_);
+                } catch (const std::bad_alloc&) {
+                    probe.error = ERROR_NOT_ENOUGH_MEMORY;
+                } catch (...) {}
+                {
+                    std::lock_guard<std::mutex> lock(resultMutex_);
+                    pendingGeneration_ = currentGeneration;
+                    pendingDeleteProbe_ = PendingDeleteProbe{expected, probe};
+                }
+                PostMessageW(destination, kResultMessage, static_cast<WPARAM>(currentGeneration), 0);
+            });
+        } catch (...) {
+            busy_ = probeBusy_ = false;
+            deleteProbe_ = {DeleteProbeStatus::Unavailable, ERROR_NOT_ENOUGH_MEMORY};
+            ShowDeleteProbe();
+        }
+    }
+    void ShowDeleteProbe() {
+        ShowStatus(Text(L"Recorded DELETE-access observation", L"Результат проверки DELETE-доступа"),
+                   DeleteProbeDescription(deleteProbe_, english_),
+                   deleteProbe_.status == DeleteProbeStatus::Opened ? Tone::Neutral : Tone::Caution);
+        UpdateButtons();
+    }
+    void FinishDeleteProbe(const PendingDeleteProbe& probe, uint64_t requestedGeneration) {
+        if (thread_.joinable()) thread_.join();
+        busy_ = probeBusy_ = false;
+        // A new selection supersedes the whole observation, including failures.
+        if (pending_) {
+            pending_ = false;
+            Start();
+            return;
+        }
+        if (!DeleteProbeResultCurrent(false, requestedGeneration, generation_, probe.expected, result_)) {
+            deleteProbe_ = {};
+            RefreshList();
+            UpdateButtons();
+            return;
+        }
+        deleteProbe_ = probe.observation;
+        ShowDeleteProbe();
+    }
     void Select(const std::wstring& path) {
         if (path.empty()) return;
         waiting_ = false;
         KillTimer(window_, kWaitTimer);
         selected_ = path;
         result_ = {};
+        deleteProbe_ = {};
         hadMatches_ = false;
         waitIdentityPinned_ = false;
         SetWindowTextW(file_, selected_.c_str());
@@ -643,6 +724,7 @@ class App {
         if (GetOpenFileNameW(&ofn)) Select(name.c_str());
     }
     void ToggleWait() {
+        if (probeBusy_) return;
         if (waiting_) {
             waiting_ = false;
             KillTimer(window_, kWaitTimer);
@@ -664,6 +746,8 @@ class App {
     std::wstring Report() const {
         std::wstring report = L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n";
         report += Text(L"File: ", L"Файл: ") + selected_ + L"\r\n";
+        report += Text(L"Explicit DELETE-access check: ", L"Явная проверка DELETE-доступа: ");
+        report += DeleteProbeDescription(deleteProbe_, english_) + L"\r\n";
         report += Text(L"Matching processes: ", L"Совпадающих процессов: ") +
                   std::to_wstring(result_.hits.size()) + L"\r\n";
         for (const auto& hit : result_.hits) {
@@ -1133,7 +1217,7 @@ public:
     }
 private:
     bool IsActionButton(HWND h) const {
-        return h && (h == choose_ || h == retry_ || h == wait_ || h == copy_ || h == elevate_ || h == settings_);
+        return h && (h == choose_ || h == retry_ || h == wait_ || h == copy_ || h == elevate_ || h == settings_ || h == deleteProbeButton_);
     }
     void DrawMode(const DRAWITEMSTRUCT& draw) const {
         RECT rect = draw.rcItem;
@@ -1423,9 +1507,11 @@ private:
             retry_ = Make(L"BUTTON", Text(L"Scan again", L"Проверить снова"), WS_TABSTOP | BS_OWNERDRAW, kRetry);
             wait_ = Make(L"BUTTON", Text(L"Wait for release", L"Ждать освобождения"), WS_TABSTOP | BS_OWNERDRAW, kWait);
             copy_ = Make(L"BUTTON", Text(L"Copy report", L"Копировать отчёт"), WS_TABSTOP | BS_OWNERDRAW, kCopy);
+            deleteProbeButton_ = Make(L"BUTTON", Text(L"DELETE access", L"DELETE-доступ"),
+                                      WS_TABSTOP | BS_OWNERDRAW, kDeleteProbeButton);
             elevate_ = Make(L"BUTTON", elevated_ ? Text(L"Elevated", L"Повышенные права") :
                             Text(L"Run as admin", L"Повысить права"), WS_TABSTOP | BS_OWNERDRAW, kElevate);
-            for (HWND child : {file_, list_, choose_, retry_, wait_, copy_, elevate_, settings_}) {
+            for (HWND child : {file_, list_, choose_, retry_, wait_, copy_, elevate_, settings_, deleteProbeButton_}) {
                 if (!child || !SetWindowSubclass(child, UiChildProc, kUiSubclass, reinterpret_cast<DWORD_PTR>(this))) return -1;
             }
             RebuildFont();
@@ -1572,6 +1658,9 @@ private:
             case kSettingsButton: if (reinterpret_cast<HWND>(l) == settings_ && IsWindowEnabled(settings_)) OpenSettings(); break;
             case kChoose: if (reinterpret_cast<HWND>(l) == choose_ && IsWindowEnabled(choose_)) Choose(); break;
             case kRetry: if (reinterpret_cast<HWND>(l) == retry_ && IsWindowEnabled(retry_)) Start(); break;
+            case kDeleteProbeButton:
+                if (reinterpret_cast<HWND>(l) == deleteProbeButton_ && IsWindowEnabled(deleteProbeButton_)) StartDeleteProbe();
+                break;
             case kWait: if (reinterpret_cast<HWND>(l) == wait_ && IsWindowEnabled(wait_)) ToggleWait(); break;
             case kCopy: if (reinterpret_cast<HWND>(l) == copy_ && IsWindowEnabled(copy_)) Copy(); break;
             case kElevate: if (reinterpret_cast<HWND>(l) == elevate_ && IsWindowEnabled(elevate_)) Elevate(); break;
@@ -1587,6 +1676,17 @@ private:
             return 0;
         case kResultMessage: {
             if (l != 0 || static_cast<uint64_t>(w) != generation_) return 0;
+            if (probeBusy_) {
+                std::optional<PendingDeleteProbe> incomingProbe;
+                {
+                    std::lock_guard<std::mutex> lock(resultMutex_);
+                    if (pendingGeneration_ != generation_ || !pendingDeleteProbe_) return 0;
+                    incomingProbe = pendingDeleteProbe_;
+                    pendingDeleteProbe_.reset();
+                }
+                FinishDeleteProbe(*incomingProbe, static_cast<uint64_t>(w));
+                return 0;
+            }
             std::unique_ptr<ScanResult> incoming;
             {
                 std::lock_guard<std::mutex> lock(resultMutex_);

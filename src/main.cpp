@@ -32,6 +32,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         if (arg == L"--scan-worker") { mode = Mode::Worker; path = argv[2]; }
         else if (arg == L"--file" && argv[2][0]) { mode = Mode::Window; path = argv[2]; }
     }
+    if (argc == 4 && std::wstring(argv[1]) == L"--delete-probe-worker") {
+        const std::wstring filename = argv[2], identity = argv[3];
+        LocalFree(argv);
+        return lockpeek::RunDeleteProbeWorker(filename, identity);
+    }
     LocalFree(argv);
     if (mode == Mode::Invalid) return 2;
     if (mode == Mode::Worker) return lockpeek::RunScanWorker(path);

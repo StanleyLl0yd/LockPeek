@@ -63,6 +63,55 @@ inline bool RevealPathEligible(std::wstring_view path) noexcept {
     }
     return false;
 }
+inline bool DeleteProbeResultCurrent(bool superseded, uint64_t requestedGeneration, uint64_t currentGeneration,
+                                     const TargetIdentity& expected, const ScanResult& current) noexcept {
+    return !superseded && requestedGeneration == currentGeneration &&
+           current.targetIdentityAvailable && expected.volume == current.targetVolume &&
+           expected.fileId == current.targetFileId;
+}
+inline std::wstring DeleteProbeDescription(const DeleteProbeResult& probe, bool english) {
+    const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
+    std::wstring detail;
+    switch (probe.status) {
+    case DeleteProbeStatus::NotRequested:
+        return text(L"Not requested", L"Не запрашивалась");
+    case DeleteProbeStatus::Opened:
+        detail = text(L"DELETE-access open succeeded for the verified file",
+                      L"Открытие с DELETE-доступом удалось для проверенного файла"); break;
+    case DeleteProbeStatus::SharingViolation:
+        detail = text(L"DELETE-access open: sharing violation at the path; no PID or file identity attributed",
+                      L"Открытие с DELETE-доступом: конфликт совместного доступа по пути; PID и идентичность файла не установлены"); break;
+    case DeleteProbeStatus::AccessDenied:
+        detail = text(L"DELETE-access open: access denied at the path",
+                      L"Открытие с DELETE-доступом: отказано в доступе по пути"); break;
+    case DeleteProbeStatus::Missing:
+        detail = text(L"Path missing; no sharing conclusion",
+                      L"Путь отсутствует; вывод о совместном доступе невозможен"); break;
+    case DeleteProbeStatus::Changed:
+        detail = text(L"Target identity changed; no sharing conclusion",
+                      L"Идентичность файла изменилась; вывод о совместном доступе невозможен"); break;
+    case DeleteProbeStatus::Unsupported:
+        detail = text(L"Unsupported path or file type; no sharing conclusion",
+                      L"Неподдерживаемый путь или тип файла; вывод о совместном доступе невозможен"); break;
+    case DeleteProbeStatus::OpenFailed:
+        detail = text(L"DELETE-access open failed at the path; cause uncertain",
+                      L"Ошибка открытия с DELETE-доступом по пути; причина не установлена"); break;
+    case DeleteProbeStatus::PreflightFailed:
+        detail = text(L"Target validation failed; no verified DELETE-access observation",
+                      L"Не удалось проверить файл; результат DELETE-доступа не подтверждён"); break;
+    case DeleteProbeStatus::TimedOut:
+        detail = text(L"Probe timed out; result unknown", L"Время проверки истекло; результат неизвестен"); break;
+    case DeleteProbeStatus::Canceled:
+        detail = text(L"Probe canceled; result unknown", L"Проверка отменена; результат неизвестен"); break;
+    default:
+        detail = text(L"Probe unavailable; result unknown", L"Проверка недоступна; результат неизвестен"); break;
+    }
+    if (probe.error) detail += text(L" (Win32: ", L" (Win32: ") + std::to_wstring(probe.error) + L")";
+    detail += text(L". Point-in-time, current token only. No deletion or rename guarantee.",
+                   L". Только на момент проверки и с текущим токеном. Удаление или переименование не гарантировано.");
+    return detail;
+}
+
 inline std::wstring ProcessDetails(const Hit& hit, bool english) {
     const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
     std::wstring detail = text(L"Recorded scan evidence (not a live process query)\r\n\r\n",

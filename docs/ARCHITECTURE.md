@@ -23,3 +23,8 @@
 ## Limitations of confidence
 
 Finding a FILE_ID_INFO match means the process had an open handle to the same file identity at inspection time; it says nothing about that handle's `FILE_SHARE_DELETE` or whether an operation will succeed. A stale or unavailable handle, symlink, reparse point, case-sensitive directory, filesystem filter or remote access may lead to false negatives or heuristic false positives. Treat output as diagnostic evidence, not a security/locking oracle.
+
+
+### M4-B — independent DELETE-access observation
+
+The explicit GUI action uses the same bounded subprocess transport (separate 8-second probe watchdog, inherited stream allowlist), but a distinct 40-byte LDP1 reply and a distinct worker mode. Its expected volume and 128-bit file ID originate in the selected scan generation; the worker rejects malformed identity arguments and checks an ordinary fixed-drive path, observed reparse points (including ancestors), regular disk-file type and a pinned read-attributes handle against that identity before requesting DELETE. No privileges are enabled in this mode. The DELETE handle uses OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES and full sharing; it is closed immediately after verification. This worker does not enumerate holders. The previous scan is not re-run or reinterpreted. Success must carry the exact expected identity; failures cannot carry any identity. Invalid, oversized or incomplete IPC is rejected. Cancellation or superseding selection discards stale evidence. The UI clears the observation on the next scan or selection; ordinary scans and waiting never request it. This is not a security boundary against concurrent path changes.

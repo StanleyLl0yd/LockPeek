@@ -22,6 +22,10 @@ LockPeek is a diagnostic tool. An open file handle **does not prove** that a pro
 
 After a completed scan (not while scanning or waiting), right-click a matching row for **Process details**, **Copy executable path** or **Open recorded location in Explorer**; select a row and press Enter for details. These are recorded observations, not live process queries. Unverified or unavailable executable paths cannot be copied. Explorer selection is only available to ordinary users for supported local paths on fixed drives; observed reparse points, non-files and unavailable locations are refused. It selects the recorded file, not a running process, and never invokes its executable verb. Reports explicitly state target identity availability, incompleteness indicators and unverified-handle counts; absence of recorded indicators is not proof of release.
 
+### Explicit DELETE-access check
+
+After a completed scan with verified target identity, select **DELETE access** to request a separate, bounded diagnostic. It does not delete, rename, modify or unlock anything. It uses the current token without enabling privileges and opens only a supported local regular file with DELETE and read-attributes access, sharing read/write/delete. A successful verified open proves only that this particular open succeeded at that instant; it never guarantees deletion or rename. A sharing violation is a path-level observation, not evidence against a listed PID. Access denied, missing/changed targets, unsupported paths and uncertain failures are distinct. The open may briefly affect concurrent sharing. This action is disabled while scanning or waiting; it is never performed automatically. The report retains the observation separately from the previous handle list until another scan or file selection. See [limitations](docs/LIMITATIONS.md).
+
 ## About, relocation and removal
 
 Open **Settings → About / help** (including in an elevated read-only window), or use **About / help** in the resident tray menu. The native help shows the version, supported platform, system-only dependencies and diagnostic limitations; it does not open a website or write preferences.
