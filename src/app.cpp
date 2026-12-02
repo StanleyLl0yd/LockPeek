@@ -95,7 +95,11 @@ class App {
     // a WM_APP message that another process could forge.
     std::mutex resultMutex_;
     std::unique_ptr<ScanResult> pendingResult_;
-    std::optional<DeleteProbeResult> pendingDeleteProbe_;
+    struct PendingDeleteProbe {
+        TargetIdentity expected{};
+        DeleteProbeResult observation{};
+    };
+    std::optional<PendingDeleteProbe> pendingDeleteProbe_;
     DeleteProbeResult deleteProbe_{};
     bool probeBusy_ = false;
     uint64_t pendingGeneration_ = 0;
@@ -661,7 +665,7 @@ class App {
                 {
                     std::lock_guard<std::mutex> lock(resultMutex_);
                     pendingGeneration_ = currentGeneration;
-                    pendingDeleteProbe_ = probe;
+                    pendingDeleteProbe_ = PendingDeleteProbe{expected, probe};
                 }
                 PostMessageW(destination, kResultMessage, static_cast<WPARAM>(currentGeneration), 0);
             });
@@ -677,7 +681,7 @@ class App {
                    deleteProbe_.status == DeleteProbeStatus::Opened ? Tone::Neutral : Tone::Caution);
         UpdateButtons();
     }
-    void FinishDeleteProbe(const DeleteProbeResult& probe) {
+    void FinishDeleteProbe(const PendingDeleteProbe& probe, uint64_t requestedGeneration) {
         if (thread_.joinable()) thread_.join();
         busy_ = probeBusy_ = false;
         // A new selection supersedes the whole observation, including failures.
@@ -686,7 +690,13 @@ class App {
             Start();
             return;
         }
-        deleteProbe_ = probe;
+        if (!DeleteProbeResultCurrent(false, requestedGeneration, generation_, probe.expected, result_)) {
+            deleteProbe_ = {};
+            RefreshList();
+            UpdateButtons();
+            return;
+        }
+        deleteProbe_ = probe.observation;
         ShowDeleteProbe();
     }
     void Select(const std::wstring& path) {
@@ -1667,14 +1677,14 @@ private:
         case kResultMessage: {
             if (l != 0 || static_cast<uint64_t>(w) != generation_) return 0;
             if (probeBusy_) {
-                std::optional<DeleteProbeResult> incomingProbe;
+                std::optional<PendingDeleteProbe> incomingProbe;
                 {
                     std::lock_guard<std::mutex> lock(resultMutex_);
                     if (pendingGeneration_ != generation_ || !pendingDeleteProbe_) return 0;
                     incomingProbe = pendingDeleteProbe_;
                     pendingDeleteProbe_.reset();
                 }
-                FinishDeleteProbe(*incomingProbe);
+                FinishDeleteProbe(*incomingProbe, static_cast<uint64_t>(w));
                 return 0;
             }
             std::unique_ptr<ScanResult> incoming;

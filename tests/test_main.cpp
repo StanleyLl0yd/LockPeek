@@ -224,6 +224,18 @@ void UnitTests() {
                   "probe presentation preserves uncertainty in both languages");
         }
         TargetIdentity expected{123, {1, 2}};
+        ScanResult selected{};
+        selected.targetIdentityAvailable = true;
+        selected.targetVolume = expected.volume;
+        selected.targetFileId = expected.fileId;
+        Check(DeleteProbeResultCurrent(false, 7, 7, expected, selected), "accept same generation and selected file identity");
+        Check(!DeleteProbeResultCurrent(true, 7, 7, expected, selected), "discard superseded selection even with same identity");
+        Check(!DeleteProbeResultCurrent(false, 7, 8, expected, selected), "discard previous probe generation");
+        ++selected.targetVolume;
+        Check(!DeleteProbeResultCurrent(false, 7, 7, expected, selected), "discard result when selected identity changed");
+        selected.targetVolume = expected.volume;
+        selected.targetIdentityAvailable = false;
+        Check(!DeleteProbeResultCurrent(false, 7, 7, expected, selected), "discard result when selected identity unavailable");
         WireDeleteProbe probe{};
         probe.size = sizeof(probe);
         probe.status = static_cast<uint32_t>(DeleteProbeStatus::Opened);
@@ -546,7 +558,7 @@ void DeleteDeniedFixture(const std::wstring& base) {
     TargetIdentity expected{};
     {
         SECURITY_ATTRIBUTES fileAttrs{sizeof(SECURITY_ATTRIBUTES), fileSecurity.data, FALSE};
-        Handle h(CreateFileW(file.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        Handle h(CreateFileW(file.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                              &fileAttrs, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
         created = h.good();
         FILE_ID_INFO id{};
@@ -946,6 +958,7 @@ void GuiLayoutSmoke(HWND window) {
     Check(probe && (GetWindowLongPtrW(probe, GWL_STYLE) & WS_TABSTOP) &&
           (GetWindowLongPtrW(probe, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
           "explicit probe action is keyboard accessible");
+    Check(probe && !IsWindowEnabled(probe), "empty window has no enabled DELETE-access action");
     const HWND settings = GetDlgItem(window, 111);
     Check(settings && IsWindowEnabled(settings) &&
           (GetWindowLongPtrW(settings, GWL_STYLE) & WS_TABSTOP),
@@ -1035,6 +1048,59 @@ BOOL CALLBACK FindProcessDialog(HWND window, LPARAM parameter) {
     search.dialog = window;
     return FALSE;
 }
+std::wstring ReadControlText(HWND control) {
+    wchar_t text[2048]{};
+    DWORD_PTR count = 0;
+    if (!control || !SendMessageTimeoutW(control, WM_GETTEXT, std::size(text), reinterpret_cast<LPARAM>(text),
+                                         SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &count)) return {};
+    return text;
+}
+bool ClickOwnedButton(HWND window, int id) {
+    const HWND button = GetDlgItem(window, id);
+    DWORD_PTR ignored = 0;
+    return button && IsWindowEnabled(button) &&
+           SendMessageTimeoutW(window, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), reinterpret_cast<LPARAM>(button),
+                               SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &ignored) != 0;
+}
+bool AwaitEnabled(HWND control) {
+    for (int attempt = 0; control && attempt < 300; ++attempt) {
+        if (IsWindowEnabled(control)) return true;
+        Sleep(100);
+    }
+    return false;
+}
+void DeleteProbeGuiSmoke(HWND window) {
+    const HWND probe = GetDlgItem(window, 112);
+    const HWND retry = GetDlgItem(window, 102);
+    const HWND summary = GetDlgItem(window, 106);
+    const HWND details = GetDlgItem(window, 107);
+    Check(AwaitEnabled(probe), "completed scan enables explicit DELETE-access check");
+    if (!probe || !IsWindowEnabled(probe)) return;
+    Check(ReadControlText(summary).find(L"DELETE") == std::wstring::npos &&
+          ReadControlText(details).find(L"DELETE") == std::wstring::npos,
+          "ordinary scan does not display a requested DELETE-access observation");
+    if (ClickOwnedButton(window, 103)) {
+        Check(!IsWindowEnabled(probe), "waiting disables explicit DELETE-access check");
+        Check(ClickOwnedButton(window, 103), "stop waiting in owned test window");
+        Check(AwaitEnabled(retry), "normal scan finishes after stopping waiting");
+        Check(ClickOwnedButton(window, 102), "re-scan own file after canceled waiting");
+        Check(AwaitEnabled(probe), "completed re-scan enables explicit probe");
+    } else Check(false, "start waiting in owned test window");
+    if (!ClickOwnedButton(window, 112)) { Check(false, "invoke explicit DELETE-access action"); return; }
+    Check(AwaitEnabled(probe), "explicit DELETE-access worker completes");
+    const auto title = ReadControlText(summary);
+    const auto result = ReadControlText(details);
+    Check(title.find(L"DELETE") != std::wstring::npos &&
+          (result.find(L"open succeeded for the verified file") != std::wstring::npos ||
+           result.find(L"удалось для проверенного файла") != std::wstring::npos) &&
+          (result.find(L"No deletion or rename guarantee") != std::wstring::npos ||
+           result.find(L"не гарантировано") != std::wstring::npos),
+          "real GUI probe presents verified open and no-deletion guarantee");
+    Check(ClickOwnedButton(window, 102), "normal re-scan after explicit probe");
+    Check(AwaitEnabled(probe), "normal re-scan finishes without implicit probe");
+    Check(ReadControlText(summary).find(L"DELETE") == std::wstring::npos,
+          "ordinary re-scan clears recorded DELETE-access observation");
+}
 void ProcessDetailsSmoke(HWND window, DWORD appPid) {
     const HWND list = GetDlgItem(window, 108);
     const HWND retry = GetDlgItem(window, 102);
@@ -1081,6 +1147,7 @@ void ProcessDetailsSmoke(HWND window, DWORD appPid) {
     PostMessageW(search.dialog, WM_CLOSE, 0, 0);
     for (int i = 0; i < 80 && (IsWindow(search.dialog) || !IsWindowEnabled(window)); ++i) Sleep(50);
     Check(!IsWindow(search.dialog) && IsWindowEnabled(window), "process details closes and restores owner");
+    if (!IsWindow(search.dialog) && IsWindowEnabled(window)) DeleteProbeGuiSmoke(window);
 }
 void TrayLifecycleSmoke(const std::wstring& exe) {
     Child tray;
@@ -1126,11 +1193,14 @@ void TrayLifecycleSmoke(const std::wstring& exe) {
     if (!GetTempPathW(MAX_PATH, directory) || !GetTempFileNameW(directory, L"lpk", 0, temp)) {
         Check(false, "create own temporary file for Explorer invocation"); return;
     }
-    const std::wstring path = std::wstring(temp) + L" файл с пробелами.txt";
+    std::wstring path = std::wstring(temp) + L" файл с пробелами.txt";
     if (!MoveFileW(temp, path.c_str())) {
         DeleteFileW(temp);
         Check(false, "create Unicode and space-containing file path"); return;
     }
+    wchar_t longPath[MAX_PATH]{};
+    const DWORD longLength = GetLongPathNameW(path.c_str(), longPath, MAX_PATH);
+    if (longLength && longLength < MAX_PATH) path = longPath;
     {
         // The test itself owns a read handle to its temporary file. No unrelated
         // process or persistent state is needed for the real GUI row smoke.

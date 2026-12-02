@@ -63,6 +63,12 @@ inline bool RevealPathEligible(std::wstring_view path) noexcept {
     }
     return false;
 }
+inline bool DeleteProbeResultCurrent(bool superseded, uint64_t requestedGeneration, uint64_t currentGeneration,
+                                     const TargetIdentity& expected, const ScanResult& current) noexcept {
+    return !superseded && requestedGeneration == currentGeneration &&
+           current.targetIdentityAvailable && expected.volume == current.targetVolume &&
+           expected.fileId == current.targetFileId;
+}
 inline std::wstring DeleteProbeDescription(const DeleteProbeResult& probe, bool english) {
     const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
     std::wstring detail;
