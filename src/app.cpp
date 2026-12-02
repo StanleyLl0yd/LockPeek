@@ -4,6 +4,7 @@
 #include "scanner.h"
 #include "version.h"
 #include "shell_integration.h"
+#include "settings.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -32,7 +33,7 @@ constexpr UINT kResultMessage = WM_APP + 7;
 constexpr UINT kTrayMessage = WM_APP + 8;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kTrayOpen = 201, kTrayChoose = 202, kTrayRegister = 203,
-               kTrayUnregister = 204, kTrayExit = 205;
+               kTrayUnregister = 204, kTrayExit = 205, kTraySettings = 206;
 constexpr wchar_t kTrayMutex[] = L"Local\\StanleyLl0yd.LockPeek.Tray.1";
 constexpr UINT_PTR kWaitTimer = 1;
 constexpr UINT_PTR kCopyFeedbackTimer = 2;
@@ -46,6 +47,7 @@ constexpr int kStatusDetails = 107;
 constexpr int kProcessList = 108;
 constexpr int kFileField = 109;
 constexpr int kModeLabel = 110;
+constexpr int kSettingsButton = 111;
 constexpr UINT_PTR kUiSubclass = 1;
 constexpr DWORD kDwmImmersiveDarkMode = 20;
 constexpr int kAppIcon = 201;
@@ -74,7 +76,9 @@ class App {
     COLORREF hoverFill_ = RGB(235, 240, 246), pressedFill_ = RGB(224, 232, 241);
     COLORREF disabledInk_ = RGB(112, 124, 137), accentInk_ = RGB(255, 255, 255);
     COLORREF accentHover_ = RGB(24, 78, 142), accentPressed_ = RGB(20, 67, 123);
-    HWND choose_ = nullptr, retry_ = nullptr, wait_ = nullptr, copy_ = nullptr, elevate_ = nullptr;
+    HWND choose_ = nullptr, retry_ = nullptr, wait_ = nullptr, copy_ = nullptr, elevate_ = nullptr, settings_ = nullptr;
+    Preferences preferences_{};
+    bool settingsOpen_ = false;
     HFONT font_ = nullptr, headingFont_ = nullptr, emphasisFont_ = nullptr;
     std::wstring selected_;
     ScanResult result_{};
@@ -165,7 +169,7 @@ class App {
         hc.cbSize = sizeof(hc);
         highContrast_ = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
                         (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
-        dark_ = !highContrast_ && SystemPrefersDark();
+        dark_ = UseDark(preferences_.theme, SystemPrefersDark(), highContrast_);
         background_ = dark_ ? RGB(25, 30, 38) : RGB(245, 247, 250);
         surface_ = dark_ ? RGB(34, 41, 52) : RGB(255, 255, 255);
         ink_ = dark_ ? RGB(237, 241, 247) : RGB(25, 39, 55);
@@ -244,7 +248,7 @@ class App {
         headingFont_ = nextHeading;
         emphasisFont_ = nextEmphasis;
         for (HWND c : {file_, list_, hint_, fileLabel_, statusDetails_, choose_,
-                       retry_, wait_, copy_, elevate_, metrics_})
+                       retry_, wait_, copy_, elevate_, metrics_, settings_})
             SetFont(c);
         SetFont(title_, headingFont_);
         SetFont(section_, emphasisFont_);
@@ -285,7 +289,9 @@ class App {
         const int inner = std::max(u(300), width - gap * 2);
         const int modeWidth = u(176);
         const int shift = compact ? 16 : 0;
-        MoveWindow(title_, gap, u(compact ? 8 : 13), std::max(u(150), inner - modeWidth), u(32), TRUE);
+        const int settingsWidth = u(104);
+        MoveWindow(title_, gap, u(compact ? 8 : 13), std::max(u(150), inner - modeWidth - settingsWidth - u(8)), u(32), TRUE);
+        MoveWindow(settings_, width - gap - modeWidth - settingsWidth - u(8), u(compact ? 12 : 19), settingsWidth, u(26), TRUE);
         MoveWindow(mode_, width - gap - modeWidth, u(compact ? 12 : 19), modeWidth, u(26), TRUE);
         MoveWindow(hint_, gap, u(compact ? 39 : 47), inner, u(20), TRUE);
         MoveWindow(fileLabel_, gap, u(78 - shift), inner, u(18), TRUE);
@@ -813,11 +819,27 @@ class App {
         UpdateButtons();
         ShowWindow(window_, SW_HIDE);
     }
+    void OpenSettings() {
+        if (settingsOpen_) return;
+        settingsOpen_ = true;
+        const bool saved = ShowSettingsDialog(instance_, window_, english_, elevated_);
+        settingsOpen_ = false;
+        if (!IsWindow(window_)) return;
+        if (saved) {
+            preferences_ = LoadPreferences();
+            RebuildPalette();
+            RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        }
+        // Integration actions are immediate and independent of Save/Cancel.
+        bool registered = false;
+        integrationError_ = QueryExplorerMenu(registered);
+    }
     void TrayMenu(POINT point) {
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
         AppendMenuW(menu, MF_STRING, kTrayOpen, Text(L"Open LockPeek", L"Открыть LockPeek"));
         AppendMenuW(menu, MF_STRING, kTrayChoose, Text(L"Choose file…", L"Выбрать файл…"));
+        AppendMenuW(menu, MF_STRING, kTraySettings, Text(L"Settings…", L"Настройки…"));
         SetMenuDefaultItem(menu, kTrayOpen, FALSE);
         if (!elevated_) {
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -838,6 +860,7 @@ class App {
         switch (action) {
         case kTrayOpen: ShowMainWindow(); break;
         case kTrayChoose: ShowMainWindow(); Choose(); break;
+        case kTraySettings: OpenSettings(); break;
         case kTrayRegister:
         case kTrayUnregister: {
             if (elevated_) break;
@@ -860,7 +883,8 @@ class App {
 
 public:
     explicit App(HINSTANCE instance) : instance_(instance) {
-        english_ = PRIMARYLANGID(GetUserDefaultUILanguage()) != LANG_RUSSIAN;
+        preferences_ = LoadPreferences();
+        english_ = PreferencesEnglish(preferences_);
         elevated_ = Elevated();
     }
     ~App() {
@@ -940,7 +964,7 @@ public:
     }
 private:
     bool IsActionButton(HWND h) const {
-        return h && (h == choose_ || h == retry_ || h == wait_ || h == copy_ || h == elevate_);
+        return h && (h == choose_ || h == retry_ || h == wait_ || h == copy_ || h == elevate_ || h == settings_);
     }
     void DrawMode(const DRAWITEMSTRUCT& draw) const {
         RECT rect = draw.rcItem;
@@ -1182,7 +1206,7 @@ private:
         }
         switch (m) {
         case kTrayMessage: {
-            if (!resident_ || !trayAdded_) return 0;
+            if (!resident_ || !trayAdded_ || settingsOpen_) return 0;
             const UINT event = trayVersion4_ ? LOWORD(l) : static_cast<UINT>(l);
             const UINT id = trayVersion4_ ? HIWORD(l) : static_cast<UINT>(w);
             if (id != kTrayIconId) return 0;
@@ -1202,6 +1226,7 @@ private:
             title_ = Make(L"STATIC", L"LockPeek", SS_LEFT | SS_NOPREFIX);
             mode_ = Make(L"STATIC", elevated_ ? Text(L"Administrator mode", L"Режим администратора") :
                                                 Text(L"Standard mode", L"Обычный режим"), SS_OWNERDRAW, kModeLabel);
+            settings_ = Make(L"BUTTON", Text(L"Settings", L"Настройки"), WS_TABSTOP | BS_OWNERDRAW, kSettingsButton);
             hint_ = Make(L"STATIC", Text(L"Find processes that have a file open",
                                           L"Найдите процессы, открывшие выбранный файл"), SS_LEFT);
             fileLabel_ = Make(L"STATIC", Text(L"Selected file", L"Выбранный файл"), SS_LEFT);
@@ -1231,7 +1256,7 @@ private:
             copy_ = Make(L"BUTTON", Text(L"Copy report", L"Копировать отчёт"), WS_TABSTOP | BS_OWNERDRAW, kCopy);
             elevate_ = Make(L"BUTTON", elevated_ ? Text(L"Elevated", L"Повышенные права") :
                             Text(L"Run as admin", L"Повысить права"), WS_TABSTOP | BS_OWNERDRAW, kElevate);
-            for (HWND child : {file_, list_, choose_, retry_, wait_, copy_, elevate_}) {
+            for (HWND child : {file_, list_, choose_, retry_, wait_, copy_, elevate_, settings_}) {
                 if (!child || !SetWindowSubclass(child, UiChildProc, kUiSubclass, reinterpret_cast<DWORD_PTR>(this))) return -1;
             }
             RebuildFont();
@@ -1370,6 +1395,7 @@ private:
         case WM_COMMAND:
             if (HIWORD(w) != BN_CLICKED) return 0;
             switch (LOWORD(w)) {
+            case kSettingsButton: if (reinterpret_cast<HWND>(l) == settings_ && IsWindowEnabled(settings_)) OpenSettings(); break;
             case kChoose: if (reinterpret_cast<HWND>(l) == choose_ && IsWindowEnabled(choose_)) Choose(); break;
             case kRetry: if (reinterpret_cast<HWND>(l) == retry_ && IsWindowEnabled(retry_)) Start(); break;
             case kWait: if (reinterpret_cast<HWND>(l) == wait_ && IsWindowEnabled(wait_)) ToggleWait(); break;

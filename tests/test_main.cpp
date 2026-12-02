@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include "../src/scanner.h"
 #include "../src/version.h"
+#include "../src/settings.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <array>
@@ -85,6 +86,28 @@ int HoldFile(const wchar_t* filename, const wchar_t* ready, const wchar_t* stop,
     return WaitForSingleObject(stopEvent.get(), 30000) == WAIT_OBJECT_0 ? 0 : 5;
 }
 void UnitTests() {
+    using lockpeek::Preferences;
+    using lockpeek::Language;
+    using lockpeek::Theme;
+    for (unsigned language = 0; language <= 2; ++language) {
+        for (unsigned theme = 0; theme <= 2; ++theme) {
+            const Preferences choice{static_cast<Language>(language), static_cast<Theme>(theme)};
+            Check(lockpeek::DecodePreferences(lockpeek::EncodePreferences(choice)) == choice,
+                  "UI preference encoding round trips");
+        }
+    }
+    Check(lockpeek::DecodePreferences(0x10000) == Preferences{} &&
+          lockpeek::DecodePreferences(3) == Preferences{} &&
+          lockpeek::DecodePreferences(0x0300) == Preferences{}, "invalid settings fall back to Auto");
+    Check(lockpeek::UseEnglish(Language::English, false) &&
+          !lockpeek::UseEnglish(Language::Russian, true) &&
+          lockpeek::UseEnglish(Language::Auto, true) &&
+          !lockpeek::UseEnglish(Language::Auto, false), "language override and system default");
+    Check(lockpeek::UseDark(Theme::Dark, false, false) &&
+          !lockpeek::UseDark(Theme::Light, true, false) &&
+          lockpeek::UseDark(Theme::Auto, true, false) &&
+          !lockpeek::UseDark(Theme::Dark, true, true), "theme override and high contrast precedence");
+
     using namespace lockpeek;
     WireResult wire{};
     wire.size = sizeof(wire);
@@ -472,6 +495,13 @@ void GuiLayoutSmoke(HWND window) {
               (GetWindowLongPtrW(button, GWL_STYLE) & WS_TABSTOP),
               "GUI action button retains native keyboard access and shared visual style");
     }
+    const HWND settings = GetDlgItem(window, 111);
+    Check(settings && IsWindowEnabled(settings) &&
+          (GetWindowLongPtrW(settings, GWL_STYLE) & WS_TABSTOP),
+          "GUI settings button is available and keyboard accessible");
+    RECT settingRect{}, modeRect{};
+    Check(ChildRect(window, 111, settingRect) && ChildRect(window, 110, modeRect) &&
+          settingRect.right <= modeRect.left, "settings button fits before mode badge");
     LayoutAtCurrentSize(window, "GUI layout controls visible at default size");
     // Force the small-window layout and check the same geometry. The main
     // process applies its own DPI-aware minimum bounds through WM_GETMINMAXINFO.

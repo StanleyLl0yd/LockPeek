@@ -22,7 +22,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (argc == 1) mode = Mode::Tray;
     else if (argc == 2) {
         const std::wstring arg = argv[1];
-        if (arg == L"--show") mode = Mode::Window;
+        if (arg == L"--startup") mode = Mode::Tray;
+        else if (arg == L"--show") mode = Mode::Window;
         else if (arg == L"--register-menu") mode = Mode::Register;
         else if (arg == L"--unregister-menu") mode = Mode::Unregister;
         else if (!arg.empty() && !arg.starts_with(L"--")) { path = arg; mode = Mode::Window; }
