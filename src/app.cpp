@@ -858,7 +858,7 @@ class App {
             LVHITTESTINFO hit{};
             hit.pt = point;
             ScreenToClient(list_, &hit.pt);
-            row = ListView_HitTest(list_, &hit);
+            row = ListView_SubItemHitTest(list_, &hit);
         }
         const auto index = ProcessIndex(row);
         if (!index) return;

@@ -128,7 +128,7 @@ For every test, record PASS/FAIL/NOT-TESTED with screenshots or a reproducible n
 - With a disposable holder, right-click a matching row and use Enter on the selected row to open read-only process details. Check PID, File ID vs heuristic, recorded path and optional service, snapshot warning and deletion-lock caveat.
 - Copy recorded executable path and verify exact clipboard text; unavailable paths are disabled. Right-clicking an empty row, scan in progress or explicit waiting must not expose stale row actions. No process access or executable launch from these actions. In an ordinary window, select an existing local recorded EXE in Explorer; elevated, unavailable, malformed, UNC/device, overlong and observed reparse-point paths must be disabled or refused. Missing/moved file and Shell errors must not execute a program.
 - Compare reports from complete, partial, truncated, canceled and errored scans; target identity availability, reasons and unverified-handle counts must be explicit, with no safety guarantee.
-- Unit tests cover every reason flag, unavailable metadata, both match types and conservative Explorer path eligibility (including aliases and embedded NUL). Actual clipboard, context menu, keyboard UX and Shell selection remain client checks.
+- Unit tests cover every reason flag, unavailable metadata, both match types and conservative Explorer path eligibility (including aliases and embedded NUL). Hosted tray/file-invocation smoke additionally holds its own temporary file, selects a real result row with the keyboard, opens and closes the process details dialog, and verifies read-only snapshot text. Actual clipboard, context menu, full keyboard UX and Shell selection remain client checks.
 
 ## Remaining manual QA and future release gates
 

@@ -1,6 +1,7 @@
 #pragma once
 #include "scanner.h"
 #include <string_view>
+#include <iterator>
 
 namespace lockpeek {
 // Report the same uncertainty for every presentation, including counter-only
