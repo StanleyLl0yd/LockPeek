@@ -104,6 +104,35 @@ static_assert(sizeof(WireHit) == 16);
 static_assert(sizeof(WireResult) == 104 + 16 * kMaxHits + 16 * kMaxInaccessibleDetails);
 static_assert(sizeof(WireResult) <= 8192, "Worker must fit pipe buffer");
 
+// A separately requested DELETE-access observation, never a deletion operation.
+enum class DeleteProbeStatus : uint32_t {
+    NotRequested = 0, Opened = 1, SharingViolation = 2, AccessDenied = 3,
+    Missing = 4, Changed = 5, Unsupported = 6, OpenFailed = 7,
+    PreflightFailed = 8, Unavailable = 9, TimedOut = 10, Canceled = 11
+};
+struct DeleteProbeResult {
+    DeleteProbeStatus status = DeleteProbeStatus::NotRequested;
+    DWORD error = ERROR_SUCCESS;
+};
+struct TargetIdentity {
+    uint64_t volume = 0;
+    std::array<uint8_t, 16> fileId{};
+    bool operator==(const TargetIdentity&) const = default;
+};
+constexpr uint32_t kDeleteProbeMagic = 0x3150444C; // LDP1
+struct WireDeleteProbe {
+    uint32_t magic = kDeleteProbeMagic;
+    uint32_t size = 0;
+    uint32_t status = 0;
+    uint32_t error = 0;
+    TargetIdentity verified{}; // populated only for a verified successful open
+};
+static_assert(sizeof(WireDeleteProbe) == 40);
+bool ValidDeleteProbeWire(const WireDeleteProbe& wire, const TargetIdentity& expected) noexcept;
+int RunDeleteProbeWorker(const std::wstring& filename, const std::wstring& identity);
+DeleteProbeResult RunIsolatedDeleteProbe(const std::wstring& file, const TargetIdentity& expected,
+                                        const volatile LONG* cancellation);
+
 // A weak observation only: an incomplete scan cannot prove release.
 bool NoMatchingHandlesObserved(const ScanResult& result) noexcept;
 bool ValidWire(const WireResult& w) noexcept;

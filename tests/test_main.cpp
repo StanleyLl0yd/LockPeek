@@ -212,6 +212,35 @@ void UnitTests() {
     WireResult wire{};
     wire.size = sizeof(wire);
     Check(ValidWire(wire), "empty valid IPC payload");
+    {
+        TargetIdentity expected{123, {1, 2}};
+        WireDeleteProbe probe{};
+        probe.size = sizeof(probe);
+        probe.status = static_cast<uint32_t>(DeleteProbeStatus::Opened);
+        probe.verified = expected;
+        Check(ValidDeleteProbeWire(probe, expected), "accept identity-verified DELETE-access observation");
+        ++probe.verified.volume;
+        Check(!ValidDeleteProbeWire(probe, expected), "reject mismatched probe identity");
+        probe.verified = {};
+        probe.status = static_cast<uint32_t>(DeleteProbeStatus::SharingViolation);
+        probe.error = ERROR_SHARING_VIOLATION;
+        Check(ValidDeleteProbeWire(probe, expected), "accept path-only sharing failure");
+        probe.verified = expected;
+        Check(!ValidDeleteProbeWire(probe, expected), "reject identity attribution to failed probe");
+        probe.verified = {};
+        probe.error = ERROR_ACCESS_DENIED;
+        Check(!ValidDeleteProbeWire(probe, expected), "reject contradictory probe status/error");
+        probe.status = static_cast<uint32_t>(DeleteProbeStatus::AccessDenied);
+        Check(ValidDeleteProbeWire(probe, expected), "accept distinct access denial");
+        probe.status = 99;
+        Check(!ValidDeleteProbeWire(probe, expected), "reject unknown probe status");
+        probe.status = static_cast<uint32_t>(DeleteProbeStatus::AccessDenied);
+        --probe.size;
+        Check(!ValidDeleteProbeWire(probe, expected), "reject incorrect probe wire size");
+        ++probe.size;
+        ++probe.magic;
+        Check(!ValidDeleteProbeWire(probe, expected), "reject unknown probe wire version");
+    }
     wire.eligibleHandles = 2;
     wire.examinedHandles = 3;
     Check(!ValidWire(wire), "reject IPC examined handle count beyond eligible");
@@ -505,6 +534,9 @@ void IntegrationTests() {
                   (single.debugPrivilegeError == 0 && single.workersUsed == lockpeek::kElevatedScanWorkers),
                   "verified SeDebugPrivilege uses elevated parallel scan");
             Check(single.targetIdentityAvailable, "test target identity captured across IPC");
+            const auto probe = lockpeek::RunIsolatedDeleteProbe(path, {single.targetVolume, single.targetFileId}, nullptr);
+            Check(probe.status == lockpeek::DeleteProbeStatus::SharingViolation &&
+                  probe.error == ERROR_SHARING_VIOLATION, "explicit DELETE access observes non-sharing holder");
         }
         const bool second = LaunchHold(path, r2, stop, b) &&
                             WaitForSingleObject(ready2.get(), 10000) == WAIT_OBJECT_0;
@@ -552,11 +584,25 @@ void IntegrationTests() {
             for (const auto& hit : scan.hits) if (hit.pid == permissive.pid) found = true;
             Check(!scan.win32Error && !scan.timeout && found,
                   "report open handles even when deletion sharing is allowed");
+            const auto probe = lockpeek::RunIsolatedDeleteProbe(path, {scan.targetVolume, scan.targetFileId}, nullptr);
+            Check(probe.status == lockpeek::DeleteProbeStatus::Opened && !probe.error,
+                  "explicit DELETE access succeeds with permissive holder");
+            auto wrong = lockpeek::TargetIdentity{scan.targetVolume, scan.targetFileId};
+            ++wrong.volume;
+            Check(lockpeek::RunIsolatedDeleteProbe(path, wrong, nullptr).status == lockpeek::DeleteProbeStatus::Changed,
+                  "reject mismatched pinned target before DELETE access");
+            Check(lockpeek::RunIsolatedDeleteProbe(path + L":stream", {scan.targetVolume, scan.targetFileId}, nullptr).status ==
+                  lockpeek::DeleteProbeStatus::Unsupported, "reject alternate data stream");
+            volatile LONG canceled = 1;
+            Check(lockpeek::RunIsolatedDeleteProbe(path, {scan.targetVolume, scan.targetFileId}, &canceled).status ==
+                  lockpeek::DeleteProbeStatus::Canceled, "pre-canceled probe does not launch worker");
         }
         SetEvent(quit.get());
     }
     if (hasHardlink) Check(DeleteFileW(alias.c_str()) != FALSE, "clean up test hard link");
     Check(DeleteFileW(path.c_str()) != FALSE, "clean up temporary test file");
+    Check(lockpeek::RunIsolatedDeleteProbe(path, {cleared.targetVolume, cleared.targetFileId}, nullptr).status ==
+          lockpeek::DeleteProbeStatus::Missing, "missing path is not a deletion-sharing conclusion");
     const auto absent = lockpeek::RunIsolatedScan(path, nullptr);
     Check(absent.win32Error == ERROR_FILE_NOT_FOUND || absent.win32Error == ERROR_PATH_NOT_FOUND,
           "missing file reports precise error");
@@ -974,6 +1020,8 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("GUI LAYOUT SMOKE FAILURES: %d\n", failures);
         return failures ? 9 : 0;
     }
+    if (argc == 4 && std::wstring(argv[1]) == L"--delete-probe-worker")
+        return lockpeek::RunDeleteProbeWorker(argv[2], argv[3]);
     if (argc == 3 && std::wstring(argv[1]) == L"--scan-worker")
         return lockpeek::RunScanWorker(argv[2]);
     if ((argc == 5 || argc == 6) && std::wstring(argv[1]) == L"--hold") {
