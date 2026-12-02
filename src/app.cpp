@@ -35,7 +35,7 @@ constexpr UINT kResultMessage = WM_APP + 7;
 constexpr UINT kTrayMessage = WM_APP + 8;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kTrayOpen = 201, kTrayChoose = 202, kTrayRegister = 203,
-               kTrayUnregister = 204, kTrayExit = 205, kTraySettings = 206;
+               kTrayUnregister = 204, kTrayExit = 205, kTraySettings = 206, kTrayAbout = 207;
 constexpr wchar_t kTrayMutex[] = L"Local\\StanleyLl0yd.LockPeek.Tray.1";
 constexpr UINT_PTR kWaitTimer = 1;
 constexpr UINT_PTR kCopyFeedbackTimer = 2;
@@ -890,12 +890,20 @@ class App {
         bool registered = false;
         integrationError_ = QueryExplorerMenu(registered);
     }
+    void OpenAbout() {
+        if (settingsOpen_) return;
+        // The same modal guard protects settings and read-only help.
+        settingsOpen_ = true;
+        ShowAboutDialog(window_, english_);
+        settingsOpen_ = false;
+    }
     void TrayMenu(POINT point) {
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
         AppendMenuW(menu, MF_STRING, kTrayOpen, Text(L"Open LockPeek", L"Открыть LockPeek"));
         AppendMenuW(menu, MF_STRING, kTrayChoose, Text(L"Choose file…", L"Выбрать файл…"));
         AppendMenuW(menu, MF_STRING, kTraySettings, Text(L"Settings…", L"Настройки…"));
+        AppendMenuW(menu, MF_STRING, kTrayAbout, Text(L"About / help…", L"О программе / справка…"));
         SetMenuDefaultItem(menu, kTrayOpen, FALSE);
         if (!elevated_) {
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -917,6 +925,7 @@ class App {
         case kTrayOpen: ShowMainWindow(); break;
         case kTrayChoose: ShowMainWindow(); Choose(); break;
         case kTraySettings: OpenSettings(); break;
+        case kTrayAbout: OpenAbout(); break;
         case kTrayRegister:
         case kTrayUnregister: {
             if (elevated_) break;

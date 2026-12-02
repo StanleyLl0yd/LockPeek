@@ -15,8 +15,8 @@ Status: 2026-12-02. Scope: a lightweight, portable native Windows diagnostic uti
 
 - [x] M3-A (0.2.0, published; client acceptance pending in #2): native settings dialog; language Auto/RU/EN; theme Auto/Light/Dark; optional current-user startup; Explorer integration controls. Preferences stored in a versioned per-user registry value, no elevated writes. Language takes effect on new processes; theme on the current window after saving. No implicit startup registration.
 - [x] M3-B (0.2.1, published; client acceptance pending in #2, #19): persist normal window size and placement using DPI-aware bounds, recover safely if display configuration changes; no persistent selected-file history.
-- [ ] M3-C (0.2.2 candidate, #20): optional notification when explicitly requested waiting observes previous matching handles disappear. Preserve uncertainty and target identity; no notification suggesting guaranteed deletion safety; no implicit background monitoring.
-- [ ] M3-D: concise About/help, integration and startup removal guidance, final client acceptance for M3. Keep the existing portable EXE and system-only dependencies.
+- [x] M3-C (0.2.2, published; client acceptance pending in #2, #20): optional notification when explicitly requested waiting observes previous matching handles disappear. Preserve uncertainty and target identity; no notification suggesting guaranteed deletion safety; no implicit background monitoring.
+- [ ] M3-D (0.2.3 candidate, #21): concise About/help, integration and startup removal guidance, final client acceptance for M3. Keep the existing portable EXE and system-only dependencies.
 
 ## M4 — Extended diagnostics and explicit lock management (0.3.x)
 

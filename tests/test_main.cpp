@@ -565,6 +565,41 @@ BOOL CALLBACK FindSettingsDialog(HWND window, LPARAM data) {
     search->dialog = window;
     return FALSE;
 }
+BOOL CALLBACK FindAboutDialog(HWND window, LPARAM data) {
+    auto* search = reinterpret_cast<SettingsSearch*>(data);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid != search->pid || GetWindow(window, GW_OWNER) != search->owner ||
+        !IsWindowVisible(window) || !GetDlgItem(window, IDOK)) return TRUE;
+    wchar_t caption[128]{};
+    GetWindowTextW(window, caption, static_cast<int>(std::size(caption)));
+    const std::wstring title(caption);
+    if (title != L"LockPeek - About / help" && title != L"LockPeek - О программе / справка")
+        return TRUE;
+    search->dialog = window;
+    return FALSE;
+}
+void AboutDialogSmoke(HWND settings, DWORD pid) {
+    HWND button = GetDlgItem(settings, 323);
+    Check(button && IsWindowEnabled(button) && IsWindowVisible(button) &&
+        (GetWindowLongPtrW(button, GWL_STYLE) & WS_TABSTOP),
+        "read-only About/help is available and keyboard accessible");
+    if (!button || !IsWindowEnabled(button)) return;
+    if (!PostMessageW(settings, WM_COMMAND, MAKEWPARAM(323, BN_CLICKED), reinterpret_cast<LPARAM>(button))) {
+        Check(false, "About/help command can be posted"); return;
+    }
+    SettingsSearch search{settings, pid, nullptr};
+    for (int attempt = 0; attempt < 80; ++attempt) {
+        EnumWindows(FindAboutDialog, reinterpret_cast<LPARAM>(&search));
+        if (search.dialog) break;
+        Sleep(50);
+    }
+    Check(search.dialog != nullptr && !IsWindowEnabled(settings), "native About/help modal opens");
+    if (!search.dialog) return;
+    PostMessageW(search.dialog, WM_CLOSE, 0, 0);
+    for (int attempt = 0; attempt < 80 && (IsWindow(search.dialog) || !IsWindowEnabled(settings)); ++attempt) Sleep(50);
+    Check(!IsWindow(search.dialog) && IsWindowEnabled(settings), "About/help closes and restores settings");
+}
 void SettingsDialogSmoke(HWND owner, HWND button) {
     if (!button) return;
     if (!PostMessageW(owner, WM_COMMAND, MAKEWPARAM(111, BN_CLICKED), reinterpret_cast<LPARAM>(button))) {
@@ -604,6 +639,7 @@ void SettingsDialogSmoke(HWND owner, HWND button) {
                   "elevated settings disables all persistent mutations");
         }
     }
+    AboutDialogSmoke(search.dialog, search.pid);
     // Cancel only: this hosted smoke never modifies the caller's registry.
     PostMessageW(search.dialog, WM_CLOSE, 0, 0);
     for (int attempt = 0; attempt < 80 && IsWindow(search.dialog); ++attempt) Sleep(50);
