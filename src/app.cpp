@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include "app.h"
 #include "scanner.h"
+#include "version.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -37,6 +38,10 @@ constexpr int kElevate = 105;
 constexpr int kStatusSummary = 106;
 constexpr int kStatusDetails = 107;
 constexpr int kProcessList = 108;
+constexpr int kFileField = 109;
+constexpr int kModeLabel = 110;
+constexpr UINT_PTR kUiSubclass = 1;
+constexpr DWORD kDwmImmersiveDarkMode = 20;
 constexpr int kAppIcon = 201;
 
 class App {
@@ -45,14 +50,20 @@ class App {
     HWND file_ = nullptr, list_ = nullptr, status_ = nullptr, hint_ = nullptr;
     HWND title_ = nullptr, fileLabel_ = nullptr, section_ = nullptr;
     HWND statusDetails_ = nullptr, mode_ = nullptr, metrics_ = nullptr;
-    RECT statusArea_{};
+    RECT statusArea_{}, fileArea_{}, listArea_{};
+    HWND hoveredButton_ = nullptr;
+    HIMAGELIST rowHeightImages_ = nullptr;
     enum class Tone { Neutral, Active, Caution, Error };
     Tone tone_ = Tone::Neutral;
-    bool highContrast_ = false, elevated_ = false;
+    bool highContrast_ = false, dark_ = false, elevated_ = false;
     HBRUSH backgroundBrush_ = nullptr, surfaceBrush_ = nullptr;
     COLORREF background_ = RGB(245, 247, 250), surface_ = RGB(255, 255, 255);
     COLORREF ink_ = RGB(25, 39, 55), muted_ = RGB(77, 91, 109);
     COLORREF accent_ = RGB(28, 91, 161), border_ = RGB(216, 224, 233);
+    COLORREF headerFill_ = RGB(246, 248, 251), alternate_ = RGB(247, 249, 252);
+    COLORREF hoverFill_ = RGB(235, 240, 246), pressedFill_ = RGB(224, 232, 241);
+    COLORREF disabledInk_ = RGB(112, 124, 137), accentInk_ = RGB(255, 255, 255);
+    COLORREF accentHover_ = RGB(24, 78, 142), accentPressed_ = RGB(20, 67, 123);
     HWND choose_ = nullptr, retry_ = nullptr, wait_ = nullptr, copy_ = nullptr, elevate_ = nullptr;
     HFONT font_ = nullptr, headingFont_ = nullptr, emphasisFont_ = nullptr;
     std::wstring selected_;
@@ -93,13 +104,50 @@ class App {
         const UINT dpi = fn ? fn(h) : 0u;
         return dpi ? dpi : 96u;
     }
+    int U(int value) const {
+        return MulDiv(value, static_cast<int>(WindowDpi(window_)), 96);
+    }
+    void Rounded(HDC dc, const RECT& rect, COLORREF fill, COLORREF edge, int radius = 8, int stroke = 1) const {
+        if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+        const int saved = SaveDC(dc);
+        if (!saved) return;
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SelectObject(dc, GetStockObject(DC_PEN));
+        SetDCBrushColor(dc, fill);
+        SetDCPenColor(dc, edge);
+        HPEN outline = stroke > 1 ? CreatePen(PS_SOLID, U(stroke), edge) : nullptr;
+        if (outline) SelectObject(dc, outline);
+        const int corner = highContrast_ ? 0 : U(radius);
+        if (corner) RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, corner, corner);
+        else Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
+        RestoreDC(dc, saved);
+        if (outline) DeleteObject(outline);
+    }
+    static bool SystemPrefersDark() {
+        DWORD light = 1;
+        DWORD bytes = sizeof(light);
+        return RegGetValueW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &bytes) == ERROR_SUCCESS && light == 0;
+    }
+    void ApplyCaptionTheme() const {
+        // Use the documented DWM attribute when available. Older Windows
+        // versions may retain a system-colored title bar. No private ordinals.
+        const HMODULE module = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module) return;
+        using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+        const auto fn = reinterpret_cast<SetAttribute>(GetProcAddress(module, "DwmSetWindowAttribute"));
+        const BOOL enabled = dark_ && !highContrast_;
+        if (fn) fn(window_, kDwmImmersiveDarkMode, &enabled, sizeof(enabled));
+        FreeLibrary(module);
+    }
     COLORREF ToneColor() const {
         if (highContrast_) return ink_;
         switch (tone_) {
         case Tone::Active: return accent_;
-        case Tone::Caution: return RGB(152, 86, 13);
-        case Tone::Error: return RGB(173, 45, 54);
-        default: return RGB(117, 132, 150);
+        case Tone::Caution: return dark_ ? RGB(246, 190, 96) : RGB(145, 84, 15);
+        case Tone::Error: return dark_ ? RGB(255, 145, 153) : RGB(173, 45, 54);
+        default: return muted_;
         }
     }
     void RebuildPalette() {
@@ -107,12 +155,30 @@ class App {
         hc.cbSize = sizeof(hc);
         highContrast_ = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
                         (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
-        background_ = highContrast_ ? GetSysColor(COLOR_WINDOW) : RGB(245, 247, 250);
-        surface_ = highContrast_ ? GetSysColor(COLOR_WINDOW) : RGB(255, 255, 255);
-        ink_ = highContrast_ ? GetSysColor(COLOR_WINDOWTEXT) : RGB(25, 39, 55);
-        muted_ = highContrast_ ? ink_ : RGB(77, 91, 109);
-        accent_ = highContrast_ ? GetSysColor(COLOR_HIGHLIGHT) : RGB(28, 91, 161);
-        border_ = highContrast_ ? ink_ : RGB(216, 224, 233);
+        dark_ = !highContrast_ && SystemPrefersDark();
+        background_ = dark_ ? RGB(25, 30, 38) : RGB(245, 247, 250);
+        surface_ = dark_ ? RGB(34, 41, 52) : RGB(255, 255, 255);
+        ink_ = dark_ ? RGB(237, 241, 247) : RGB(25, 39, 55);
+        muted_ = dark_ ? RGB(177, 190, 206) : RGB(77, 91, 109);
+        accent_ = dark_ ? RGB(138, 190, 250) : RGB(28, 91, 161);
+        border_ = dark_ ? RGB(70, 83, 101) : RGB(216, 224, 233);
+        headerFill_ = dark_ ? RGB(42, 51, 64) : RGB(246, 248, 251);
+        alternate_ = dark_ ? RGB(39, 46, 58) : RGB(247, 249, 252);
+        hoverFill_ = dark_ ? RGB(50, 61, 76) : RGB(235, 240, 246);
+        pressedFill_ = dark_ ? RGB(62, 75, 93) : RGB(224, 232, 241);
+        disabledInk_ = dark_ ? RGB(136, 150, 169) : RGB(112, 124, 137);
+        accentInk_ = dark_ ? RGB(15, 34, 54) : RGB(255, 255, 255);
+        accentHover_ = dark_ ? RGB(164, 205, 255) : RGB(24, 78, 142);
+        accentPressed_ = dark_ ? RGB(115, 171, 238) : RGB(20, 67, 123);
+        if (highContrast_) {
+            background_ = surface_ = GetSysColor(COLOR_WINDOW);
+            ink_ = muted_ = border_ = GetSysColor(COLOR_WINDOWTEXT);
+            accent_ = accentHover_ = accentPressed_ = GetSysColor(COLOR_HIGHLIGHT);
+            accentInk_ = GetSysColor(COLOR_HIGHLIGHTTEXT);
+            headerFill_ = alternate_ = surface_;
+            hoverFill_ = pressedFill_ = GetSysColor(COLOR_BTNFACE);
+            disabledInk_ = GetSysColor(COLOR_GRAYTEXT);
+        }
         if (backgroundBrush_) DeleteObject(backgroundBrush_);
         if (surfaceBrush_) DeleteObject(surfaceBrush_);
         backgroundBrush_ = CreateSolidBrush(background_);
@@ -122,7 +188,21 @@ class App {
             ListView_SetTextBkColor(list_, surface_);
             ListView_SetTextColor(list_, ink_);
         }
-        if (window_) InvalidateRect(window_, nullptr, TRUE);
+        if (window_) {
+            ApplyCaptionTheme();
+            InvalidateRect(window_, nullptr, TRUE);
+        }
+    }
+    void RebuildRowHeight() {
+        if (!list_) return;
+        const HIMAGELIST next = ImageList_Create(U(1), U(28), ILC_COLOR32 | ILC_MASK, 1, 1);
+        if (!next) return;
+        // A 1-pixel-wide, unused image slot sets native report-row height
+        // without replacing the real list control or its accessibility.
+        if (!ImageList_SetImageCount(next, 1)) { ImageList_Destroy(next); return; }
+        ListView_SetImageList(list_, next, LVSIL_SMALL);
+        if (rowHeightImages_) ImageList_Destroy(rowHeightImages_);
+        rowHeightImages_ = next;
     }
     void RebuildFont() {
         NONCLIENTMETRICSW metrics{};
@@ -159,7 +239,8 @@ class App {
         SetFont(title_, headingFont_);
         SetFont(section_, emphasisFont_);
         SetFont(mode_, emphasisFont_);
-        if (list_) SetFont(ListView_GetHeader(list_), emphasisFont_);
+        if (list_) SetFont(ListView_GetHeader(list_), font_);
+        RebuildRowHeight();
         SetFont(status_, emphasisFont_);
         if (previous) DeleteObject(previous);
         if (previousHeading) DeleteObject(previousHeading);
@@ -192,33 +273,37 @@ class App {
         const bool compact = height < u(510);
         const int gap = u(compact ? 16 : 24);
         const int inner = std::max(u(300), width - gap * 2);
-        const int modeWidth = u(214);
+        const int modeWidth = u(210);
         const int shift = compact ? 26 : 0;
         MoveWindow(title_, gap, u(compact ? 10 : 17), std::max(u(150), inner - modeWidth), u(39), TRUE);
-        MoveWindow(mode_, width - gap - modeWidth, u(compact ? 20 : 28), modeWidth, u(26), TRUE);
+        MoveWindow(mode_, width - gap - modeWidth, u(compact ? 16 : 24), modeWidth, u(30), TRUE);
         MoveWindow(hint_, gap, u(compact ? 46 : 58), inner, u(24), TRUE);
         MoveWindow(fileLabel_, gap, u(98 - shift), inner, u(23), TRUE);
         const int buttonChoose = u(166);
-        MoveWindow(file_, gap, u(124 - shift), inner - buttonChoose - u(10), u(32), TRUE);
+        fileArea_ = RECT{gap, u(120 - shift), width - gap - buttonChoose - u(10), u(160 - shift)};
+        const int editInset = u(8);
+        MoveWindow(file_, fileArea_.left + editInset, fileArea_.top + u(8),
+                   fileArea_.right - fileArea_.left - editInset * 2, u(24), TRUE);
         MoveWindow(choose_, width - gap - buttonChoose, u(120 - shift), buttonChoose, u(40), TRUE);
         SendMessageW(file_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                     MAKELPARAM(u(10), u(10)));
+                     MAKELPARAM(u(3), u(3)));
         const int metricWidth = u(280);
         MoveWindow(section_, gap, u(182 - shift), std::max(u(150), inner - metricWidth), u(25), TRUE);
         MoveWindow(metrics_, width - gap - metricWidth, u(182 - shift), metricWidth, u(25), TRUE);
 
         const int actionsY = height - u(compact ? 12 : 20) - u(38);
-        const int textWidth = std::max(u(150), inner - u(36));
+        const int textWidth = std::max(u(150), inner - u(56));
         const int summaryHeight = MeasureText(status_, emphasisFont_, textWidth, u(23));
         const int detailHeight = MeasureText(statusDetails_, font_, textWidth, u(22));
         const int statusHeight = std::max(u(compact ? 77 : 90), summaryHeight + detailHeight + u(33));
         const int statusTop = actionsY - u(compact ? 10 : 16) - statusHeight;
         const int listTop = u(211 - shift);
         const int listHeight = std::max(0, statusTop - listTop - u(compact ? 8 : 14));
-        MoveWindow(list_, gap, listTop, inner, listHeight, TRUE);
+        listArea_ = RECT{gap, listTop, width - gap, listTop + listHeight};
+        MoveWindow(list_, gap + 1, listTop + 1, std::max(0, inner - 2), std::max(0, listHeight - 2), TRUE);
         statusArea_ = RECT{gap, statusTop, width - gap, statusTop + statusHeight};
-        MoveWindow(status_, gap + u(18), statusTop + u(12), textWidth, summaryHeight, TRUE);
-        MoveWindow(statusDetails_, gap + u(18), statusTop + u(16) + summaryHeight,
+        MoveWindow(status_, gap + u(40), statusTop + u(12), textWidth, summaryHeight, TRUE);
+        MoveWindow(statusDetails_, gap + u(40), statusTop + u(16) + summaryHeight,
                    textWidth, detailHeight + u(2), TRUE);
 
         const int step = u(8);
@@ -263,6 +348,7 @@ class App {
                 metrics += L" · " + std::to_wstring(result_.elapsedMs) + Text(L" ms", L" мс");
         }
         SetWindowTextW(metrics_, metrics.c_str());
+        for (HWND button : {choose_, retry_, wait_, copy_, elevate_}) InvalidateRect(button, nullptr, TRUE);
         InvalidateRect(list_, nullptr, TRUE);
     }
     static bool Elevated() {
@@ -525,7 +611,7 @@ class App {
         UpdateButtons();
     }
     std::wstring Report() const {
-        std::wstring report = L"LockPeek\r\n";
+        std::wstring report = L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n";
         report += Text(L"File: ", L"Файл: ") + selected_ + L"\r\n";
         report += Text(L"Matching processes: ", L"Совпадающих процессов: ") +
                   std::to_wstring(result_.hits.size()) + L"\r\n";
@@ -687,6 +773,7 @@ public:
         if (emphasisFont_) DeleteObject(emphasisFont_);
         if (backgroundBrush_) DeleteObject(backgroundBrush_);
         if (surfaceBrush_) DeleteObject(surfaceBrush_);
+        if (rowHeightImages_) ImageList_Destroy(rowHeightImages_);
     }
     int Run(const std::wstring& initialFile, int show) {
         INITCOMMONCONTROLSEX cc{sizeof(cc), ICC_LISTVIEW_CLASSES};
@@ -712,7 +799,7 @@ public:
         const int initialHeight = MulDiv(640, dpi, 96);
         const int workWidth = static_cast<int>(work.right - work.left);
         const int workHeight = static_cast<int>(work.bottom - work.top);
-        window_ = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"LockPeek",
+        window_ = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"LockPeek " LOCKPEEK_VERSION_WIDE,
                                  WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
                                  CW_USEDEFAULT, workWidth > 0 ? std::min(initialWidth, workWidth) : initialWidth,
                                  workHeight > 0 ? std::min(initialHeight, workHeight) : initialHeight,
@@ -740,6 +827,231 @@ public:
         return received < 0 ? 3 : static_cast<int>(msg.wParam);
     }
 private:
+    bool IsActionButton(HWND h) const {
+        return h && (h == choose_ || h == retry_ || h == wait_ || h == copy_ || h == elevate_);
+    }
+    void DrawMode(const DRAWITEMSTRUCT& draw) const {
+        RECT rect = draw.rcItem;
+        FillRect(draw.hDC, &rect, backgroundBrush_ ? backgroundBrush_ : GetSysColorBrush(COLOR_WINDOW));
+        // A concise badge, with a text label so color is never the only signal.
+        const COLORREF color = elevated_ && !highContrast_ ? accent_ : muted_;
+        Rounded(draw.hDC, rect, surface_, border_, 24);
+        const int saved = SaveDC(draw.hDC);
+        if (!saved) return;
+        SetBkMode(draw.hDC, TRANSPARENT);
+        SetTextColor(draw.hDC, color);
+        if (font_) SelectObject(draw.hDC, font_);
+        wchar_t label[128]{};
+        GetWindowTextW(mode_, label, static_cast<int>(std::size(label)));
+        DrawTextW(draw.hDC, label, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        RestoreDC(draw.hDC, saved);
+    }
+    void DrawButton(const DRAWITEMSTRUCT& draw) const {
+        const HWND button = draw.hwndItem;
+        const bool disabled = (draw.itemState & ODS_DISABLED) != 0;
+        const bool pressed = (draw.itemState & ODS_SELECTED) != 0;
+        const bool focused = (draw.itemState & ODS_FOCUS) && !(draw.itemState & ODS_NOFOCUSRECT);
+        const bool hot = hoveredButton_ == button;
+        const bool primary = button == choose_;
+        RECT rect = draw.rcItem;
+        FillRect(draw.hDC, &rect, backgroundBrush_ ? backgroundBrush_ : GetSysColorBrush(COLOR_WINDOW));
+        COLORREF fill = disabled ? background_ : pressed ? pressedFill_ : hot ? hoverFill_ : surface_;
+        COLORREF fg = disabled ? disabledInk_ : ink_;
+        COLORREF edge = border_;
+        if (primary && !disabled) {
+            fill = pressed ? accentPressed_ : hot ? accentHover_ : accent_;
+            fg = accentInk_;
+            edge = fill;
+        }
+        if (focused && !disabled) edge = primary ? fg : accent_;
+        if (highContrast_) {
+            fill = disabled ? GetSysColor(COLOR_BTNFACE) :
+                   primary || pressed ? GetSysColor(COLOR_HIGHLIGHT) : GetSysColor(COLOR_BTNFACE);
+            fg = disabled ? GetSysColor(COLOR_GRAYTEXT) :
+                 primary || pressed ? GetSysColor(COLOR_HIGHLIGHTTEXT) : GetSysColor(COLOR_BTNTEXT);
+            edge = ink_;
+        }
+        // A single thick contrasting border replaces the old double focus ring.
+        if (focused && !disabled && !highContrast_) {
+            RECT ring = rect;
+            InflateRect(&ring, -U(1), -U(1));
+            Rounded(draw.hDC, ring, fill, edge, 10, 2);
+        } else {
+            Rounded(draw.hDC, rect, fill, edge, 10);
+        }
+        const int saved = SaveDC(draw.hDC);
+        if (!saved) return;
+        if (primary && emphasisFont_) SelectObject(draw.hDC, emphasisFont_);
+        else if (font_) SelectObject(draw.hDC, font_);
+        SetBkMode(draw.hDC, TRANSPARENT);
+        SetTextColor(draw.hDC, fg);
+        wchar_t label[128]{};
+        GetWindowTextW(button, label, static_cast<int>(std::size(label)));
+        InflateRect(&rect, -U(6), 0);
+        if (button == elevate_ && !elevated_ && !disabled) {
+            const HICON shield = LoadIconW(nullptr, IDI_SHIELD);
+            if (shield) {
+                SIZE textSize{};
+                GetTextExtentPoint32W(draw.hDC, label, lstrlenW(label), &textSize);
+                const int size = U(16), gap = U(5);
+                const int left = std::max(static_cast<int>(rect.left),
+                    static_cast<int>((rect.left + rect.right - textSize.cx - size - gap) / 2));
+                DrawIconEx(draw.hDC, left, (rect.top + rect.bottom - size) / 2,
+                           shield, size, size, 0, nullptr, DI_NORMAL);
+                rect.left = left + size + gap;
+                DrawTextW(draw.hDC, label, -1, &rect, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            } else DrawTextW(draw.hDC, label, -1, &rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        } else {
+            DrawTextW(draw.hDC, label, -1, &rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+        if (focused && highContrast_) {
+            RECT focus = draw.rcItem;
+            InflateRect(&focus, -U(4), -U(4));
+            DrawFocusRect(draw.hDC, &focus);
+        }
+        RestoreDC(draw.hDC, saved);
+    }
+    void DrawEmptyList(HDC dc) const {
+        RECT area{}, header{};
+        GetClientRect(list_, &area);
+        if (const HWND hd = ListView_GetHeader(list_); hd && GetWindowRect(hd, &header)) {
+            MapWindowPoints(nullptr, list_, reinterpret_cast<POINT*>(&header), 2);
+            area.top = std::max(area.top, header.bottom);
+        }
+        if (area.bottom <= area.top) return;
+        const int saved = SaveDC(dc);
+        if (!saved) return;
+        IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+        SetBkMode(dc, TRANSPARENT);
+        const wchar_t* title = busy_ ? Text(L"Scanning file…", L"Проверяем файл…") :
+            selected_.empty() ? Text(L"Select a file to begin", L"Выберите файл для проверки") :
+            (result_.win32Error || result_.timeout || result_.canceled) ?
+                Text(L"Scan did not complete", L"Проверка не завершена") :
+                Text(L"No confirmed matches", L"Подтверждённых совпадений нет");
+        const wchar_t* detail = busy_ ? Text(L"Please wait for the results", L"Ожидаем результаты проверки") :
+            selected_.empty() ? Text(L"Drop a file here or use Ctrl+O", L"Перетащите файл сюда или нажмите Ctrl+O") :
+                Text(L"See the status below for details", L"Подробности в статусе ниже");
+        const int cy = (area.top + area.bottom) / 2;
+        const int available = area.bottom - area.top;
+        if (available >= U(100)) {
+            // Small native GDI document glyph; no external assets or icon font.
+            const int cx = (area.left + area.right) / 2;
+            RECT icon{cx - U(15), cy - U(49), cx + U(15), cy - U(13)};
+            Rounded(dc, icon, headerFill_, muted_, 6);
+            SelectObject(dc, GetStockObject(DC_PEN));
+            SetDCPenColor(dc, muted_);
+            for (int line = 0; line < 3; ++line) {
+                MoveToEx(dc, icon.left + U(7), icon.top + U(10 + 7 * line), nullptr);
+                LineTo(dc, icon.right - U(7), icon.top + U(10 + 7 * line));
+            }
+        }
+        RECT mainText{area.left + U(6), cy - U(9), area.right - U(6), cy + U(13)};
+        if (emphasisFont_) SelectObject(dc, emphasisFont_);
+        SetTextColor(dc, ink_);
+        DrawTextW(dc, title, -1, &mainText, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (available >= U(56)) {
+            RECT subText{area.left + U(6), cy + U(16), area.right - U(6), cy + U(37)};
+            if (font_) SelectObject(dc, font_);
+            SetTextColor(dc, muted_);
+            DrawTextW(dc, detail, -1, &subText, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+        RestoreDC(dc, saved);
+    }
+    LRESULT DrawHeader(NMCUSTOMDRAW& draw, HWND header) const {
+        if (draw.dwDrawStage == CDDS_PREPAINT) {
+            RECT area{};
+            GetClientRect(header, &area);
+            const int saved = SaveDC(draw.hdc);
+            if (saved) {
+                SelectObject(draw.hdc, GetStockObject(DC_BRUSH));
+                SetDCBrushColor(draw.hdc, headerFill_);
+                FillRect(draw.hdc, &area, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                RestoreDC(draw.hdc, saved);
+            }
+            return CDRF_NOTIFYITEMDRAW;
+        }
+        if (draw.dwDrawStage == CDDS_ITEMPREPAINT) {
+            RECT rect{};
+            const int index = static_cast<int>(draw.dwItemSpec);
+            if (!Header_GetItemRect(header, index, &rect)) return CDRF_DODEFAULT;
+            wchar_t label[128]{};
+            HDITEMW item{};
+            item.mask = HDI_TEXT;
+            item.pszText = label;
+            item.cchTextMax = static_cast<int>(std::size(label));
+            if (!Header_GetItem(header, index, &item)) return CDRF_DODEFAULT;
+            const int saved = SaveDC(draw.hdc);
+            if (!saved) return CDRF_DODEFAULT;
+            SelectObject(draw.hdc, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(draw.hdc, headerFill_);
+            FillRect(draw.hdc, &rect, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            SelectObject(draw.hdc, GetStockObject(DC_PEN));
+            SetDCPenColor(draw.hdc, border_);
+            MoveToEx(draw.hdc, rect.left, rect.bottom - 1, nullptr);
+            LineTo(draw.hdc, rect.right, rect.bottom - 1);
+            MoveToEx(draw.hdc, rect.right - 1, rect.top + U(5), nullptr);
+            LineTo(draw.hdc, rect.right - 1, rect.bottom - U(5));
+            InflateRect(&rect, -U(8), 0);
+            if (font_) SelectObject(draw.hdc, font_);
+            SetTextColor(draw.hdc, muted_);
+            SetBkMode(draw.hdc, TRANSPARENT);
+            DrawTextW(draw.hdc, label, -1, &rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            RestoreDC(draw.hdc, saved);
+            return CDRF_SKIPDEFAULT;
+        }
+        return CDRF_DODEFAULT;
+    }
+    static LRESULT CALLBACK UiChildProc(HWND child, UINT message, WPARAM w, LPARAM l,
+                                         UINT_PTR id, DWORD_PTR data) {
+        auto* app = reinterpret_cast<App*>(data);
+        if (message == WM_NCDESTROY) {
+            RemoveWindowSubclass(child, UiChildProc, id);
+            if (app->hoveredButton_ == child) app->hoveredButton_ = nullptr;
+            return DefSubclassProc(child, message, w, l);
+        }
+        if (app->IsActionButton(child)) {
+            if (message == WM_MOUSEMOVE && app->hoveredButton_ != child) {
+                const HWND previous = app->hoveredButton_;
+                app->hoveredButton_ = child;
+                if (previous) InvalidateRect(previous, nullptr, TRUE);
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, child, 0};
+                TrackMouseEvent(&track);
+                InvalidateRect(child, nullptr, TRUE);
+            } else if (message == WM_MOUSELEAVE && app->hoveredButton_ == child) {
+                app->hoveredButton_ = nullptr;
+                InvalidateRect(child, nullptr, TRUE);
+            }
+        } else if (child == app->file_) {
+            if (message == WM_SETFOCUS || message == WM_KILLFOCUS)
+                InvalidateRect(app->window_, &app->fileArea_, TRUE);
+            if (message == WM_PAINT && GetWindowTextLengthW(child) == 0) {
+                const LRESULT result = DefSubclassProc(child, message, w, l);
+                HDC dc = GetDC(child);
+                if (dc) {
+                    RECT rect{};
+                    GetClientRect(child, &rect);
+                    const int saved = SaveDC(dc);
+                    if (saved) {
+                        if (app->font_) SelectObject(dc, app->font_);
+                        SetBkMode(dc, TRANSPARENT);
+                        SetTextColor(dc, app->muted_);
+                        rect.left += app->U(3);
+                        DrawTextW(dc, app->Text(L"Choose or drop a file", L"Выберите или перетащите файл"), -1,
+                                  &rect, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                        RestoreDC(dc, saved);
+                    }
+                    ReleaseDC(child, dc);
+                }
+                return result;
+            }
+        } else if (child == app->list_ && message == WM_NOTIFY && !app->highContrast_) {
+            const auto* nm = reinterpret_cast<const NMHDR*>(l);
+            const HWND header = ListView_GetHeader(child);
+            if (nm && nm->hwndFrom == header && nm->code == NM_CUSTOMDRAW)
+                return app->DrawHeader(*reinterpret_cast<NMCUSTOMDRAW*>(l), header);
+        }
+        return DefSubclassProc(child, message, w, l);
+    }
     static LRESULT CALLBACK WindowProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (m == WM_NCCREATE) {
             auto* create = reinterpret_cast<CREATESTRUCTW*>(l);
@@ -753,20 +1065,17 @@ private:
     LRESULT Dispatch(HWND h, UINT m, WPARAM w, LPARAM l) {
         switch (m) {
         case WM_CREATE: {
-            RebuildPalette();
             title_ = Make(L"STATIC", L"LockPeek", SS_LEFT | SS_NOPREFIX);
             mode_ = Make(L"STATIC", elevated_ ? Text(L"Administrator mode", L"Режим администратора") :
-                                                Text(L"Standard mode", L"Обычный режим"), SS_RIGHT | SS_NOPREFIX);
+                                                Text(L"Standard mode", L"Обычный режим"), SS_OWNERDRAW, kModeLabel);
             hint_ = Make(L"STATIC", Text(L"Find processes that have a file open",
                                           L"Найдите процессы, открывшие выбранный файл"), SS_LEFT);
             fileLabel_ = Make(L"STATIC", Text(L"Selected file", L"Выбранный файл"), SS_LEFT);
-            file_ = Make(L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | ES_READONLY);
-            SendMessageW(file_, EM_SETCUEBANNER, TRUE,
-                         reinterpret_cast<LPARAM>(Text(L"Choose or drop a file", L"Выберите или перетащите файл")));
+            file_ = Make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY, kFileField);
             choose_ = Make(L"BUTTON", Text(L"Choose file", L"Выбрать файл"), WS_TABSTOP | BS_OWNERDRAW, kChoose);
             section_ = Make(L"STATIC", Text(L"Detected processes", L"Обнаруженные процессы"), SS_LEFT);
             metrics_ = Make(L"STATIC", L"", SS_RIGHT | SS_NOPREFIX);
-            list_ = Make(WC_LISTVIEWW, L"", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, kProcessList);
+            list_ = Make(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, kProcessList);
             ListView_SetExtendedListViewStyle(list_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER |
                                                       LVS_EX_LABELTIP);
             const wchar_t* headersEn[] = {L"Process", L"PID", L"Match", L"Executable path"};
@@ -783,12 +1092,14 @@ private:
             statusDetails_ = Make(L"STATIC",
                 Text(L"Choose a file above or drop it onto the window.",
                      L"Выберите файл выше или перетащите его в окно."), SS_LEFT | SS_NOPREFIX, kStatusDetails);
-            retry_ = Make(L"BUTTON", Text(L"Scan again", L"Проверить снова"), WS_TABSTOP | BS_PUSHBUTTON, kRetry);
-            wait_ = Make(L"BUTTON", Text(L"Wait for release", L"Ждать освобождения"), WS_TABSTOP | BS_PUSHBUTTON, kWait);
-            copy_ = Make(L"BUTTON", Text(L"Copy report", L"Копировать отчёт"), WS_TABSTOP | BS_PUSHBUTTON, kCopy);
+            retry_ = Make(L"BUTTON", Text(L"Scan again", L"Проверить снова"), WS_TABSTOP | BS_OWNERDRAW, kRetry);
+            wait_ = Make(L"BUTTON", Text(L"Wait for release", L"Ждать освобождения"), WS_TABSTOP | BS_OWNERDRAW, kWait);
+            copy_ = Make(L"BUTTON", Text(L"Copy report", L"Копировать отчёт"), WS_TABSTOP | BS_OWNERDRAW, kCopy);
             elevate_ = Make(L"BUTTON", elevated_ ? Text(L"Elevated", L"Повышенные права") :
-                            Text(L"Run as admin", L"Повысить права"), WS_TABSTOP | BS_PUSHBUTTON, kElevate);
-            if (!elevated_) SendMessageW(elevate_, BCM_SETSHIELD, 0, TRUE);
+                            Text(L"Run as admin", L"Повысить права"), WS_TABSTOP | BS_OWNERDRAW, kElevate);
+            for (HWND child : {file_, list_, choose_, retry_, wait_, copy_, elevate_}) {
+                if (!child || !SetWindowSubclass(child, UiChildProc, kUiSubclass, reinterpret_cast<DWORD_PTR>(this))) return -1;
+            }
             RebuildFont();
             RebuildPalette();
             DragAcceptFiles(h, TRUE);
@@ -839,17 +1150,27 @@ private:
             RECT client{};
             GetClientRect(h, &client);
             FillRect(dc, &client, backgroundBrush_ ? backgroundBrush_ : GetSysColorBrush(COLOR_WINDOW));
+            Rounded(dc, fileArea_, surface_, GetFocus() == file_ ? accent_ : border_, 10);
+            Rounded(dc, listArea_, surface_, border_, 4);
+            Rounded(dc, statusArea_, surface_, border_, 12);
             if (statusArea_.bottom > statusArea_.top) {
-                FillRect(dc, &statusArea_, surfaceBrush_ ? surfaceBrush_ : GetSysColorBrush(COLOR_WINDOW));
-                HBRUSH frame = CreateSolidBrush(border_);
-                if (frame) { FrameRect(dc, &statusArea_, frame); DeleteObject(frame); }
-                RECT rail = statusArea_;
-                rail.right = rail.left + MulDiv(4, static_cast<int>(WindowDpi(h)), 96);
-                HBRUSH brush = CreateSolidBrush(ToneColor());
-                if (brush) { FillRect(dc, &rail, brush); DeleteObject(brush); }
+                RECT icon{statusArea_.left + U(13), statusArea_.top + U(13),
+                          statusArea_.left + U(31), statusArea_.top + U(31)};
+                Rounded(dc, icon, surface_, ToneColor(), 18);
+                const wchar_t* symbol = tone_ == Tone::Caution || tone_ == Tone::Error ? L"!" :
+                                        tone_ == Tone::Active ? L"·" : L"i";
+                const int saved = SaveDC(dc);
+                if (saved) {
+                    if (emphasisFont_) SelectObject(dc, emphasisFont_);
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, ToneColor());
+                    DrawTextW(dc, symbol, -1, &icon, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    RestoreDC(dc, saved);
+                }
             }
             return 1;
         }
+        case WM_CTLCOLOREDIT:
         case WM_CTLCOLORSTATIC: {
             const auto dc = reinterpret_cast<HDC>(w);
             const auto control = reinterpret_cast<HWND>(l);
@@ -864,58 +1185,48 @@ private:
         }
         case WM_DRAWITEM: {
             const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(l);
-            if (!draw || draw->hwndItem != choose_) break;
-            const bool disabled = (draw->itemState & ODS_DISABLED) != 0;
-            const bool pressed = (draw->itemState & ODS_SELECTED) != 0;
-            RECT rect = draw->rcItem;
-            FillRect(draw->hDC, &rect, backgroundBrush_ ? backgroundBrush_ : GetSysColorBrush(COLOR_WINDOW));
-            const COLORREF fill = highContrast_ ? GetSysColor(disabled ? COLOR_BTNFACE : COLOR_HIGHLIGHT) :
-                disabled ? RGB(225, 230, 236) : pressed ? RGB(20, 69, 125) : accent_;
-            const COLORREF foreground = highContrast_ ? GetSysColor(disabled ? COLOR_GRAYTEXT : COLOR_HIGHLIGHTTEXT) :
-                disabled ? muted_ : RGB(255, 255, 255);
-            HGDIOBJ oldBrush = SelectObject(draw->hDC, GetStockObject(DC_BRUSH));
-            HGDIOBJ oldPen = SelectObject(draw->hDC, GetStockObject(DC_PEN));
-            SetDCBrushColor(draw->hDC, fill);
-            SetDCPenColor(draw->hDC, highContrast_ ? foreground : fill);
-            const int radius = MulDiv(8, static_cast<int>(WindowDpi(h)), 96);
-            RoundRect(draw->hDC, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
-            SelectObject(draw->hDC, oldPen);
-            SelectObject(draw->hDC, oldBrush);
-            wchar_t label[128]{};
-            GetWindowTextW(choose_, label, static_cast<int>(std::size(label)));
-            HGDIOBJ oldFont = emphasisFont_ ? SelectObject(draw->hDC, emphasisFont_) : nullptr;
-            SetBkMode(draw->hDC, TRANSPARENT);
-            SetTextColor(draw->hDC, foreground);
-            DrawTextW(draw->hDC, label, -1, &rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
-            if (oldFont) SelectObject(draw->hDC, oldFont);
-            if ((draw->itemState & ODS_FOCUS) && !(draw->itemState & ODS_NOFOCUSRECT)) {
-                InflateRect(&rect, -4, -4);
-                DrawFocusRect(draw->hDC, &rect);
+            if (!draw) break;
+            if (draw->hwndItem == mode_) {
+                DrawMode(*draw);
+                return TRUE;
             }
-            return TRUE;
+            if (IsActionButton(draw->hwndItem)) {
+                DrawButton(*draw);
+                return TRUE;
+            }
+            break;
         }
         case WM_NOTIFY: {
             const auto* nm = reinterpret_cast<const NMHDR*>(l);
             if (!nm || nm->hwndFrom != list_) break;
             if (nm->code == LVN_GETEMPTYMARKUP) {
+                if (!highContrast_) return FALSE;
                 auto* empty = reinterpret_cast<NMLVEMPTYMARKUP*>(l);
                 empty->dwFlags = EMF_CENTERED;
                 const wchar_t* message = busy_ ? Text(L"Scanning…", L"Выполняется проверка…") :
-                    selected_.empty() ? Text(L"Drop a file here or choose one above", L"Перетащите файл сюда или выберите его выше") :
+                    selected_.empty() ? Text(L"Choose or drop a file", L"Выберите или перетащите файл") :
                     (result_.win32Error || result_.timeout || result_.canceled) ?
                         Text(L"Scan did not complete", L"Проверка не завершена") :
                         Text(L"No confirmed matches", L"Подтверждённых совпадений нет");
                 wcscpy_s(empty->szMarkup, message);
                 return TRUE;
             }
-            if (nm->code == NM_CUSTOMDRAW && !highContrast_) {
+            if (nm->code == NM_CUSTOMDRAW) {
                 auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(l);
-                if (draw->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
-                if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                if (draw->nmcd.dwDrawStage == CDDS_PREPAINT)
+                    return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+                if (draw->nmcd.dwDrawStage == CDDS_POSTPAINT) {
+                    if (!highContrast_ && ListView_GetItemCount(list_) == 0) DrawEmptyList(draw->nmcd.hdc);
+                    return CDRF_DODEFAULT;
+                }
+                if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && !highContrast_) {
                     const auto item = static_cast<int>(draw->nmcd.dwItemSpec);
                     if (!(ListView_GetItemState(list_, item, LVIS_SELECTED) & LVIS_SELECTED)) {
                         draw->clrText = ink_;
-                        draw->clrTextBk = item % 2 ? RGB(243, 246, 250) : surface_;
+                        draw->clrTextBk = item % 2 ? alternate_ : surface_;
+                    } else if (dark_) {
+                        draw->clrText = GetSysColor(COLOR_HIGHLIGHTTEXT);
+                        draw->clrTextBk = GetSysColor(COLOR_HIGHLIGHT);
                     }
                     return CDRF_NEWFONT;
                 }
