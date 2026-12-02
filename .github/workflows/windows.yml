@@ -78,7 +78,7 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $exe=(Resolve-Path './x64/Release/LockPeek.exe').Path
-          $proc=Start-Process -FilePath $exe -PassThru
+          $proc=Start-Process -FilePath $exe -ArgumentList '--show' -PassThru
           try {
             Start-Sleep -Milliseconds 1500
             $proc.Refresh()
@@ -115,6 +115,12 @@ jobs:
             }
             $proc.Dispose()
           }
+      - name: Tray startup and file invocation smoke (disposable runner)
+        shell: pwsh
+        run: |
+          $exe=(Resolve-Path './x64/Release/LockPeek.exe').Path
+          & .\x64\Release\LockPeekTests.exe --tray-lifecycle-smoke "$exe" 2>&1 | Tee-Object -FilePath '.artifacts/tray-smoke.txt'
+          if ($LASTEXITCODE -ne 0) { throw "Tray/file invocation smoke failed: $LASTEXITCODE" }
       - name: Publish unsigned build and diagnostics (not a GitHub Release)
         if: ${{ always() && steps.build.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

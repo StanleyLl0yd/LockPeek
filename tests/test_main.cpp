@@ -486,9 +486,121 @@ void GuiLayoutSmoke(HWND window) {
         Check(false, "GUI minimum-size resize accepted");
     }
 }
+
+bool LaunchApp(const std::wstring& exe, const std::wstring& args, Child& child) {
+    std::wstring command = lockpeek::QuoteArgument(exe);
+    if (!args.empty()) command += L" " + args;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+                        nullptr, nullptr, &si, &pi)) return false;
+    child.p = pi.hProcess;
+    child.t = pi.hThread;
+    child.pid = pi.dwProcessId;
+    return true;
+}
+struct WindowSearch { DWORD pid; HWND window; };
+BOOL CALLBACK FindAppWindow(HWND window, LPARAM data) {
+    auto* search = reinterpret_cast<WindowSearch*>(data);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid != search->pid) return TRUE;
+    wchar_t type[64]{};
+    GetClassNameW(window, type, static_cast<int>(std::size(type)));
+    if (std::wcscmp(type, L"LockPeekMainWindow") != 0) return TRUE;
+    search->window = window;
+    return FALSE;
+}
+HWND AwaitAppWindow(const Child& child) {
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        if (WaitForSingleObject(child.p, 0) != WAIT_TIMEOUT) return nullptr;
+        WindowSearch search{child.pid, nullptr};
+        EnumWindows(FindAppWindow, reinterpret_cast<LPARAM>(&search));
+        if (search.window && GetDlgItem(search.window, 109)) return search.window;
+        Sleep(50);
+    }
+    return nullptr;
+}
+bool AwaitVisibility(HWND window, bool visible) {
+    for (int attempt = 0; attempt < 60; ++attempt) {
+        if (!IsWindow(window)) return false;
+        if ((IsWindowVisible(window) != FALSE) == visible) return true;
+        Sleep(50);
+    }
+    return false;
+}
+void StopOwnedApp(Child& child, HWND window, UINT message, WPARAM w = 0) {
+    if (window) PostMessageW(window, message, w, 0);
+    if (WaitForSingleObject(child.p, 8000) != WAIT_OBJECT_0) {
+        Check(false, "owned app exits on close/session end");
+        // Test cleanup is restricted to the child created by this test.
+        TerminateProcess(child.p, 10);
+        WaitForSingleObject(child.p, 5000);
+    }
+}
+void TrayLifecycleSmoke(const std::wstring& exe) {
+    Child tray;
+    if (!LaunchApp(exe, L"", tray)) { Check(false, "start no-argument tray application"); return; }
+    HWND window = AwaitAppWindow(tray);
+    Check(window != nullptr, "no-argument process creates a recoverable main window");
+    if (!window) { StopOwnedApp(tray, nullptr, WM_CLOSE); return; }
+    Sleep(500);
+    const bool hidden = !IsWindowVisible(window);
+    if (hidden) {
+        // Wake the real notification-icon callback in either documented
+        // encoding. It only opens the same process's window.
+        PostMessageW(window, WM_APP + 8, 0, MAKELPARAM(WM_USER, 1));
+        PostMessageW(window, WM_APP + 8, 1, WM_LBUTTONDBLCLK);
+        Check(AwaitVisibility(window, true), "tray callback restores hidden main window");
+        PostMessageW(window, WM_CLOSE, 0, 0);
+        Check(AwaitVisibility(window, false), "resident close returns to tray");
+        Check(WaitForSingleObject(tray.p, 0) == WAIT_TIMEOUT, "resident survives window close");
+    } else {
+        std::puts("SKIP: tray icon unavailable in hosted session; visible fallback retained");
+    }
+    Child duplicate;
+    if (LaunchApp(exe, L"", duplicate)) {
+        const bool exits = WaitForSingleObject(duplicate.p, 4000) == WAIT_OBJECT_0;
+        Check(exits, "second no-argument invocation does not create another resident");
+        if (!exits) { TerminateProcess(duplicate.p, 10); WaitForSingleObject(duplicate.p, 5000); }
+    } else Check(false, "launch duplicate resident");
+    StopOwnedApp(tray, window, hidden ? WM_ENDSESSION : WM_CLOSE, hidden ? TRUE : 0);
+
+    wchar_t directory[MAX_PATH]{}, temp[MAX_PATH]{};
+    if (!GetTempPathW(MAX_PATH, directory) || !GetTempFileNameW(directory, L"lpk", 0, temp)) {
+        Check(false, "create own temporary file for Explorer invocation"); return;
+    }
+    const std::wstring path = std::wstring(temp) + L" файл с пробелами.txt";
+    if (!MoveFileW(temp, path.c_str())) {
+        DeleteFileW(temp);
+        Check(false, "create Unicode and space-containing file path"); return;
+    }
+    Child file;
+    if (LaunchApp(exe, L"--file " + lockpeek::QuoteArgument(path), file)) {
+        window = AwaitAppWindow(file);
+        Check(window && AwaitVisibility(window, true), "Explorer file invocation opens visible window");
+        const HWND field = window ? GetDlgItem(window, 109) : nullptr;
+        std::wstring value(path.size() + 1, L'\0');
+        DWORD_PTR length = 0;
+        const LRESULT got = field ? SendMessageTimeoutW(field, WM_GETTEXT,
+            static_cast<WPARAM>(value.size()), reinterpret_cast<LPARAM>(value.data()),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &length) : 0;
+        Check(got && length == path.size() && std::wstring(value.c_str()) == path,
+              "Explorer file path selected exactly, including Cyrillic and spaces");
+        StopOwnedApp(file, window, WM_CLOSE);
+    } else Check(false, "launch Explorer file invocation");
+    DeleteFileW(path.c_str());
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && std::wstring(argv[1]) == L"--tray-lifecycle-smoke") {
+        TrayLifecycleSmoke(argv[2]);
+        std::printf("TRAY LIFECYCLE SMOKE FAILURES: %d\n", failures);
+        return failures ? 10 : 0;
+    }
     if (argc == 3 && std::wstring(argv[1]) == L"--gui-message-smoke") {
         wchar_t* end = nullptr;
         const unsigned long long raw = std::wcstoull(argv[2], &end, 10);

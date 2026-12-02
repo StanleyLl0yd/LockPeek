@@ -7,14 +7,16 @@ LockPeek is a diagnostic tool. An open file handle **does not prove** that a pro
 ## Features
 
 - Native C++23 and Win32 GUI, x64 Windows 10/11, Russian and English (OS UI language).
-- Select a single file, drop one from Explorer, or use `LockPeek.exe "C:\path\report.xlsx"`.
+- Start `LockPeek.exe` with no arguments to run in the notification area without opening a window. Click its tray icon to open the UI; right-click for file selection, Explorer integration or Exit.
+- Select a single file, drop one from Explorer, or use `LockPeek.exe --file "C:\path\report.xlsx"` (the original bare-file argument also works). `--show` opens a standalone empty window.
+- On normal tray startup, register a per-user Explorer file verb. On Windows 11 it appears under **Show more options**; it is a static command, not an in-process Explorer extension. Selecting it opens a separate scan window immediately. Tray menu or `--unregister-menu` removes the verb and remembers opt-out; `--register-menu` re-enables it. Run those commands non-elevated. Launch again after moving the EXE to refresh its registered path. There is no automatic Windows sign-in launch.
 - Enumerate open file handles using `NtQuerySystemInformation(SystemExtendedHandleInformation)`, duplicate accessible file handles and compare by file identity or, when necessary, a clearly labelled heuristic path match. **No Restart Manager fallback.**
 - Show all detected processes (up to 128 distinct matching PIDs), PID, matching method, obtainable executable path and Windows service display name where available.
 - Manually recheck, poll every 2 seconds on explicit request, cancel waiting, and copy a versioned diagnostic report.
 - Native light/dark styling follows Windows app preferences; high contrast takes priority. Compact DPI-aware layout, keyboard navigation and a read-only file field.
 - Relaunch with UAC elevation on demand. The elevated scanner verifies and enables SeDebugPrivilege when assigned, uses up to four workers, and reports access failures; normal scans remain single-threaded. Protected processes may remain inaccessible.
 - A separate, disposable invocation of **the same EXE** performs low-level scanning. A parent watchdog limits long-running/hung native requests; it may terminate **only its own worker process**, never another program holding a file.
-- No installer, service, driver, telemetry, network request, process kill or force-close-handle feature.
+- No installer, service, driver, telemetry, network request, process kill or force-close-handle feature. Only the owned per-user Explorer verb and its opt-out setting persist; no autostart registry entry.
 
 ## Build
 

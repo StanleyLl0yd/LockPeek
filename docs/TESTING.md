@@ -64,6 +64,15 @@ GitHub Actions is configured to build Win32 x64 with `/MT`, run these tests, val
 - Existing GUI smoke exercises default and compact minimum dimensions. Actual rendering and localized text fit still require client Windows visual acceptance.
 - Scanner behavior, privilege activation and safety warnings are unchanged.
 
+## Tray and Explorer integration acceptance (0.1.11)
+
+- Launch without arguments: icon in notification area (including overflow), no taskbar/main window, no unsolicited scan. A second default launch must not add another resident. If the notification area is unavailable, the window stays visible.
+- Click tray icon to open; close the resident window to hide; right-click to choose a file or exit. Closing stops periodic waiting; a requested scan may finish. Exit removes icon and stops the worker. Restart Explorer and verify icon restoration.
+- In ordinary user mode the static file verb appears after startup; on Windows 11 use Show more options. Choose one ordinary file with spaces/Cyrillic and verify a standalone visible window immediately selects and scans it. Multiple-file selections must not be supported. The separate window exits on close; the tray resident remains independent.
+- Remove the file verb in tray menu, restart and verify opt-out persists; re-enable it, relocate EXE and verify refresh. Check explicit `--register-menu` / `--unregister-menu` in a non-elevated process. No changes to HKLM, Run keys or Explorer process. Reject an unowned verb collision, report registry failures and do not register in an elevated process.
+- Explicit UAC launches a visible independent window with selected file preserved (or empty `--show` window). No cross-integrity forwarding or message filter relaxation. Test cancellation.
+- Hosted tests use `--show` for the existing GUI geometry smoke and a dedicated disposable-runner tray lifecycle/file invocation smoke. If no notification icon can be created, visible fallback is exercised instead; actual Explorer menu appearance and registration lifecycle require normal-user Windows client QA. The QA client script's automated preflight uses `--show`.
+
 ## Client Windows 10/11 evidence procedure
 
 Use two fresh **x64 client** virtual machines, Windows 10 22H2 and Windows 11. Install neither a standalone VC++ Redistributable nor an additional .NET SDK/Desktop Runtime before the first LockPeek test. Use the **same** unsigned EXE from a single, exact-head, stable-MSVC qualification artifact. Keep its `build-info.txt` and SHA-256. A registry software listing alone cannot establish that an image is clean.
