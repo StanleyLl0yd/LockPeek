@@ -569,12 +569,11 @@ BOOL CALLBACK FindAboutDialog(HWND window, LPARAM data) {
     auto* search = reinterpret_cast<SettingsSearch*>(data);
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
-    if (pid != search->pid || GetWindow(window, GW_OWNER) != search->owner ||
-        !IsWindowVisible(window) || !GetDlgItem(window, IDOK)) return TRUE;
-    wchar_t caption[128]{};
-    GetWindowTextW(window, caption, static_cast<int>(std::size(caption)));
-    const std::wstring title(caption);
-    if (title != L"LockPeek - About / help" && title != L"LockPeek - О программе / справка")
+    if (pid != search->pid || !IsWindowVisible(window) ||
+        !GetDlgItem(window, 324) || !GetDlgItem(window, IDOK)) return TRUE;
+    // Windows may normalize the owner of nested dialogs to the root window.
+    const HWND owner = GetWindow(window, GW_OWNER);
+    if (owner != search->owner && owner != GetAncestor(search->owner, GA_ROOTOWNER))
         return TRUE;
     search->dialog = window;
     return FALSE;
@@ -596,6 +595,15 @@ void AboutDialogSmoke(HWND settings, DWORD pid) {
     }
     Check(search.dialog != nullptr && !IsWindowEnabled(settings), "native About/help modal opens");
     if (!search.dialog) return;
+    const HWND field = GetDlgItem(search.dialog, 324);
+    Check(field && (GetWindowLongPtrW(field, GWL_STYLE) & (ES_READONLY | ES_MULTILINE | WS_VSCROLL)) ==
+        (ES_READONLY | ES_MULTILINE | WS_VSCROLL), "About/help text is read-only and scrollable");
+    wchar_t content[4096]{};
+    DWORD_PTR count = 0;
+    Check(field && SendMessageTimeoutW(field, WM_GETTEXT, std::size(content),
+        reinterpret_cast<LPARAM>(content), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &count) &&
+        count > 100 && std::wstring(content).find(L"LockPeek " LOCKPEEK_VERSION_WIDE) == 0,
+        "About/help contains current version and substantive guidance");
     PostMessageW(search.dialog, WM_CLOSE, 0, 0);
     for (int attempt = 0; attempt < 80 && (IsWindow(search.dialog) || !IsWindowEnabled(settings)); ++attempt) Sleep(50);
     Check(!IsWindow(search.dialog) && IsWindowEnabled(settings), "About/help closes and restores settings");
