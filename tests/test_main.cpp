@@ -583,10 +583,18 @@ void TrayLifecycleSmoke(const std::wstring& exe) {
         const HWND field = window ? GetDlgItem(window, 109) : nullptr;
         std::wstring value(path.size() + 1, L'\0');
         DWORD_PTR length = 0;
-        const LRESULT got = field ? SendMessageTimeoutW(field, WM_GETTEXT,
-            static_cast<WPARAM>(value.size()), reinterpret_cast<LPARAM>(value.data()),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &length) : 0;
-        Check(got && length == path.size() && std::wstring(value.c_str()) == path,
+        bool selected = false;
+        for (int attempt = 0; field && attempt < 40; ++attempt) {
+            const LRESULT got = SendMessageTimeoutW(field, WM_GETTEXT,
+                static_cast<WPARAM>(value.size()), reinterpret_cast<LPARAM>(value.data()),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &length);
+            if (got && length == path.size() && std::wstring(value.c_str()) == path) {
+                selected = true;
+                break;
+            }
+            Sleep(50);
+        }
+        Check(selected,
               "Explorer file path selected exactly, including Cyrillic and spaces");
         StopOwnedApp(file, window, WM_CLOSE);
     } else Check(false, "launch Explorer file invocation");

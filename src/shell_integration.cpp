@@ -3,6 +3,7 @@
 #include "shell_integration.h"
 #include "scanner.h"
 #include <shellapi.h>
+#include <shlobj.h>
 #include <string>
 #include <cwchar>
 
