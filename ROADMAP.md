@@ -1,13 +1,13 @@
 # LockPeek roadmap
 
-Status: 2026-12-02. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services, telemetry, or forced termination/handle closure. File ownership evidence is not proof of a deletion lock.
+Status: 2026-12-02. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. No forced termination/handle closure in existing releases; M4-C is the explicitly authorized, opt-in design exception subject to safety gates. File ownership evidence is not proof of a deletion lock.
 
 | Milestone | Target | Status |
 | --- | --- | --- |
 | M1 | 0.1.0–0.1.7 | Core scanner, privilege handling and performance: accepted on owner workload |
 | M2 | 0.1.8–0.1.11 | Native UI, tray, Explorer integration: core client acceptance passed; remaining client matrix in #2 |
 | M3 | 0.2.x | In progress: everyday usability |
-| M4 | 0.3.x | Planned: extended diagnostics, process information, report usability |
+| M4 | 0.3.x | Planned: extended diagnostics, process information, report usability and explicit lock management (#22) |
 | M5 | 0.9.x | Planned: full repository audit, security audit, leak/compatibility checks, final optimization |
 | M6 | 1.0.0 | Planned: final acceptance, documentation, license and signing decision |
 
@@ -17,6 +17,21 @@ Status: 2026-12-02. Scope: a lightweight, portable native Windows diagnostic uti
 - [ ] M3-B: persist normal window size and placement using DPI-aware bounds, recover safely if display configuration changes; no persistent selected-file history.
 - [ ] M3-C: optional notification when explicitly requested waiting observes previous matching handles disappear. Preserve uncertainty and target identity; no notification suggesting guaranteed deletion safety; no implicit background monitoring.
 - [ ] M3-D: concise About/help, integration and startup removal guidance, final client acceptance for M3. Keep the existing portable EXE and system-only dependencies.
+
+## M4 — Extended diagnostics and explicit lock management (0.3.x)
+
+Tracked in [#22](https://github.com/StanleyLl0yd/LockPeek/issues/22).
+
+- [ ] M4-A: diagnostic reason reporting, process details, open executable location, copy path and report usability.
+- [ ] M4-B: distinguish open-file evidence from actual deletion/sharing restrictions within supported Windows semantics.
+- [ ] M4-C: evaluate and implement optional manual process termination and individual file-handle closure, subject to the following mandatory safety gates:
+  - Off by default; separate explicit opt-in in Settings and confirmation for every action with data-loss and instability warnings.
+  - Revalidate process and selected file/handle identity immediately before acting; refuse stale or ambiguous targets. Document residual races; do not ship handle closure if the safety gate cannot be met.
+  - Refuse critical, protected, system and security-service targets. Respect Windows access restrictions; no bypass of protection or privilege boundaries.
+  - No automatic destructive actions or bulk closure/termination. Re-scan and report actual outcome, retaining uncertainty.
+  - Dedicated negative tests, isolated disposable-process tests, security review and explicit client acceptance before publication.
+
+M3 remains unchanged. These are planned capabilities, not implemented features. M5 full repository audit and security audit remain mandatory.
 
 ## Gates
 
