@@ -63,6 +63,7 @@ struct DialogState {
     bool startupEnabled = false;
     DWORD startupError = ERROR_SUCCESS;
     Preferences initial;
+    bool helpOpen = false;
     const wchar_t* Text(const wchar_t* en, const wchar_t* ru) const { return english ? en : ru; }
 };
 
@@ -141,14 +142,18 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     }
     auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(dialog, DWLP_USER));
     if (!state) return FALSE;
-    if (message == WM_CLOSE) { EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (message == WM_CLOSE) { if (!state->helpOpen) EndDialog(dialog, IDCANCEL); return TRUE; }
     if (message != WM_COMMAND || HIWORD(w) != BN_CLICKED) return FALSE;
+    if (state->helpOpen) return TRUE;
     const int id = LOWORD(w);
     if (id == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
     if (id == kHelp) {
         const HWND button = GetDlgItem(dialog, kHelp);
-        if (button && reinterpret_cast<HWND>(l) == button && IsWindowEnabled(button))
+        if (button && reinterpret_cast<HWND>(l) == button && IsWindowEnabled(button)) {
+            state->helpOpen = true;
             ShowAboutDialog(dialog, state->english);
+            state->helpOpen = false;
+        }
         return TRUE;
     }
     if (state->elevated) return FALSE;
@@ -267,7 +272,7 @@ void ShowAboutDialog(HWND owner, bool english) {
         L"Before moving or deleting the EXE, use ordinary Settings to disable Windows startup "
         L"and remove the Explorer menu. Close separate windows and Exit from the tray. "
         L"After moving, explicitly enable integrations again if wanted. Preferences may remain.\n\n"
-        L"No telemetry, network access, service, driver, forced handle closure or process termination.";
+        L"No telemetry, network access, service or driver. No forced handle closure or termination of other programs.";
     constexpr wchar_t ru[] =
         L"LockPeek " LOCKPEEK_VERSION_WIDE L"\n"
         L"Windows 10/11 x64 · Win32 / C++23\n"
@@ -278,7 +283,7 @@ void ShowAboutDialog(HWND owner, bool english) {
         L"Перед переносом или удалением EXE в обычных настройках отключите автозапуск Windows "
         L"и удалите пункт Проводника. Закройте отдельные окна и выберите «Выход» в трее. "
         L"После переноса включите интеграции снова, если нужны. Настройки могут сохраниться.\n\n"
-        L"Без телеметрии, сетевых запросов, служб, драйверов, принудительного закрытия дескрипторов и процессов.";
+        L"Без телеметрии, сетевых запросов, служб и драйверов. Нет принудительного закрытия чужих дескрипторов или завершения чужих процессов.";
     MessageBoxW(owner, english ? en : ru,
         english ? L"LockPeek - About / help" : L"LockPeek - О программе / справка",
         MB_OK | MB_ICONINFORMATION);
