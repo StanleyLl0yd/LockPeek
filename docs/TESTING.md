@@ -116,6 +116,13 @@ The script rejects a hash mismatch, Windows Server and non-x64 machines, then st
 
 For every test, record PASS/FAIL/NOT-TESTED with screenshots or a reproducible note. Attach both VM reports and the manual test matrix to [issue #2](https://github.com/StanleyLl0yd/LockPeek/issues/2). Full client acceptance is **not** complete when any mandatory case is missing.
 
+## M3-D About/help acceptance (0.2.3 candidate)
+
+- From ordinary and elevated Settings, open About / help with mouse and keyboard. Verify modal ownership, closing with OK/Escape, numeric version, selected language, diagnostic uncertainty and portable removal/relocation guidance. No preference write or integration mutation on opening or closing help.
+- From the resident tray menu, open the same help; dismiss it without opening the main window or changing the selected file. Verify language, tray lifecycle and readability at supported DPI and themes. Native dialog styling may follow Windows rather than the forced main-window theme.
+- On a disposable ordinary-user profile, disable startup and remove the Explorer verb before relocation, exit all instances, move the EXE and explicitly enable the intended integrations. Confirm no stale startup command, opt-out retained until explicitly re-enabled, and no unrelated registration removed. Remove integrations and delete the test EXE afterward. Preferences may remain.
+- Hosted GUI smoke opens and closes About/help from Settings without modifying the registry, including the elevated path on an elevated runner. Real tray, DPI, locale and relocation acceptance remains client QA in #2.
+
 ## Remaining manual QA and future release gates
 
 - For future releases, retain the confirmed stable MSVC 14.52+ `/std:c++23` qualification, exact-head required checks, protected squash merge, source-tree and artifact verification. A 14.51 preview-language build is not release-qualified.

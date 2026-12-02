@@ -18,6 +18,17 @@ LockPeek is a diagnostic tool. An open file handle **does not prove** that a pro
 - A separate, disposable invocation of **the same EXE** performs low-level scanning. A parent watchdog limits long-running/hung native requests; it may terminate **only its own worker process**, never another program holding a file.
 - No installer, service, driver, telemetry, network request, process kill or force-close-handle feature. Only the owned per-user Explorer verb, opt-out setting, language/theme preferences, one normal-window placement record and explicitly enabled current-user startup command persist. Disable startup and remove the Explorer verb before relocating/deleting the EXE. An existing conflicting startup command is not overwritten or removed.
 
+## About, relocation and removal
+
+Open **Settings → About / help** (including in an elevated read-only window), or use **About / help** in the resident tray menu. The native help shows the version, supported platform, system-only dependencies and diagnostic limitations; it does not open a website or write preferences.
+
+To relocate or remove the portable EXE:
+
+1. While it is still at its original path, open ordinary Settings. Disable Windows startup if enabled, and remove the Explorer menu. Integration changes take effect immediately; verify both states.
+2. Close separate scan windows and choose **Exit** from the tray. Close any elevated instance.
+3. Move or delete the EXE. For relocation, launch from the new path and explicitly re-enable the desired integrations. Explorer opt-out is retained until re-enabled; Windows startup remains opt-in.
+4. Per-user preferences and saved geometry may remain after removal; there is no installer or automatic registry cleanup. A conflicting or stale startup command is not adopted or deleted. If the file was moved before disabling startup, restore the original EXE path first, then disable its owned command. Do not remove unrelated registry entries.
+
 ## Build
 
 The final release requires **Visual Studio 2026 / MSVC v14.52 or newer, confirmed stable**, the Windows SDK, and `/std:c++23`. Stable MSVC 19.52.37029 (toolset 14.52) has successfully qualified published releases. **Provisional development/testing** on stable MSVC 14.51 is explicitly supported with `/std:c++23preview`; this is *not* a release-qualified build. No silent `/std:c++latest` or C++20 fallback is permitted. The project requests `/MT` for the release configuration, uses standard Windows DLLs and enables CFG/ASLR/DEP. Run from a VS 2026 x64 Developer Command Prompt:

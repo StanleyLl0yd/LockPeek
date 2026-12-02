@@ -17,7 +17,8 @@ constexpr int kDialog = 301, kLanguageLabel = 310, kLanguage = 311,
               kThemeLabel = 312, kTheme = 313, kPreferenceNote = 314,
               kMenuLabel = 315, kMenuAdd = 316, kMenuRemove = 317,
               kStartupLabel = 318, kStartupToggle = 319, kIntegrationNote = 320,
-              kAbout = 321, kWaitNotifications = 322;
+              kAbout = 321, kWaitNotifications = 322, kHelp = 323;
+constexpr int kAboutDialog = 302, kAboutText = 324;
 
 class Key {
 public:
@@ -63,6 +64,7 @@ struct DialogState {
     bool startupEnabled = false;
     DWORD startupError = ERROR_SUCCESS;
     Preferences initial;
+    bool helpOpen = false;
     const wchar_t* Text(const wchar_t* en, const wchar_t* ru) const { return english ? en : ru; }
 };
 
@@ -129,6 +131,7 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
             state->Text(L"Integration actions apply immediately. Windows may disable startup in its own settings.",
                         L"Интеграция меняется сразу. Windows может отдельно отключить автозапуск."));
         SetDlgItemTextW(dialog, kAbout, L"LockPeek " LOCKPEEK_VERSION_WIDE L" · Windows x64 · Win32 / C++23");
+        SetDlgItemTextW(dialog, kHelp, state->Text(L"About / help", L"О программе / справка"));
         SetDlgItemTextW(dialog, IDOK, state->Text(L"Save", L"Сохранить"));
         SetDlgItemTextW(dialog, IDCANCEL, state->elevated ? state->Text(L"Close", L"Закрыть") :
             state->Text(L"Cancel", L"Отмена"));
@@ -140,10 +143,20 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     }
     auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(dialog, DWLP_USER));
     if (!state) return FALSE;
-    if (message == WM_CLOSE) { EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (message == WM_CLOSE) { if (!state->helpOpen) EndDialog(dialog, IDCANCEL); return TRUE; }
     if (message != WM_COMMAND || HIWORD(w) != BN_CLICKED) return FALSE;
+    if (state->helpOpen) return TRUE;
     const int id = LOWORD(w);
     if (id == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (id == kHelp) {
+        const HWND button = GetDlgItem(dialog, kHelp);
+        if (button && reinterpret_cast<HWND>(l) == button && IsWindowEnabled(button)) {
+            state->helpOpen = true;
+            ShowAboutDialog(dialog, state->english);
+            state->helpOpen = false;
+        }
+        return TRUE;
+    }
     if (state->elevated) return FALSE;
     if (id == IDOK) {
         const LRESULT language = SendDlgItemMessageW(dialog, kLanguage, CB_GETCURSEL, 0, 0);
@@ -247,6 +260,52 @@ DWORD SetAutostart(bool enabled) {
     if (!enabled) return static_cast<DWORD>(RegDeleteValueW(key.value, kRunValue));
     return static_cast<DWORD>(RegSetValueExW(key.value, kRunValue, 0, REG_SZ,
         reinterpret_cast<const BYTE*>(command.c_str()), static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))));
+}
+
+namespace {
+INT_PTR CALLBACK AboutProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
+    if (message == WM_INITDIALOG) {
+        const bool english = l != 0;
+        constexpr wchar_t en[] =
+            L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
+            L"Windows 10/11 x64 · Native Win32 / C++23\r\n"
+            L"Portable, unsigned EXE; system DLLs only.\r\n\r\n"
+            L"Choose a file or drop it onto the window. Scan again or explicitly start waiting. "
+            L"Matching handles do not prove a deletion lock. Incomplete results may miss holders; "
+            L"wait notifications never prove deletion is safe.\r\n\r\n"
+            L"Before moving or deleting the EXE, use ordinary Settings to disable Windows startup "
+            L"and remove the Explorer menu. Close separate windows and Exit from the tray. "
+            L"After moving, explicitly enable integrations again if wanted. Preferences may remain.\r\n\r\n"
+            L"No telemetry, network access, service or driver. No forced handle closure or termination of other programs.";
+        constexpr wchar_t ru[] =
+            L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
+            L"Windows 10/11 x64 · Win32 / C++23\r\n"
+            L"Портативный EXE без подписи; только системные DLL.\r\n\r\n"
+            L"Выберите файл или перетащите его в окно. Повторите проверку или явно запустите ожидание. "
+            L"Найденные дескрипторы не доказывают блокировку удаления. Неполная проверка может пропустить "
+            L"процессы; уведомление не гарантирует безопасное удаление.\r\n\r\n"
+            L"Перед переносом или удалением EXE в обычных настройках отключите автозапуск Windows "
+            L"и удалите пункт Проводника. Закройте отдельные окна и выберите «Выход» в трее. "
+            L"После переноса включите интеграции снова, если нужны. Настройки могут сохраниться.\r\n\r\n"
+            L"Без телеметрии, сетевых запросов, служб и драйверов. Нет принудительного закрытия чужих дескрипторов или завершения чужих процессов.";
+        SetWindowTextW(dialog, english ? L"LockPeek - About / help" : L"LockPeek - О программе / справка");
+        SetDlgItemTextW(dialog, kAboutText, english ? en : ru);
+        SendDlgItemMessageW(dialog, kAboutText, EM_SETSEL, 0, 0);
+        SetDlgItemTextW(dialog, IDOK, english ? L"Close" : L"Закрыть");
+        return TRUE;
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && HIWORD(w) == BN_CLICKED &&
+        (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL))) {
+        EndDialog(dialog, IDOK);
+        return TRUE;
+    }
+    return FALSE;
+}
+} // namespace
+
+void ShowAboutDialog(HWND owner, bool english) {
+    DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(kAboutDialog), owner,
+        AboutProc, english ? 1 : 0);
 }
 
 bool ShowSettingsDialog(HINSTANCE instance, HWND owner, bool english, bool elevated) {

@@ -34,5 +34,6 @@ DWORD RequireOrdinaryToken();
 bool PreferencesEnglish(Preferences preferences);
 DWORD QueryAutostart(bool& enabled);
 DWORD SetAutostart(bool enabled);
+void ShowAboutDialog(HWND owner, bool english);
 bool ShowSettingsDialog(HINSTANCE instance, HWND owner, bool english, bool elevated);
 }

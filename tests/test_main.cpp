@@ -565,6 +565,49 @@ BOOL CALLBACK FindSettingsDialog(HWND window, LPARAM data) {
     search->dialog = window;
     return FALSE;
 }
+BOOL CALLBACK FindAboutDialog(HWND window, LPARAM data) {
+    auto* search = reinterpret_cast<SettingsSearch*>(data);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid != search->pid || !IsWindowVisible(window) ||
+        !GetDlgItem(window, 324) || !GetDlgItem(window, IDOK)) return TRUE;
+    // Windows may normalize the owner of nested dialogs to the root window.
+    const HWND owner = GetWindow(window, GW_OWNER);
+    if (owner != search->owner && owner != GetAncestor(search->owner, GA_ROOTOWNER))
+        return TRUE;
+    search->dialog = window;
+    return FALSE;
+}
+void AboutDialogSmoke(HWND settings, DWORD pid) {
+    HWND button = GetDlgItem(settings, 323);
+    Check(button && IsWindowEnabled(button) && IsWindowVisible(button) &&
+        (GetWindowLongPtrW(button, GWL_STYLE) & WS_TABSTOP),
+        "read-only About/help is available and keyboard accessible");
+    if (!button || !IsWindowEnabled(button)) return;
+    if (!PostMessageW(settings, WM_COMMAND, MAKEWPARAM(323, BN_CLICKED), reinterpret_cast<LPARAM>(button))) {
+        Check(false, "About/help command can be posted"); return;
+    }
+    SettingsSearch search{settings, pid, nullptr};
+    for (int attempt = 0; attempt < 80; ++attempt) {
+        EnumWindows(FindAboutDialog, reinterpret_cast<LPARAM>(&search));
+        if (search.dialog) break;
+        Sleep(50);
+    }
+    Check(search.dialog != nullptr && !IsWindowEnabled(settings), "native About/help modal opens");
+    if (!search.dialog) return;
+    const HWND field = GetDlgItem(search.dialog, 324);
+    Check(field && (GetWindowLongPtrW(field, GWL_STYLE) & (ES_READONLY | ES_MULTILINE | WS_VSCROLL)) ==
+        (ES_READONLY | ES_MULTILINE | WS_VSCROLL), "About/help text is read-only and scrollable");
+    wchar_t content[4096]{};
+    DWORD_PTR count = 0;
+    Check(field && SendMessageTimeoutW(field, WM_GETTEXT, std::size(content),
+        reinterpret_cast<LPARAM>(content), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &count) &&
+        count > 100 && std::wstring(content).find(L"LockPeek " LOCKPEEK_VERSION_WIDE) == 0,
+        "About/help contains current version and substantive guidance");
+    PostMessageW(search.dialog, WM_CLOSE, 0, 0);
+    for (int attempt = 0; attempt < 80 && (IsWindow(search.dialog) || !IsWindowEnabled(settings)); ++attempt) Sleep(50);
+    Check(!IsWindow(search.dialog) && IsWindowEnabled(settings), "About/help closes and restores settings");
+}
 void SettingsDialogSmoke(HWND owner, HWND button) {
     if (!button) return;
     if (!PostMessageW(owner, WM_COMMAND, MAKEWPARAM(111, BN_CLICKED), reinterpret_cast<LPARAM>(button))) {
@@ -604,6 +647,7 @@ void SettingsDialogSmoke(HWND owner, HWND button) {
                   "elevated settings disables all persistent mutations");
         }
     }
+    AboutDialogSmoke(search.dialog, search.pid);
     // Cancel only: this hosted smoke never modifies the caller's registry.
     PostMessageW(search.dialog, WM_CLOSE, 0, 0);
     for (int attempt = 0; attempt < 80 && IsWindow(search.dialog); ++attempt) Sleep(50);
