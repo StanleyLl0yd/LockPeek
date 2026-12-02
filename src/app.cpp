@@ -5,6 +5,7 @@
 #include "version.h"
 #include "shell_integration.h"
 #include "settings.h"
+#include "placement.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -78,6 +79,8 @@ class App {
     COLORREF accentHover_ = RGB(24, 78, 142), accentPressed_ = RGB(20, 67, 123);
     HWND choose_ = nullptr, retry_ = nullptr, wait_ = nullptr, copy_ = nullptr, elevate_ = nullptr, settings_ = nullptr;
     Preferences preferences_{};
+    std::optional<WindowPlacement> normalPlacement_;
+    bool placementDirty_ = false, restoringPlacement_ = false;
     bool settingsOpen_ = false;
     HFONT font_ = nullptr, headingFont_ = nullptr, emphasisFont_ = nullptr;
     std::wstring selected_;
@@ -804,13 +807,37 @@ class App {
         Shell_NotifyIconW(NIM_DELETE, &icon);
         trayAdded_ = trayVersion4_ = false;
     }
+    void RememberPlacement() {
+        if (elevated_ || restoringPlacement_) return;
+        const auto next = CaptureWindowPlacement(window_, WindowDpi(window_));
+        if (!next) return;
+        if (normalPlacement_ && normalPlacement_->x == next->x && normalPlacement_->y == next->y &&
+            normalPlacement_->width == next->width && normalPlacement_->height == next->height &&
+            wcscmp(normalPlacement_->monitor, next->monitor) == 0) return;
+        normalPlacement_ = next;
+        placementDirty_ = true;
+    }
+    void PersistPlacement() {
+        RememberPlacement();
+        if (!elevated_ && placementDirty_ && normalPlacement_ &&
+            SaveWindowPlacement(*normalPlacement_) == ERROR_SUCCESS)
+            placementDirty_ = false;
+    }
+    void RestorePlacement() {
+        if (!normalPlacement_ || IsIconic(window_) || IsZoomed(window_)) return;
+        restoringPlacement_ = true;
+        RestoreWindowPlacement(window_, *normalPlacement_);
+        restoringPlacement_ = false;
+    }
     void ShowMainWindow() {
+        if (!IsWindowVisible(window_)) RestorePlacement();
         if (IsIconic(window_)) ShowWindow(window_, SW_RESTORE);
         else ShowWindow(window_, SW_SHOW);
         SetForegroundWindow(window_);
         SetFocus(choose_);
     }
     void HideMainWindow() {
+        PersistPlacement();
         // Stop repeated monitoring. Let an explicitly requested scan finish,
         // including a pending selection change, so its result cannot be
         // attributed to the wrong file when the resident is reopened.
@@ -875,7 +902,7 @@ class App {
                         (integrationError_ ? MB_ICONWARNING : MB_ICONINFORMATION));
             break;
         }
-        case kTrayExit: DestroyWindow(window_); break;
+        case kTrayExit: PersistPlacement(); DestroyWindow(window_); break;
         default: break;
         }
     }
@@ -938,6 +965,8 @@ public:
                                  workHeight > 0 ? std::min(initialHeight, workHeight) : initialHeight,
                                  nullptr, nullptr, instance_, this);
         if (!window_) return 2;
+        normalPlacement_ = LoadWindowPlacement();
+        RestorePlacement();
         if (resident_ && !elevated_) integrationError_ = EnsureExplorerMenu();
         if (!resident_ || !AddTrayIcon()) {
             ShowWindow(window_, show == SW_HIDE ? SW_SHOWNORMAL : show);
@@ -1266,7 +1295,9 @@ private:
             UpdateButtons();
             return 0;
         }
-        case WM_SIZE: Resize(); return 0;
+        case WM_MOVE: RememberPlacement(); return 0;
+        case WM_SIZE: Resize(); RememberPlacement(); return 0;
+        case WM_EXITSIZEMOVE: PersistPlacement(); return 0;
         case WM_DPICHANGED: {
             const auto* area = reinterpret_cast<RECT*>(l);
             SetWindowPos(h, nullptr, area->left, area->top, area->right - area->left,
@@ -1424,14 +1455,16 @@ private:
             return 0;
         }
         case WM_CLOSE:
+            if (settingsOpen_) return 0;
             if (resident_ && trayAdded_) { HideMainWindow(); return 0; }
+            PersistPlacement();
             InterlockedExchange(&stop_, 1);
             waiting_ = false;
             KillTimer(h, kWaitTimer);
             DestroyWindow(h);
             return 0;
         case WM_ENDSESSION:
-            if (w) DestroyWindow(h);
+            if (w) { PersistPlacement(); DestroyWindow(h); }
             return 0;
         case WM_DESTROY: {
             RemoveTrayIcon();

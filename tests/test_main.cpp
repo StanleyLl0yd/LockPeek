@@ -3,6 +3,7 @@
 #include "../src/scanner.h"
 #include "../src/version.h"
 #include "../src/settings.h"
+#include "../src/placement.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <array>
@@ -86,6 +87,45 @@ int HoldFile(const wchar_t* filename, const wchar_t* ready, const wchar_t* stop,
     return WaitForSingleObject(stopEvent.get(), 30000) == WAIT_OBJECT_0 ? 0 : 5;
 }
 void UnitTests() {
+    lockpeek::WindowPlacement saved{};
+    wcscpy_s(saved.monitor, L"\\\\.\\DISPLAY2");
+    saved.x = 100; saved.y = 40;
+    const RECT leftMonitor{-1920, -100, 0, 980};
+    auto fitted = lockpeek::FitPlacement(saved, leftMonitor, 96, true);
+    Check(fitted && fitted->left == -1820 && fitted->top == -60 &&
+          fitted->right == -920 && fitted->bottom == 500,
+          "placement restores relative offset on negative-coordinate monitor");
+    fitted = lockpeek::FitPlacement(saved, RECT{0, 0, 2560, 1440}, 144, true);
+    Check(fitted && fitted->left == 150 && fitted->top == 60 &&
+          fitted->right - fitted->left == 1350 && fitted->bottom - fitted->top == 840,
+          "placement scales logical dimensions at changed DPI");
+    fitted = lockpeek::FitPlacement(saved, RECT{0, 0, 800, 600}, 192, false);
+    Check(fitted && fitted->left == 0 && fitted->top == 0 &&
+          fitted->right == 800 && fitted->bottom == 600,
+          "removed monitor and tiny work area recover without off-screen bounds");
+    fitted = lockpeek::FitPlacement(saved, RECT{0, 0, 1920, 1080}, 96, false);
+    Check(fitted && fitted->left == 510 && fitted->top == 260,
+          "removed monitor centers restored window on fallback work area");
+    saved.x = -32768; saved.y = 32768; saved.width = 100; saved.height = 100;
+    fitted = lockpeek::FitPlacement(saved, RECT{0, 0, 1920, 1080}, 96, true);
+    Check(fitted && fitted->left == 0 && fitted->top == 600 &&
+          fitted->right == 740 && fitted->bottom == 1080,
+          "placement clamps extreme offsets and enforces minimum logical size");
+    Check(!lockpeek::FitPlacement(saved, RECT{10, 0, 0, 1}, 96, true) &&
+          !lockpeek::FitPlacement(saved, RECT{0, 0, 1920, 1080}, 0, true) &&
+          !lockpeek::FitPlacement(saved, RECT{0, 0, 1920, 1080}, 769, true),
+          "placement rejects invalid work area and DPI");
+    saved.version = 2;
+    Check(!lockpeek::ValidPlacement(saved), "placement rejects unknown schema");
+    saved.version = 1;
+    saved.width = INT32_MAX;
+    Check(!lockpeek::ValidPlacement(saved), "placement rejects unbounded dimensions");
+    saved.width = 900;
+    for (wchar_t& c : saved.monitor) c = L'x';
+    Check(!lockpeek::ValidPlacement(saved), "placement rejects unterminated monitor name");
+    saved.monitor[0] = 0;
+    Check(!lockpeek::ValidPlacement(saved), "placement rejects empty monitor name");
+
     using lockpeek::Preferences;
     using lockpeek::Language;
     using lockpeek::Theme;
