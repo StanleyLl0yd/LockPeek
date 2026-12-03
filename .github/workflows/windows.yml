@@ -46,8 +46,9 @@ jobs:
           $ErrorActionPreference='Stop'
           $VsWhere="${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           if (!(Test-Path $VsWhere)) { throw 'VS Installer vswhere.exe not found' }
-          $Root=(& $VsWhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          $Roots=@(& $VsWhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath )
           if ($LASTEXITCODE -ne 0) { throw "vswhere failed: $LASTEXITCODE" }
+          $Root=$Roots | Select-Object -First 1
           if (!$Root) { throw 'C++ Build Tools not installed' }
           $VcVars=Join-Path $Root 'VC\Auxiliary\Build\vcvars64.bat'
           $Toolchain=(cmd /d /s /c "call `"$VcVars`" >nul && cl 2>&1") -join "`n"

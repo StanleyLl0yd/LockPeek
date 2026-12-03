@@ -11,8 +11,9 @@ $Bytes=$File.Length
 $Hash=(Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
 $VsWhere="${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 if (!(Test-Path $VsWhere)) { throw 'vswhere is missing' }
-$Root=(& $VsWhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+$Roots=@(& $VsWhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath )
 if ($LASTEXITCODE -ne 0) { throw "vswhere failed: $LASTEXITCODE" }
+$Root=$Roots | Select-Object -First 1
 if (!$Root) { throw 'MSVC Build Tools not installed' }
 $VcVars=Join-Path $Root 'VC\Auxiliary\Build\vcvars64.bat'
 if (!(Test-Path $VcVars)) { throw 'Missing vcvars64.bat' }
