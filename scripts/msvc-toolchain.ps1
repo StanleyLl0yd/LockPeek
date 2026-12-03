@@ -20,7 +20,7 @@ function Get-MsvcToolchain {
 
 function Assert-CompilerBuildLog {
   param([string]$Log, [string]$Compiler, [string]$Standard)
-  $commands = [regex]::Matches($Log, '(?im)^[ \t]*(?:\d+>)?[ \t]*"?([A-Z]:\\[^"\r\n]*?\\cl\.exe)"?[ \t]+([^\r\n]+)$')
+  $commands = [regex]::Matches($Log, '(?im)^[ \t]*(?:\d+>)?[ \t]*"?([A-Z]:\\[^"\r\n]*?\\cl\.exe)"?[ \t]+([^\r\n]+)\r?$')
   if ($commands.Count -lt 2) { throw 'Missing actual compiler commands for application and tests' }
   foreach ($command in $commands) {
     if ($command.Groups[1].Value -ne $Compiler) {
