@@ -6,6 +6,10 @@ on:
       - src/version.h
       - .github/workflows/release.yml
   workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - docs/releases/**
 
 permissions: {}
 concurrency:
@@ -13,8 +17,52 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Validate release job permissions and Bash syntax without publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          ruby -ryaml -ropen3 <<'RUBY'
+          workflow = YAML.safe_load_file('.github/workflows/release.yml')
+          abort 'Workflow-wide permissions must be empty' unless workflow.fetch('permissions') == {}
+          jobs = workflow.fetch('jobs')
+          expected = {
+            'review' => {'contents' => 'read'},
+            'qualify' => {'contents' => 'read', 'actions' => 'read', 'pull-requests' => 'read'},
+            'publish' => {'contents' => 'write', 'actions' => 'read'}
+          }
+          abort 'Unexpected jobs' unless jobs.keys.sort == expected.keys.sort
+          expected.each do |name, permissions|
+            job = jobs.fetch(name)
+            abort "Unexpected permissions: #{name}" unless job.fetch('permissions') == permissions
+            next if name == 'review'
+            guard = job.fetch('if')
+            abort "Missing canonical branch/event guard: #{name}" unless
+              guard.include?("github.ref == 'refs/heads/main'") &&
+              guard.include?("github.event_name != 'pull_request'") &&
+              guard.include?("github.repository == 'StanleyLl0yd/LockPeek'")
+            job.fetch('steps').each do |step|
+              next unless step['run']
+              _, error, status = Open3.capture3('bash', '-n', stdin_data: step['run'])
+              abort error unless status.success?
+            end
+          end
+          abort 'Publication must depend on qualification' unless jobs.fetch('publish').fetch('needs') == 'qualify'
+          puts 'Release permission and Bash syntax review PASS (no publication)'
+          RUBY
+
   qualify:
-    if: github.repository == 'StanleyLl0yd/LockPeek' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.repository == 'StanleyLl0yd/LockPeek' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -69,6 +117,10 @@ jobs:
             jq -e --arg tag "$tag" '[.[][]|select(.tag_name==$tag)]|length==0' <<<"$releases" >/dev/null
           }
           absent
+          latest="$(gh api "repos/$repo/releases/latest" --jq .tag_name)"
+          [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$latest" != "$tag"
+          test "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" = "$tag"
           qualified_run() {
             local workflow="$1" source="$2" event="$3" job="$4" attempts="$5" run id jobs
             for ((i=1;i<=attempts;i++)); do
@@ -154,6 +206,7 @@ jobs:
 
   publish:
     needs: qualify
+    if: github.event_name != 'pull_request' && github.repository == 'StanleyLl0yd/LockPeek' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -191,12 +244,17 @@ jobs:
           jq -e --arg ref "refs/tags/$TAG" '[.[]|select(.ref==$ref)]|length==0' <<<"$tags" >/dev/null
           releases="$(gh api --paginate --slurp "repos/$repo/releases?per_page=100")"
           jq -e --arg tag "$TAG" '[.[][]|select(.tag_name==$tag)]|length==0' <<<"$releases" >/dev/null
+          latest="$(gh api "repos/$repo/releases/latest" --jq .tag_name)"
+          [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$latest" != "$TAG"
+          test "$(printf '%s\n' "$latest" "$TAG" | sort -V | tail -1)" = "$TAG"
           test "$(gh api "repos/$repo/branches/main" --jq .commit.sha)" = "$SOURCE"
           gh release create "$TAG" dist/LockPeek.exe "dist/$archive" dist/SHA256SUMS.txt \
             --repo "$repo" --target "$SOURCE" --title "LockPeek $TAG" --notes-file dist/notes.md --latest
           release="$(gh api "repos/$repo/releases/tags/$TAG")"
           jq -e --arg tag "$TAG" --arg sha "$SOURCE" --arg zip "$archive" '.tag_name==$tag and .target_commitish==$sha and .draft==false and .prerelease==false and ([.assets[].name]|sort)==(["LockPeek.exe",$zip,"SHA256SUMS.txt"]|sort)' <<<"$release" >/dev/null
-          test "$(gh api "repos/$repo/git/ref/tags/$TAG" --jq .object.sha)" = "$SOURCE"
+          tagref="$(gh api "repos/$repo/git/ref/tags/$TAG")"
+          jq -e --arg sha "$SOURCE" '.object.type=="commit" and .object.sha==$sha' <<<"$tagref" >/dev/null
           test "$(gh api "repos/$repo/releases/latest" --jq .tag_name)" = "$TAG"
           mkdir public-download
           for asset in LockPeek.exe "$archive" SHA256SUMS.txt; do
