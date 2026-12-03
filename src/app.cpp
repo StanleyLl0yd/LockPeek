@@ -115,6 +115,22 @@ class App {
     std::array<uint8_t, 16> waitFileId_{};
     bool english_ = true;
     uint64_t generation_ = 0;
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+    void (*regressionCheck_)(bool, const char*) = nullptr;
+    UINT_PTR regressionFailTimer_ = 0;
+    ULONGLONG regressionModalDeadline_ = 0;
+    bool regressionModalCompleted_ = false;
+    static constexpr UINT_PTR kRegressionModalTimer = 4;
+    static ScanResult RegressionScan(const std::wstring& path) {
+        if (path == L"fixture:allocation") throw std::bad_alloc{};
+        ScanResult result{};
+        result.targetIdentityAvailable = true;
+        result.targetVolume = path == L"fixture:B" ? 2 : 1;
+        result.targetFileId[0] = path == L"fixture:B" ? 2 : 1;
+        result.hits.push_back({GetCurrentProcessId(), 1, Match::FileId, L"fixture", {}});
+        return result;
+    }
+#endif
 
     const wchar_t* Text(const wchar_t* en, const wchar_t* ru) const { return english_ ? en : ru; }
     void SetFont(HWND control, HFONT font = nullptr) {
@@ -585,9 +601,12 @@ class App {
         if (!result_.hits.empty()) hadMatches_ = true;
         UpdateButtons();
     }
-    DWORD ArmCompletionTimer() {
+    DWORD ArmTimer(UINT_PTR id, UINT interval) {
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+        if (regressionFailTimer_ == id) return ERROR_NOT_ENOUGH_MEMORY;
+#endif
         SetLastError(ERROR_SUCCESS);
-        if (SetTimer(window_, kCompletionTimer, 200, nullptr)) return ERROR_SUCCESS;
+        if (SetTimer(window_, id, interval, nullptr)) return ERROR_SUCCESS;
         const DWORD error = GetLastError();
         return error ? error : ERROR_GEN_FAILURE;
     }
@@ -621,13 +640,17 @@ class App {
                    Text(L"Checking file handles. You can choose a different file.",
                         L"Проверяются файловые дескрипторы. Можно выбрать другой файл."), Tone::Active);
         UpdateButtons();
-        const DWORD timerError = ArmCompletionTimer();
+        const DWORD timerError = ArmTimer(kCompletionTimer, 200);
         if (timerError) { FailScanStart(timerError); return; }
         try {
             thread_ = std::thread([this, destination, path = selected_, currentGeneration]() {
                 uint32_t error = 0;
                 try {
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+                    auto scan = regressionCheck_ ? RegressionScan(path) : RunIsolatedScan(path, &stop_);
+#else
                     auto scan = RunIsolatedScan(path, &stop_);
+#endif
                     std::lock_guard<std::mutex> lock(resultMutex_);
                     pendingResult_.Publish(currentGeneration, std::move(scan));
                 } catch (const std::bad_alloc&) {
@@ -640,6 +663,9 @@ class App {
                     pendingResult_.PublishFailure(currentGeneration, error);
                 }
                 // A failed post does not lose the owned completion.
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+                if (regressionCheck_ && path == L"fixture:B") return;
+#endif
                 PostMessageW(destination, kResultMessage,
                              static_cast<WPARAM>(currentGeneration), 0);
             });
@@ -663,7 +689,7 @@ class App {
         ShowStatus(Text(L"Checking DELETE access…", L"Проверка DELETE-доступа…"),
                    Text(L"Explicit open only; no deletion or rename.", L"Только открытие; без удаления и переименования."), Tone::Active);
         UpdateButtons();
-        const DWORD timerError = ArmCompletionTimer();
+        const DWORD timerError = ArmTimer(kCompletionTimer, 200);
         if (timerError) {
             busy_ = probeBusy_ = false;
             deleteProbe_ = {DeleteProbeStatus::Unavailable, timerError};
@@ -771,6 +797,13 @@ class App {
             if (busy_) InterlockedExchange(&stop_, 1);
             ShowStatus(Text(L"Waiting stopped.", L"Ожидание остановлено."));
         } else if (!selected_.empty()) {
+            const DWORD timerError = ArmTimer(kWaitTimer, 2000);
+            if (timerError) {
+                ShowStatus(Text(L"Cannot start waiting", L"Не удалось начать ожидание"),
+                    Text(L"Windows error: ", L"Ошибка Windows: ") + std::to_wstring(timerError), Tone::Error);
+                UpdateButtons();
+                return;
+            }
             waiting_ = true;
             hadMatches_ = !result_.hits.empty();
             waitIdentityPinned_ = result_.targetIdentityAvailable;
@@ -778,7 +811,6 @@ class App {
                 waitVolume_ = result_.targetVolume;
                 waitFileId_ = result_.targetFileId;
             }
-            SetTimer(window_, kWaitTimer, 2000, nullptr);
             if (!busy_) Start();
         }
         UpdateButtons();
@@ -1169,7 +1201,102 @@ class App {
     }
 
 
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+    bool PumpRegressionCompletion() {
+        const auto deadline = GetTickCount64() + 5000;
+        while (busy_ && GetTickCount64() < deadline) {
+            MSG message{};
+            if (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                if (message.message == WM_QUIT) return false;
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            } else Sleep(10);
+        }
+        return !busy_;
+    }
+    struct RegressionDialogSearch { HWND owner; HWND dialog; };
+    static BOOL CALLBACK FindRegressionDialog(HWND dialog, LPARAM data) {
+        auto& search = *reinterpret_cast<RegressionDialogSearch*>(data);
+        if (GetWindow(dialog, GW_OWNER) != search.owner || !GetDlgItem(dialog, 311)) return TRUE;
+        search.dialog = dialog;
+        return FALSE;
+    }
+    static void CALLBACK RegressionModalTimer(HWND window, UINT, UINT_PTR id, DWORD) {
+        auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (!app) { KillTimer(window, id); return; }
+        const bool expired = GetTickCount64() >= app->regressionModalDeadline_;
+        if (app->busy_ && !expired) return;
+        RegressionDialogSearch search{window, nullptr};
+        EnumThreadWindows(GetCurrentThreadId(), FindRegressionDialog, reinterpret_cast<LPARAM>(&search));
+        if (!search.dialog) {
+            if (expired) { KillTimer(window, id); PostQuitMessage(1); }
+            return;
+        }
+        app->regressionModalCompleted_ = !app->busy_ && app->settingsOpen_ &&
+            !IsWindowEnabled(window) && app->result_.targetVolume == 2;
+        KillTimer(window, id);
+        SendMessageW(search.dialog, WM_CLOSE, 0, 0);
+    }
+    void RunRegressionChecks() {
+        auto check = regressionCheck_;
+        Select(L"fixture:A");
+        check(busy_ && thread_.joinable(), "UI fixture A starts an owned scan");
+        if (!thread_.joinable()) return;
+        thread_.join();
+        const auto oldGeneration = generation_;
+        Select(L"fixture:B");
+        check(pending_ && !result_.targetIdentityAvailable, "A to B selection clears previous evidence");
+        SendMessageW(window_, kResultMessage, static_cast<WPARAM>(oldGeneration), 0);
+        check(busy_ && !pending_ && generation_ != oldGeneration &&
+              !result_.targetIdentityAvailable && result_.hits.empty(),
+              "superseded A completion is discarded before starting B");
+        SendMessageW(window_, WM_COMMAND, MAKEWPARAM(kWait, BN_CLICKED), reinterpret_cast<LPARAM>(wait_));
+        check(waiting_ && !waitIdentityPinned_ && !hadMatches_, "wait during B scan cannot pin A identity");
+        if (thread_.joinable()) thread_.join();
+        check(PumpRegressionCompletion(), "native recovery timer drains B without a posted wakeup");
+        check(waiting_ && waitIdentityPinned_ && waitVolume_ == 2 && waitFileId_[0] == 2 &&
+              result_.targetVolume == 2 && ListView_GetItemCount(list_) == 1,
+              "only B evidence reaches waiting state and result list");
+        if (waiting_) ToggleWait();
+        if (busy_) return;
+
+        regressionFailTimer_ = kWaitTimer;
+        ToggleWait();
+        check(!waiting_ && !busy_ && !thread_.joinable(), "failed wait timer does not enter waiting state");
+        regressionFailTimer_ = kCompletionTimer;
+        Select(L"fixture:A");
+        check(!busy_ && !thread_.joinable() && result_.partial &&
+              result_.win32Error == ERROR_NOT_ENOUGH_MEMORY,
+              "failed recovery timer prevents scan launch and reports error");
+        regressionFailTimer_ = 0;
+
+        Select(L"fixture:allocation");
+        if (thread_.joinable()) thread_.join();
+        check(PumpRegressionCompletion() && result_.partial && result_.win32Error == ERROR_NOT_ENOUGH_MEMORY,
+              "worker allocation exception is delivered to native UI as failure");
+        if (busy_) return;
+
+        Select(L"fixture:B");
+        if (thread_.joinable()) thread_.join();
+        regressionModalDeadline_ = GetTickCount64() + 5000;
+        const auto timer = SetTimer(window_, kRegressionModalTimer, 50, RegressionModalTimer);
+        check(timer != 0, "modal regression watchdog armed");
+        if (timer) {
+            OpenSettings();
+            KillTimer(window_, kRegressionModalTimer);
+            check(regressionModalCompleted_ && !settingsOpen_ && IsWindowEnabled(window_),
+                  "real settings modal dispatches recovery timer and restores owner");
+        }
+    }
+#endif
+
 public:
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+    int RunRegression(void (*check)(bool, const char*)) {
+        regressionCheck_ = check;
+        return Run({}, SW_SHOWNORMAL, false);
+    }
+#endif
     explicit App(HINSTANCE instance) : instance_(instance) {
         preferences_ = LoadPreferences();
         english_ = PreferencesEnglish(preferences_);
@@ -1226,6 +1353,18 @@ public:
                                  workHeight > 0 ? std::min(initialHeight, workHeight) : initialHeight,
                                  nullptr, nullptr, instance_, this);
         if (!window_) return 2;
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+        if (regressionCheck_) {
+            ShowWindow(window_, SW_SHOWNORMAL);
+            UpdateWindow(window_);
+            RunRegressionChecks();
+            DestroyWindow(window_);
+            MSG quit{};
+            PeekMessageW(&quit, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE);
+            UnregisterClassW(wc.lpszClassName, instance_);
+            return 0;
+        }
+#endif
         normalPlacement_ = LoadWindowPlacement();
         RestorePlacement();
         if (resident_ && Ordinary()) integrationError_ = EnsureExplorerMenu();
@@ -1755,4 +1894,10 @@ int RunApplication(HINSTANCE instance, const std::wstring& initialFile, int show
     App app(instance);
     return app.Run(initialFile, show, resident);
 }
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+int RunUiCompletionRegression(HINSTANCE instance, void (*check)(bool, const char*)) {
+    App app(instance);
+    return app.RunRegression(check);
+}
+#endif
 } // namespace lockpeek

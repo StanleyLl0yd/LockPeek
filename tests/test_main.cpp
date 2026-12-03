@@ -7,6 +7,7 @@
 #include "../src/wait_observation.h"
 #include "../src/diagnostics.h"
 #include "../src/completion_slot.h"
+#include "../src/app.h"
 #include "../src/integration_lock.h"
 #include <windows.h>
 #include <commctrl.h>
@@ -1422,6 +1423,8 @@ void TrayLifecycleSmoke(const std::wstring& exe) {
 int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wstring(argv[1]) == L"--tray-lifecycle-smoke") {
         TrayLifecycleSmoke(argv[2]);
+        Check(lockpeek::RunUiCompletionRegression(GetModuleHandleW(nullptr), Check) == 0,
+              "native completion regression window created and cleaned up");
         std::printf("TRAY LIFECYCLE SMOKE FAILURES: %d\n", failures);
         return failures ? 10 : 0;
     }
