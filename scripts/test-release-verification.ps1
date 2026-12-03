@@ -26,6 +26,9 @@ $valid = "  `"$compiler`" /c /std:c++23 main.cpp`r`n2>  `"$compiler`" /c /std:c+
 Assert-CompilerBuildLog -Log $valid -Compiler $compiler -Standard 'c++23'
 foreach ($bad in @(
   ($valid -replace '14.52.37029','14.51.00000'),
+  ($valid -replace 'Hostx64','Hostx86'),
+  ($valid -replace 'test_main.cpp','main.cpp'),
+  ($valid -replace '(?<!test_)main.cpp','test_main.cpp'),
   ($valid -replace '/std:c\+\+23','/std:c++23preview'),
   ($valid -replace '/std:c\+\+23','/std:c++23 /std:c++20'),
   'compiler version banner only',
@@ -35,4 +38,4 @@ foreach ($bad in @(
   try { Assert-CompilerBuildLog -Log $bad -Compiler $compiler -Standard 'c++23' } catch { $rejected = $true }
   if (!$rejected) { throw 'Invalid compiler provenance fixture accepted' }
 }
-Write-Host 'Compiler provenance fixtures: 6/6 PASS'
+Write-Host 'Compiler provenance fixtures: 9/9 PASS'

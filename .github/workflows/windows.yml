@@ -69,7 +69,7 @@ jobs:
           New-Item -ItemType Directory -Force '.artifacts' | Out-Null
           $MSBuild=Join-Path $Root 'MSBuild\Current\Bin\MSBuild.exe'
           if (!(Test-Path $MSBuild)) { throw 'MSBuild.exe not found' }
-          cmd /d /s /c "call `"$VcVars`" >nul && `"$MSBuild`" LockPeek.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:UsePreviewCxx23=$Preview /p:VCToolsVersion=$($selected.ToolsetVersion) /v:normal" | Tee-Object -FilePath '.artifacts/msbuild.txt'
+          cmd /d /s /c "call `"$VcVars`" >nul && `"$MSBuild`" LockPeek.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:UsePreviewCxx23=$Preview /p:VCToolsVersion=$($selected.ToolsetVersion) /v:normal" | Tee-Object -FilePath '.artifacts/msbuild.txt'
           if ($LASTEXITCODE -ne 0) { throw 'MSBuild failed' }
       - name: Inspect PE, CRT imports, hardening and size
         shell: pwsh

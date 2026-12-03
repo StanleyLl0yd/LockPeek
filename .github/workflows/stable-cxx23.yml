@@ -73,7 +73,7 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           if (!(Test-Path -LiteralPath $env:LOCKPEEK_STABLE_MSBUILD)) { throw 'MSBuild missing' }
-          cmd /d /s /c "call `"$env:LOCKPEEK_STABLE_VCVARS`" >nul && `"$env:LOCKPEEK_STABLE_MSBUILD`" LockPeek.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:UsePreviewCxx23=false /p:VCToolsVersion=$env:LOCKPEEK_STABLE_TOOLSET /v:normal" | Tee-Object -FilePath '.artifacts/msbuild.txt'
+          cmd /d /s /c "call `"$env:LOCKPEEK_STABLE_VCVARS`" >nul && `"$env:LOCKPEEK_STABLE_MSBUILD`" LockPeek.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:UsePreviewCxx23=false /p:VCToolsVersion=$env:LOCKPEEK_STABLE_TOOLSET /v:normal" | Tee-Object -FilePath '.artifacts/msbuild.txt'
           if ($LASTEXITCODE -ne 0) { throw "Stable C++23 build failed: $LASTEXITCODE" }
       - name: Verify stable EXE, CRT, PE hardening and imports
         shell: pwsh

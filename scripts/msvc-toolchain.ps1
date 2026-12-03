@@ -22,6 +22,8 @@ function Assert-CompilerBuildLog {
   param([string]$Log, [string]$Compiler, [string]$Standard)
   $commands = [regex]::Matches($Log, '(?im)^[ \t]*(?:\d+>)?[ \t]*"?([A-Z]:\\[^"\r\n]*?\\cl\.exe)"?[ \t]+([^\r\n]+)\r?$')
   if ($commands.Count -lt 2) { throw 'Missing actual compiler commands for application and tests' }
+  $applicationSeen = $false
+  $testsSeen = $false
   foreach ($command in $commands) {
     if ($command.Groups[1].Value -ne $Compiler) {
       throw "Actual compiler differs from selected compiler: $($command.Groups[1].Value)"
@@ -30,6 +32,10 @@ function Assert-CompilerBuildLog {
     if ($modes.Count -ne 1 -or $modes[0].Groups[1].Value -ne $Standard) {
       throw "Actual compiler language mode differs from expected $Standard"
     }
+    $arguments = $command.Groups[2].Value
+    if ($arguments -match '(?i)(?:^|\s)"?(?:src\\)?main\.cpp"?(?=\s|$)') { $applicationSeen = $true }
+    if ($arguments -match '(?i)(?:^|\s)"?(?:tests\\)?test_main\.cpp"?(?=\s|$)') { $testsSeen = $true }
   }
+  if (!$applicationSeen -or !$testsSeen) { throw 'Missing compiler source evidence for application or tests' }
   Write-Host "Compiler evidence: $($commands.Count) actual commands using $Compiler /std:$Standard"
 }
