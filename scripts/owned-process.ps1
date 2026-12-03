@@ -44,6 +44,7 @@ public sealed class LockPeekOwnedProcess : IDisposable
     }
 
     public Process Process { get { return process; } }
+    public bool UsedForcedCleanup { get; private set; }
 
     private bool Running()
     {
@@ -90,6 +91,7 @@ public sealed class LockPeekOwnedProcess : IDisposable
                 if (Running()) throw new Win32Exception(error);
                 return;
             }
+            UsedForcedCleanup = true;
             if (WaitForSingleObject(handle, 5000) != WaitExited)
                 throw new InvalidOperationException("Owned test process did not exit");
         }
