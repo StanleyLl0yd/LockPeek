@@ -7,13 +7,13 @@ Status: 2026-12-03. Scope: a lightweight, portable native Windows diagnostic uti
 | M1 | 0.1.0–0.1.7 | Core scanner, privilege handling and performance: accepted on owner workload |
 | M2 | 0.1.8–0.1.11 | Native UI, tray, Explorer integration: core client acceptance passed; remaining client matrix in #2 |
 | M3 | 0.2.x | Development published through 0.2.3; client acceptance pending in #2 |
-| M4 | 0.3.x | A/B published through 0.3.1; 0.3.2 integrates M5 remediation for client testing; client acceptance pending; M4-C design only, production NO-GO (#22, #28, #32) |
+| M4 | 0.3.x | A/B published through 0.3.1; 0.3.3 integrates M5 remediation and client UI/report fixes; ordinary release publication pending; client acceptance pending; M4-C design only, production NO-GO (#22, #28, #32) |
 | M5 | 0.9.x | Static code/security passes and remediation integrated; runtime evidence and final acceptance pending (#31) |
 | M6 | 1.0.0 | Blocked on mandatory M4/M5 disposition and acceptance; license and signing decision pending |
 
 ## M3 — Everyday usability
 
-- [x] M3-A (0.2.0, published; client acceptance pending in #2): native settings dialog; language Auto/RU/EN; theme Auto/Light/Dark; optional current-user startup; Explorer integration controls. Preferences stored in a versioned per-user registry value, no elevated writes. Language takes effect on new processes; theme on the current window after saving. No implicit startup registration.
+- [x] M3-A (0.2.0, published; client acceptance pending in #2): native settings dialog; language Auto/RU/EN; theme Auto/Light/Dark; optional current-user startup; Explorer integration controls. Preferences stored in a versioned per-user registry value, no elevated writes. Since 0.3.3, language and theme preview immediately; Save persists and Cancel restores committed settings. No implicit startup registration.
 - [x] M3-B (0.2.1, published; client acceptance pending in #2, #19): persist normal window size and placement using DPI-aware bounds, recover safely if display configuration changes; no persistent selected-file history.
 - [x] M3-C (0.2.2, published; client acceptance pending in #2, #20): optional notification when explicitly requested waiting observes previous matching handles disappear. Preserve uncertainty and target identity; no notification suggesting guaranteed deletion safety; no implicit background monitoring.
 - [x] M3-D (0.2.3 published; client acceptance pending in #2, #21): concise About/help, integration and startup removal guidance, final client acceptance for M3. Keep the existing portable EXE and system-only dependencies.
@@ -31,7 +31,7 @@ Tracked in [#22](https://github.com/StanleyLl0yd/LockPeek/issues/22).
   - No automatic destructive actions or bulk closure/termination. Re-scan and report actual outcome, retaining uncertainty.
   - Dedicated negative tests, isolated disposable-process tests, security review and explicit client acceptance before publication.
 
-M3 remains unchanged. M4-C is a design-stage capability, not an implemented feature.
+M4-C remains a design-stage capability, not an implemented feature.
 
 ## M5 — Repository assurance and runtime verification (0.9.x)
 
@@ -41,7 +41,7 @@ Tracked in [#31](https://github.com/StanleyLl0yd/LockPeek/issues/31). Separate s
 - [x] Short hosted native/GUI regression, including measured kernel/GDI/USER counts.
 - [x] Independent published-asset byte re-download and verification for v0.3.1 (#36, run 47069057241); distinct from the newer M5 remediation tree.
 - [ ] Sustained resource, worker lifecycle and ordinary-token clean Windows 10/11 compatibility evidence on the qualified final candidate; see [test plan](docs/TESTING.md).
-- [ ] Final code and security acceptance (0/2 at this checkpoint), actual client QA and final milestone disposition. Owner authorized ordinary numeric v0.3.2 publication for iterative client testing despite the unresolved hosted sustained resource screening failure; publication does not close acceptance gates. Static coverage and hosted Windows Server results do not establish client compatibility or long-duration leak freedom. No external certification implied.
+- [ ] Final code and security acceptance (0/2 at this checkpoint), actual client QA and final milestone disposition. Owner authorized ordinary numeric releases for iterative client testing despite the unresolved hosted sustained resource screening failures; publication does not close acceptance gates. Static coverage and hosted Windows Server results do not establish client compatibility or long-duration leak freedom. No external certification implied.
 
 ## Gates
 
