@@ -1350,6 +1350,49 @@ void ProcessDetailsSmoke(HWND window, DWORD appPid) {
     Check(foundExpected, "process details identifies exact PID of own disposable test-file holder");
     if (foundExpected) DeleteProbeGuiSmoke(window);
 }
+struct GuiResources { DWORD handles = 0, gdi = 0, user = 0; };
+bool SampleGuiResources(const Child& child, HWND window, GuiResources& sample) {
+    DWORD pid = 0;
+    if (WaitForSingleObject(child.p, 0) != WAIT_TIMEOUT ||
+        !GetWindowThreadProcessId(window, &pid) || pid != child.pid ||
+        !GetProcessHandleCount(child.p, &sample.handles)) return false;
+    sample.gdi = GetGuiResources(child.p, GR_GDIOBJECTS);
+    sample.user = GetGuiResources(child.p, GR_USEROBJECTS);
+    return sample.handles && sample.gdi && sample.user;
+}
+void GuiResourceGrowthSmoke(HWND window, const Child& child) {
+    const HWND retry = GetDlgItem(window, 102);
+    const HWND list = GetDlgItem(window, 108);
+    const auto scan = [&]() {
+        DWORD pid = 0;
+        DWORD_PTR rows = 0;
+        return WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT &&
+            GetWindowThreadProcessId(window, &pid) && pid == child.pid &&
+            AwaitEnabled(retry) && ClickOwnedButton(window, 102) && AwaitEnabled(retry) &&
+            list && SendMessageTimeoutW(list, LVM_GETITEMCOUNT, 0, 0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &rows) && rows > 0;
+    };
+    GuiResources baseline{};
+    const bool warmed = scan() && scan() && SampleGuiResources(child, window, baseline);
+    Check(warmed, "owned GUI resource baseline after two warmup scans");
+    if (!warmed) return;
+    std::printf("RESOURCE baseline: handles=%lu GDI=%lu USER=%lu\n",
+        baseline.handles, baseline.gdi, baseline.user);
+    bool bounded = true;
+    for (unsigned i = 1; i <= 8; ++i) {
+        GuiResources sample{};
+        const bool ok = scan() && SampleGuiResources(child, window, sample);
+        Check(ok, "owned GUI repeated scan completes with resource sample");
+        if (!ok) return;
+        std::printf("RESOURCE scan %u: handles=%lu GDI=%lu USER=%lu\n",
+            i, sample.handles, sample.gdi, sample.user);
+        bounded = bounded &&
+            static_cast<unsigned long long>(sample.handles) <= baseline.handles + 2ULL &&
+            static_cast<unsigned long long>(sample.gdi) <= baseline.gdi + 2ULL &&
+            static_cast<unsigned long long>(sample.user) <= baseline.user + 2ULL;
+    }
+    Check(bounded, "owned GUI kernel/GDI/USER resource growth stays within two objects");
+}
 void TrayLifecycleSmoke(const std::wstring& exe) {
     Child tray;
     if (!LaunchApp(exe, L"", tray)) { Check(false, "start no-argument tray application"); return; }
@@ -1428,7 +1471,10 @@ void TrayLifecycleSmoke(const std::wstring& exe) {
             }
             Check(selected,
                   "Explorer file path selected exactly, including Cyrillic and spaces");
-            if (selected && holder.good()) ProcessDetailsSmoke(window, file.pid);
+            if (selected && holder.good()) {
+                ProcessDetailsSmoke(window, file.pid);
+                GuiResourceGrowthSmoke(window, file);
+            }
             StopOwnedApp(file, window, WM_CLOSE);
         } else Check(false, "launch Explorer file invocation");
     }
