@@ -17,6 +17,7 @@
 #endif
 #include <psapi.h>
 #include <tlhelp32.h>
+#include <processsnapshot.h>
 #include <thread>
 #include <array>
 #include <cstddef>
@@ -1465,6 +1466,42 @@ void PrintGuiSoakSample(const char* label, unsigned scans, ULONGLONG elapsed, co
         static_cast<unsigned long long>(sample.cpuTicks));
     std::fflush(stdout);
 }
+bool ReportOwnedGuiHandleTypes(HWND window, const Child& child, const char* label, unsigned scans) {
+    if (!OwnsLiveGui(child, window)) return false;
+    HPSS snapshot = nullptr;
+    const auto flags = static_cast<PSS_CAPTURE_FLAGS>(
+        PSS_CAPTURE_HANDLES | PSS_CAPTURE_HANDLE_TYPE_SPECIFIC_INFORMATION);
+    DWORD error = PssCaptureSnapshot(child.p, flags, 0, &snapshot);
+    if (error != ERROR_SUCCESS) {
+        std::printf("SOAK handle-types unavailable stage=%s scans=%u capture_error=%lu\n", label, scans, error);
+        return false;
+    }
+    HPSSWALK marker = nullptr;
+    std::array<size_t, 7> counts{};
+    error = PssWalkMarkerCreate(nullptr, &marker);
+    if (error == ERROR_SUCCESS) {
+        for (;;) {
+            PSS_HANDLE_ENTRY entry{};
+            error = PssWalkSnapshot(snapshot, PSS_WALK_HANDLES, marker, &entry, sizeof(entry));
+            if (error != ERROR_SUCCESS) break;
+            const size_t type = (entry.Flags & PSS_HANDLE_HAVE_TYPE) ?
+                static_cast<size_t>(entry.ObjectType) : 0;
+            ++counts[type < counts.size() ? type : 0];
+        }
+        const DWORD markerError = PssWalkMarkerFree(marker);
+        if (error == ERROR_NO_MORE_ITEMS) error = markerError;
+    }
+    const DWORD freeError = PssFreeSnapshot(GetCurrentProcess(), snapshot);
+    if (error != ERROR_SUCCESS || freeError != ERROR_SUCCESS || !OwnsLiveGui(child, window)) {
+        std::printf("SOAK handle-types unavailable stage=%s scans=%u walk_error=%lu free_error=%lu\n",
+            label, scans, error, freeError);
+        return false;
+    }
+    std::printf("SOAK handle-types stage=%s scans=%u unknown=%zu process=%zu thread=%zu mutex=%zu event=%zu section=%zu semaphore=%zu\n",
+        label, scans, counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6]);
+    std::fflush(stdout);
+    return counts[1] || counts[2] || counts[3] || counts[4] || counts[5] || counts[6];
+}
 bool SoakWithinBounds(const GuiSoakSample& baseline, const GuiSoakSample& sample) {
     return sample.gui.handles <= baseline.gui.handles + 2ULL &&
         sample.gui.gdi <= baseline.gui.gdi + 2ULL &&
@@ -1552,6 +1589,7 @@ void GuiResourceSoak(HWND window, const Child& child, ResourceSoak mode) {
     Check(warmed, "resource soak warmed baseline and no direct child entries");
     if (!warmed) return;
     PrintGuiSoakSample("baseline", 0, 0, baseline);
+    Check(ReportOwnedGuiHandleTypes(window, child, "baseline", 0), "resource soak baseline owned handle-type diagnostics");
     const ULONGLONG start = GetTickCount64();
     ULONGLONG lastSample = start;
     unsigned scans = 0;
@@ -1580,7 +1618,24 @@ void GuiResourceSoak(HWND window, const Child& child, ResourceSoak mode) {
             PrintGuiSoakSample("sample", scans, lastSample - start, sample);
             const bool bounded = SoakWithinBounds(baseline, sample);
             Check(bounded, "resource soak handles/GDI/USER/threads/private bytes within screening limits");
-            if (!bounded) return;
+            Check(ReportOwnedGuiHandleTypes(window, child, "sample", scans),
+                  "resource soak sample owned handle-type diagnostics");
+            if (!bounded) {
+                if (full) {
+                    for (DWORD delay : {10000UL, 50000UL}) {
+                        Sleep(delay);
+                        GuiSoakSample followup{};
+                        if (!SampleGuiSoak(window, child, followup)) {
+                            std::puts("SOAK failure follow-up sample unavailable");
+                            break;
+                        }
+                        PrintGuiSoakSample("failure-followup", scans, GetTickCount64() - start, followup);
+                        Check(ReportOwnedGuiHandleTypes(window, child, "failure-followup", scans),
+                              "resource soak follow-up owned handle-type diagnostics");
+                    }
+                }
+                return;
+            }
             lastPrivate[samples % lastPrivate.size()] = sample.privateBytes;
             ++samples;
         }
