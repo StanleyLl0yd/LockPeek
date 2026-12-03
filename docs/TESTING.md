@@ -144,6 +144,8 @@ The existing owned-file GUI fixture performs two warmup scans followed by eight 
 
 ## M5 sustained resource and client acceptance protocol
 
+The owner-authorized v0.3.2 ordinary release is intended for iterative client testing. The initial sustained hosted run 47071984042 failed its kernel-handle growth screen (186 to 189, allowed maximum 188, after 170 scans / 375688 ms). The cause is not established; neither release publication nor the short smoke closes the sustained or client acceptance gates. Record new observations in #31 and client evidence in #2.
+
 This protocol defines proposed engineering acceptance limits for the outstanding runtime gate in #31; no result is implied. Use a disposable local desktop VM and account on each clean Windows 10 x64 and Windows 11 x64 image. Record the OS build, CPU architecture, token mode, clean-image provenance and source commit/tree, workflow run, artifact identity and EXE SHA-256. Test the final M5 candidate separately from published 0.3.1; do not combine evidence from different executable hashes. CI artifacts expire; retain a verified copy or obtain a newly qualified build, and document its actual hash. Do not treat a rebuilt binary as byte-identical without checking it.
 
 1. Run `scripts/qa-client.ps1` from the exact candidate source under ordinary Windows PowerShell 5.1 with the expected EXE SHA-256 and a unique report directory. Preserve the preflight JSON. This establishes only startup, basic idle footprint and client/token evidence, not a clean-image proof. Complete the manual compatibility cases below separately.
