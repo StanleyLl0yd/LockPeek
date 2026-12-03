@@ -1414,7 +1414,7 @@ class App {
               SendMessageW(theme, CB_GETCURSEL, 0, 0) == static_cast<LRESULT>(Theme::Dark),
               "native Settings Russian selection preserves chosen theme and retained status");
         check(notifications &&
-              IsDlgButtonChecked(search.dialog, 322) == (committedNotifications ? BST_UNCHECKED : BST_CHECKED) &&
+              IsDlgButtonChecked(search.dialog, 322) == static_cast<UINT>(committedNotifications ? BST_UNCHECKED : BST_CHECKED) &&
               app->preferences_.waitNotifications == committedNotifications,
               "appearance preview preserves unsaved checkbox without changing committed notification behavior");
         check(select(theme, static_cast<int>(Theme::Light)) && !app->dark_,
