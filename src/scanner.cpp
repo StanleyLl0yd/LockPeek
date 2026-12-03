@@ -326,7 +326,12 @@ bool ValidWire(const WireResult& w) noexcept {
         }
     }
     for (uint32_t i = 0; i < w.count; ++i) {
-        if (!w.hits[i].pid || (w.hits[i].match != 1 && w.hits[i].match != 2)) return false;
+        const auto& hit = w.hits[i];
+        if (!hit.pid || (hit.match != 1 && hit.match != 2)) return false;
+        if ((hit.match == static_cast<uint32_t>(Match::FileId)) != ((w.flags & 4u) != 0)) return false;
+        for (uint32_t j = 0; j < i; ++j) {
+            if (w.hits[j].pid == hit.pid && w.hits[j].creation == hit.creation) return false;
+        }
     }
     return true;
 }
@@ -1048,7 +1053,7 @@ void PopulateProcessNames(ScanResult& result) {
 namespace {
 template<class Wire>
 ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG* cancel, Wire& wire,
-                              DWORD deadlineMs, bool exactReply) {
+                              DWORD deadlineMs) {
     ScanResult result{};
     if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
         result.canceled = true;
@@ -1142,13 +1147,16 @@ ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG
     if (!GetExitCodeProcess(process.get(), &code) || code != 0) {
         result.win32Error = ERROR_GEN_FAILURE; result.partial = true; return result;
     }
-    if (exactReply && cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
+    if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
         result.canceled = true; result.partial = true; return result;
     }
     DWORD available = 0;
-    if ((exactReply && (!PeekNamedPipe(read.get(), nullptr, 0, nullptr, &available, nullptr) ||
-                        available != sizeof(wire))) || !ReadAll(read.get(), &wire, sizeof(wire))) {
+    if (!PeekNamedPipe(read.get(), nullptr, 0, nullptr, &available, nullptr) ||
+        available != sizeof(wire) || !ReadAll(read.get(), &wire, sizeof(wire))) {
         result.win32Error = ERROR_INVALID_DATA; result.partial = true;
+    }
+    if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
+        result.canceled = true; result.partial = true;
     }
     return result;
 }
@@ -1161,7 +1169,7 @@ DeleteProbeResult RunIsolatedDeleteProbe(const std::wstring& filename, const Tar
     WireDeleteProbe wire{};
     const auto transport = RunWorkerTransport(L" --delete-probe-worker " + QuoteArgument(filename) +
                                                L" " + EncodeIdentity(expected), cancel, wire,
-                                               kDeleteProbeDeadlineMs, true);
+                                               kDeleteProbeDeadlineMs);
     if (transport.canceled) return {DeleteProbeStatus::Canceled, ERROR_CANCELLED};
     if (transport.timeout) return {DeleteProbeStatus::TimedOut, ERROR_TIMEOUT};
     if (transport.win32Error) return {DeleteProbeStatus::Unavailable, transport.win32Error};
@@ -1172,7 +1180,7 @@ DeleteProbeResult RunIsolatedDeleteProbe(const std::wstring& filename, const Tar
 ScanResult RunIsolatedScan(const std::wstring& filename, const volatile LONG* cancel) {
     WireResult wire{};
     auto result = RunWorkerTransport(L" --scan-worker " + QuoteArgument(filename), cancel, wire,
-                                     kScanDeadlineMs, false);
+                                     kScanDeadlineMs);
     if (result.canceled || result.timeout || result.win32Error) return result;
     if (!ValidWire(wire)) {
         result.win32Error = ERROR_INVALID_DATA; result.partial = true; return result;

@@ -412,12 +412,22 @@ void UnitTests() {
     wire.hits[0] = {120, 5, 0};
     Check(!ValidWire(wire), "reject invalid matching method");
     wire.hits[0].match = 1;
+    Check(!ValidWire(wire), "reject File ID match without target identity");
+    wire.flags = 4;
     Check(ValidWire(wire), "accept valid evidence");
     wire.hits[0].pid = 0;
     Check(!ValidWire(wire), "reject impossible zero PID");
     wire.hits[0].pid = 120;
     wire.hits[0].match = 2;
+    Check(!ValidWire(wire), "reject path match with target identity");
+    wire.flags = 0;
     Check(ValidWire(wire), "accept heuristic path evidence");
+    wire.count = 2;
+    wire.hits[1] = wire.hits[0];
+    Check(!ValidWire(wire), "reject duplicate recorded process identity");
+    ++wire.hits[1].creation;
+    Check(ValidWire(wire), "retain distinct recorded identities with the same PID");
+    wire.count = 1;
     wire.flags = 0x80000000;
     Check(!ValidWire(wire), "reject undocumented flags");
     wire.flags = 8; // Timeout without partial is an invalid IPC claim.
@@ -429,6 +439,7 @@ void UnitTests() {
     timeoutOriginal.timeout = true;
     timeoutOriginal.targetIdentityAvailable = true;
     wire.flags = EncodeScanFlags(timeoutOriginal);
+    wire.hits[0].match = 1;
     ScanResult timeoutRestored{};
     DecodeScanFlags(timeoutRestored, wire.flags);
     Check(ValidWire(wire) && timeoutRestored.timeout && timeoutRestored.partial &&
@@ -697,6 +708,37 @@ bool ReadFixtureSecurity(const std::wstring& path, std::wstring& sddl) {
     return true;
 }
 
+void ScanWireFaultTests(const std::wstring& path) {
+    using namespace lockpeek;
+    constexpr wchar_t fault[] = L"LOCKPEEK_TEST_SCAN_FAULT";
+    for (const auto* mode : {L"valid", L"short", L"oversized"}) {
+        if (!SetEnvironmentVariableW(fault, mode)) {
+            Check(false, "set scan wire fixture mode");
+            break;
+        }
+        const auto result = RunIsolatedScan(path, nullptr);
+        if (std::wstring_view(mode) == L"valid") {
+            Check(!result.win32Error && !result.partial && result.hits.empty(),
+                  "accept exact scan wire frame");
+        } else {
+            Check(result.win32Error == ERROR_INVALID_DATA && result.partial && result.hits.empty(),
+                  "reject non-exact scan wire frame");
+        }
+    }
+    if (SetEnvironmentVariableW(fault, L"hang")) {
+        volatile LONG canceled = 0;
+        std::thread cancel([&] { Sleep(500); InterlockedExchange(&canceled, 1); });
+        const auto stopped = RunIsolatedScan(path, &canceled);
+        cancel.join();
+        Check(stopped.canceled && stopped.partial && stopped.hits.empty(),
+              "cancel active scan worker without publishing evidence");
+        const auto timeout = RunIsolatedScan(path, nullptr);
+        Check(timeout.timeout && timeout.partial && timeout.hits.empty(),
+              "watchdog bounds hung scan worker");
+    } else Check(false, "set hung scan worker fixture");
+    Check(SetEnvironmentVariableW(fault, nullptr) != FALSE, "clear scan wire fixture mode");
+}
+
 void IntegrationTests() {
     wchar_t directory[MAX_PATH + 1]{};
     if (!GetTempPathW(MAX_PATH, directory)) { Check(false, "get temporary directory"); return; }
@@ -883,6 +925,7 @@ void IntegrationTests() {
           lockpeek::DeleteProbeStatus::Unsupported, "refuse directory target");
     DeleteDeniedFixture(path);
     DeleteProbeFaultTests(path, expected);
+    ScanWireFaultTests(path);
     if (hasHardlink) Check(DeleteFileW(alias.c_str()) != FALSE, "clean up test hard link");
     Check(DeleteFileW(path.c_str()) != FALSE, "clean up temporary test file");
     Check(lockpeek::RunIsolatedDeleteProbe(path, {cleared.targetVolume, cleared.targetFileId}, nullptr).status ==
@@ -1394,13 +1437,34 @@ int wmain(int argc, wchar_t** argv) {
         }
         return lockpeek::RunDeleteProbeWorker(argv[2], argv[3]);
     }
-    if (argc == 3 && std::wstring(argv[1]) == L"--scan-worker")
+    if (argc == 3 && std::wstring(argv[1]) == L"--scan-worker") {
+        wchar_t fault[32]{};
+        const DWORD length = GetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", fault,
+                                                     static_cast<DWORD>(std::size(fault)));
+        if (length && length < std::size(fault)) {
+            const std::wstring_view mode(fault);
+            if (mode == L"hang") { Sleep(60000); return 5; }
+            if (mode == L"valid" || mode == L"short" || mode == L"oversized") {
+                lockpeek::WireResult wire{};
+                wire.size = sizeof(wire);
+                std::array<std::byte, sizeof(wire) + 1> bytes{};
+                std::memcpy(bytes.data(), &wire, sizeof(wire));
+                DWORD size = static_cast<DWORD>(sizeof(wire));
+                if (mode == L"oversized") ++size;
+                if (mode == L"short") --size;
+                DWORD written = 0;
+                return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), bytes.data(), size, &written, nullptr) &&
+                       written == size ? 0 : 6;
+            }
+        }
         return lockpeek::RunScanWorker(argv[2]);
+    }
     if ((argc == 5 || argc == 6) && std::wstring(argv[1]) == L"--hold") {
         if (argc == 6 && std::wstring(argv[5]) != L"--allow-delete") return 2;
         return HoldFile(argv[2], argv[3], argv[4], argc == 6);
     }
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_DELETE_PROBE_FAULT", nullptr);
+    SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);
     UnitTests();
     IntegrationTests();
     std::printf("TOTAL FAILURES: %d\n", failures);
