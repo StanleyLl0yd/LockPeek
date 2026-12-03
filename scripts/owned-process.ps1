@@ -23,7 +23,7 @@ public sealed class LockPeekOwnedProcess : IDisposable
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
-    [DllImport("user32.dll", SetLastError = true)]
+    [DllImport("user32.dll", EntryPoint = "PostMessageW", ExactSpelling = true, SetLastError = true)]
     private static extern bool PostMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
 
     private LockPeekOwnedProcess(Process started)
@@ -37,7 +37,7 @@ public sealed class LockPeekOwnedProcess : IDisposable
     public static LockPeekOwnedProcess Start(string exe)
     {
         var info = new ProcessStartInfo(exe, "--show") { UseShellExecute = false };
-        var started = Process.Start(info);
+        var started = System.Diagnostics.Process.Start(info);
         if (started == null) throw new InvalidOperationException("No owned process started");
         try { return new LockPeekOwnedProcess(started); }
         catch { started.Dispose(); throw; }

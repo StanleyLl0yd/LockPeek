@@ -1,6 +1,8 @@
 param(
   [Parameter(Mandatory=$true)][string]$Exe,
   [Parameter(Mandatory=$true)][string]$ReportDirectory,
+  [Parameter(Mandatory=$true)][string]$VcVars,
+  [Parameter(Mandatory=$true)][string]$BuildLog,
   [switch]$AllowProvisionalToolchain
 )
 $ErrorActionPreference='Stop'
@@ -9,20 +11,14 @@ if (!(Test-Path -LiteralPath $Exe)) { throw "Missing EXE: $Exe" }
 $File=Get-Item -LiteralPath $Exe
 $Bytes=$File.Length
 $Hash=(Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
-$VsWhere="${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-if (!(Test-Path $VsWhere)) { throw 'vswhere is missing' }
-$Roots=@(& $VsWhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath )
-if ($LASTEXITCODE -ne 0) { throw "vswhere failed: $LASTEXITCODE" }
-$Root=$Roots | Select-Object -First 1
-if (!$Root) { throw 'MSVC Build Tools not installed' }
-$VcVars=Join-Path $Root 'VC\Auxiliary\Build\vcvars64.bat'
-if (!(Test-Path $VcVars)) { throw 'Missing vcvars64.bat' }
-$Toolchain=cmd /d /s /c "call `"$VcVars`" >nul && cl 2>&1" 2>&1 | Out-String
-if ($Toolchain -notmatch 'Version 19\.(\d+)') { throw "Unable to identify cl.exe: $Toolchain" }
-$Minor=[int]$Matches[1]
+. (Join-Path $PSScriptRoot 'msvc-toolchain.ps1')
+$Selected=Get-MsvcToolchain -VcVars $VcVars
+$Minor=$Selected.Minor
 $Provisional=$Minor -eq 51 -and $AllowProvisionalToolchain
 if ($Minor -lt 52 -and !$Provisional) { throw "Stable MSVC 14.52+ is required for release, got 19.$Minor" }
 if ($Provisional) { Write-Warning 'PROVISIONAL: compiler uses C++23 preview; this is not a release-qualified build.' }
+$Standard=if ($Provisional) { 'c++23preview' } else { 'c++23' }
+Assert-CompilerBuildLog -Log (Get-Content -LiteralPath $BuildLog -Raw) -Compiler $Selected.Path -Standard $Standard
 $Dependencies=(cmd /d /s /c "call `"$VcVars`" >nul && dumpbin /dependents `"$Exe`"") -join "`n"
 if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed: $LASTEXITCODE" }
 $Headers=(cmd /d /s /c "call `"$VcVars`" >nul && dumpbin /headers `"$Exe`"") -join "`n"
@@ -54,12 +50,14 @@ try {
   Write-Host $LoadConfig
   throw
 }
-$CompilerLine=([regex]::Match($Toolchain,'Version 19\.\d+[^\r\n]*')).Value
+$CompilerLine=$Selected.VersionLine
 $Metadata=@(
   'LockPeek.exe',
   "Size: $Bytes bytes",
   'Architecture: x64',
   "Compiler: $CompilerLine",
+  "Compiler path: $($Selected.Path)",
+  "MSVC toolset: $($Selected.ToolsetVersion)",
   ($(if ($Provisional) { 'Language: C++23 preview (/std:c++23preview), NOT RELEASE-QUALIFIED' } else { 'Language: C++23 (/std:c++23)' })),
   'CRT: static (/MT; dynamically imported VC++ CRT blocked)',
   "SHA256: $Hash"

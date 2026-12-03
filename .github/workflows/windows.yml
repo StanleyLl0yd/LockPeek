@@ -51,10 +51,10 @@ jobs:
           $Root=$Roots | Select-Object -First 1
           if (!$Root) { throw 'C++ Build Tools not installed' }
           $VcVars=Join-Path $Root 'VC\Auxiliary\Build\vcvars64.bat'
-          $Toolchain=(cmd /d /s /c "call `"$VcVars`" >nul && cl 2>&1") -join "`n"
-          Write-Host $Toolchain
-          if ($Toolchain -notmatch 'Version 19\.(\d+)') { throw 'Could not identify MSVC' }
-          $minor=[int]$Matches[1]
+          . ./scripts/msvc-toolchain.ps1
+          $selected=Get-MsvcToolchain -VcVars $VcVars
+          $minor=$selected.Minor
+          Write-Host $selected.VersionLine
           if ($minor -ge 52) {
             $Preview='false'
             Write-Host 'Stable C++23 target selected: /std:c++23'
@@ -65,14 +65,16 @@ jobs:
             throw 'MSVC 14.51+ is required for provisional C++23 testing, 14.52+ for final release.'
           }
           "LOCKPEEK_PREVIEW=$Preview" >> $env:GITHUB_ENV
+          "LOCKPEEK_VCVARS=$VcVars" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force '.artifacts' | Out-Null
           $MSBuild=Join-Path $Root 'MSBuild\Current\Bin\MSBuild.exe'
           if (!(Test-Path $MSBuild)) { throw 'MSBuild.exe not found' }
-          cmd /d /s /c "call `"$VcVars`" >nul && `"$MSBuild`" LockPeek.sln /m /t:Build /p:Configuration=Release /p:Platform=x64 /p:UsePreviewCxx23=$Preview /v:minimal"
+          cmd /d /s /c "call `"$VcVars`" >nul && `"$MSBuild`" LockPeek.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:UsePreviewCxx23=$Preview /p:VCToolsVersion=$($selected.ToolsetVersion) /v:normal" | Tee-Object -FilePath '.artifacts/msbuild.txt'
           if ($LASTEXITCODE -ne 0) { throw 'MSBuild failed' }
       - name: Inspect PE, CRT imports, hardening and size
         shell: pwsh
         run: |
-          ./scripts/verify-release.ps1 -Exe (Resolve-Path './x64/Release/LockPeek.exe').Path -ReportDirectory '.artifacts' -AllowProvisionalToolchain:($env:LOCKPEEK_PREVIEW -eq 'true')
+          ./scripts/verify-release.ps1 -Exe (Resolve-Path './x64/Release/LockPeek.exe').Path -ReportDirectory '.artifacts' -VcVars $env:LOCKPEEK_VCVARS -BuildLog '.artifacts/msbuild.txt' -AllowProvisionalToolchain:($env:LOCKPEEK_PREVIEW -eq 'true')
       - name: Unit and integration tests (native handle enumeration)
         shell: pwsh
         run: |

@@ -19,3 +19,20 @@ foreach ($case in @(
   if (!$rejected) { throw "Invalid CFG fixture accepted: $($case | ConvertTo-Json -Compress)" }
 }
 Write-Host 'CFG evidence fixtures: 10/10 PASS'
+
+. (Join-Path $PSScriptRoot 'msvc-toolchain.ps1')
+$compiler = 'C:\Program Files\VS\VC\Tools\MSVC\14.52.37029\bin\Hostx64\x64\cl.exe'
+$valid = "  `"$compiler`" /c /std:c++23 main.cpp`r`n2>  `"$compiler`" /c /std:c++23 test_main.cpp"
+Assert-CompilerBuildLog -Log $valid -Compiler $compiler -Standard 'c++23'
+foreach ($bad in @(
+  ($valid -replace '14.52.37029','14.51.00000'),
+  ($valid -replace '/std:c\+\+23','/std:c++23preview'),
+  ($valid -replace '/std:c\+\+23','/std:c++23 /std:c++20'),
+  'compiler version banner only',
+  "  `"$compiler`" /c /std:c++23 main.cpp"
+)) {
+  $rejected = $false
+  try { Assert-CompilerBuildLog -Log $bad -Compiler $compiler -Standard 'c++23' } catch { $rejected = $true }
+  if (!$rejected) { throw 'Invalid compiler provenance fixture accepted' }
+}
+Write-Host 'Compiler provenance fixtures: 6/6 PASS'

@@ -58,28 +58,27 @@ jobs:
           }
           $root = $stable.installationPath
           $vcvars = Join-Path $root 'VC\Auxiliary\Build\vcvars64.bat'
-          $toolchain = (cmd /d /s /c "call `"$vcvars`" >nul && cl 2>&1") -join "`n"
-          Write-Host $toolchain
-          if ($toolchain -notmatch 'Version 19\.(\d+)') { throw 'Cannot detect MSVC cl.exe' }
-          if ([int]$Matches[1] -lt 52) {
-            throw "Stable MSVC 19.52+ required; got 19.$($Matches[1])"
-          }
+          . ./scripts/msvc-toolchain.ps1
+          $selected=Get-MsvcToolchain -VcVars $vcvars
+          if ($selected.Minor -lt 52) { throw 'Stable MSVC 19.52+ required' }
+          Write-Host $selected.VersionLine
+          "LOCKPEEK_STABLE_TOOLSET=$($selected.ToolsetVersion)" >> $env:GITHUB_ENV
           "LOCKPEEK_STABLE_VCVARS=$vcvars" >> $env:GITHUB_ENV
           "LOCKPEEK_STABLE_MSBUILD=$(Join-Path $root 'MSBuild\Current\Bin\MSBuild.exe')" >> $env:GITHUB_ENV
           New-Item -ItemType Directory -Force '.artifacts' | Out-Null
-          @("VS Stable: $($stable.installationVersion)", $toolchain, "PR SHA: $((git rev-parse HEAD).Trim())") |
+          @("VS Stable: $($stable.installationVersion)", $selected.VersionLine, $selected.Path, "PR SHA: $((git rev-parse HEAD).Trim())") |
             Out-File -Encoding utf8 '.artifacts/stable-toolchain.txt'
       - name: Build with stable /std:c++23 (no preview mode)
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
           if (!(Test-Path -LiteralPath $env:LOCKPEEK_STABLE_MSBUILD)) { throw 'MSBuild missing' }
-          cmd /d /s /c "call `"$env:LOCKPEEK_STABLE_VCVARS`" >nul && `"$env:LOCKPEEK_STABLE_MSBUILD`" LockPeek.sln /m /t:Build /p:Configuration=Release /p:Platform=x64 /p:UsePreviewCxx23=false /v:minimal"
+          cmd /d /s /c "call `"$env:LOCKPEEK_STABLE_VCVARS`" >nul && `"$env:LOCKPEEK_STABLE_MSBUILD`" LockPeek.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:UsePreviewCxx23=false /p:VCToolsVersion=$env:LOCKPEEK_STABLE_TOOLSET /v:normal" | Tee-Object -FilePath '.artifacts/msbuild.txt'
           if ($LASTEXITCODE -ne 0) { throw "Stable C++23 build failed: $LASTEXITCODE" }
       - name: Verify stable EXE, CRT, PE hardening and imports
         shell: pwsh
         run: |
-          ./scripts/verify-release.ps1 -Exe (Resolve-Path './x64/Release/LockPeek.exe').Path -ReportDirectory '.artifacts'
+          ./scripts/verify-release.ps1 -Exe (Resolve-Path './x64/Release/LockPeek.exe').Path -ReportDirectory '.artifacts' -VcVars $env:LOCKPEEK_STABLE_VCVARS -BuildLog '.artifacts/msbuild.txt'
       - name: Run all native unit and integration tests
         shell: pwsh
         run: |
