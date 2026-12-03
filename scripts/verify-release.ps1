@@ -47,7 +47,13 @@ foreach ($flag in @('Dynamic base','NX compatible','High Entropy Virtual Address
 }
 if ($Headers -notmatch 'machine \(x64\)') { throw 'PE architecture is not x64' }
 . (Join-Path $PSScriptRoot 'pe-hardening.ps1')
-Assert-CfgEvidence -Headers $Headers -LoadConfig $LoadConfig
+try {
+  Assert-CfgEvidence -Headers $Headers -LoadConfig $LoadConfig
+} catch {
+  Write-Host $Headers
+  Write-Host $LoadConfig
+  throw
+}
 $CompilerLine=([regex]::Match($Toolchain,'Version 19\.\d+[^\r\n]*')).Value
 $Metadata=@(
   'LockPeek.exe',
