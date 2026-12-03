@@ -5,6 +5,9 @@
 #include "integration_lock.h"
 #include "scanner.h"
 #include "version.h"
+#include <commctrl.h>
+#include <algorithm>
+#include <iterator>
 #include <string>
 
 namespace lockpeek {
@@ -59,6 +62,150 @@ DWORD QueryRunValue(HKEY key, const std::wstring& command, bool& enabled) {
     return ERROR_SUCCESS;
 }
 
+struct DialogPalette {
+    bool dark = false;
+    HBRUSH background = nullptr, surface = nullptr;
+    COLORREF ink = RGB(237, 241, 247), muted = RGB(136, 150, 169);
+    COLORREF accent = RGB(138, 190, 250), border = RGB(70, 83, 101);
+    COLORREF bg = RGB(25, 30, 38), panel = RGB(34, 41, 52);
+    ~DialogPalette() {
+        if (background) DeleteObject(background);
+        if (surface) DeleteObject(surface);
+    }
+    void Refresh(HWND dialog, Theme theme) {
+        HIGHCONTRASTW hc{};
+        hc.cbSize = sizeof(hc);
+        const bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
+            (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+        DWORD light = 1, bytes = sizeof(light);
+        const bool systemDark = RegGetValueW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &bytes) == ERROR_SUCCESS && light == 0;
+        dark = UseDark(theme, systemDark, highContrast);
+        if (dark && !background) background = CreateSolidBrush(bg);
+        if (dark && !surface) surface = CreateSolidBrush(panel);
+        if (!background || !surface) dark = false;
+        const HMODULE module = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (module) {
+            using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+            const auto fn = reinterpret_cast<SetAttribute>(GetProcAddress(module, "DwmSetWindowAttribute"));
+            const BOOL enabled = dark;
+            if (fn) fn(dialog, 20, &enabled, sizeof(enabled));
+            FreeLibrary(module);
+        }
+        RedrawWindow(dialog, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+    INT_PTR Color(UINT message, WPARAM w, LPARAM l) const {
+        if (!dark) return FALSE;
+        const HDC dc = reinterpret_cast<HDC>(w);
+        const HWND child = reinterpret_cast<HWND>(l);
+        const bool field = message == WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX ||
+            (message == WM_CTLCOLORSTATIC && child && GetDlgCtrlID(child) == kAboutText);
+        SetTextColor(dc, child && message != WM_CTLCOLORDLG && !IsWindowEnabled(child) ? muted : ink);
+        SetBkColor(dc, field ? panel : bg);
+        return reinterpret_cast<INT_PTR>(field ? surface : background);
+    }
+};
+
+void PaintFill(HDC dc, const RECT& rect, COLORREF color) {
+    SetDCBrushColor(dc, color);
+    FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+}
+void PaintFrame(HDC dc, const RECT& rect, COLORREF color) {
+    SetDCBrushColor(dc, color);
+    FrameRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+}
+void PaintDarkControl(HWND child, HDC dc, const DialogPalette& palette) {
+    const int saved = SaveDC(dc);
+    if (!saved) return;
+    RECT rect{};
+    GetClientRect(child, &rect);
+    const int id = GetDlgCtrlID(child);
+    const bool combo = id == kLanguage || id == kTheme;
+    const bool checkbox = id == kWaitNotifications;
+    const bool enabled = IsWindowEnabled(child) != FALSE;
+    const LRESULT state = combo ? 0 : SendMessageW(child, BM_GETSTATE, 0, 0);
+    const bool pressed = (state & BST_PUSHED) != 0;
+    const bool focused = GetFocus() == child;
+    const auto uiState = SendMessageW(child, WM_QUERYUISTATE, 0, 0);
+    PaintFill(dc, rect, checkbox ? palette.bg : pressed ? RGB(62, 75, 93) : palette.panel);
+    if (!checkbox) PaintFrame(dc, rect, focused && enabled ? palette.accent : palette.border);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, enabled ? palette.ink : palette.muted);
+    const auto font = reinterpret_cast<HFONT>(SendMessageW(child, WM_GETFONT, 0, 0));
+    if (font) SelectObject(dc, font);
+    wchar_t text[512]{};
+    GetWindowTextW(child, text, static_cast<int>(std::size(text)));
+    RECT label = rect;
+    InflateRect(&label, -5, -2);
+    if (checkbox) {
+        const LONG side = std::min<LONG>(rect.bottom - 4, std::max<LONG>(12, rect.bottom / 2));
+        RECT mark{2, (rect.bottom - side) / 2, 2 + side, (rect.bottom + side) / 2};
+        PaintFill(dc, mark, palette.panel);
+        PaintFrame(dc, mark, enabled ? palette.accent : palette.border);
+        if (SendMessageW(child, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+            SetTextColor(dc, enabled ? palette.accent : palette.muted);
+            DrawTextW(dc, L"✓", -1, &mark, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SetTextColor(dc, enabled ? palette.ink : palette.muted);
+        }
+        label.left = mark.right + 6;
+        DrawTextW(dc, text, -1, &label, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+    } else if (combo) {
+        COMBOBOXINFO info{};
+        info.cbSize = sizeof(info);
+        if (GetComboBoxInfo(child, &info)) {
+            label.right = info.rcButton.left - 2;
+            RECT arrow = info.rcButton;
+            SetTextColor(dc, enabled ? palette.ink : palette.muted);
+            DrawTextW(dc, L"▾", -1, &arrow, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        DrawTextW(dc, text, -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    } else {
+        DrawTextW(dc, text, -1, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+            ((uiState & UISF_HIDEACCEL) ? DT_HIDEPREFIX : 0));
+    }
+    if (focused && enabled && !(uiState & UISF_HIDEFOCUS)) {
+        InflateRect(&label, -1, -1);
+        DrawFocusRect(dc, &label);
+    }
+    RestoreDC(dc, saved);
+}
+
+LRESULT CALLBACK DarkControlProc(HWND child, UINT message, WPARAM w, LPARAM l,
+                                 UINT_PTR id, DWORD_PTR data) {
+    auto& palette = *reinterpret_cast<DialogPalette*>(data);
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(child, DarkControlProc, id);
+        return DefSubclassProc(child, message, w, l);
+    }
+    if (palette.dark && message == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        const HDC dc = BeginPaint(child, &ps);
+        if (dc) PaintDarkControl(child, dc, palette);
+        EndPaint(child, &ps);
+        return 0;
+    }
+    if (palette.dark && message == WM_PRINTCLIENT && w) {
+        PaintDarkControl(child, reinterpret_cast<HDC>(w), palette);
+        return 0;
+    }
+    if (palette.dark && message == WM_ERASEBKGND) return 1;
+    const LRESULT result = DefSubclassProc(child, message, w, l);
+    switch (message) {
+    case WM_SETTEXT: case WM_ENABLE: case WM_SETFOCUS: case WM_KILLFOCUS:
+    case BM_SETSTATE: case BM_SETCHECK: case BM_SETSTYLE: case WM_UPDATEUISTATE:
+    case WM_KEYDOWN: case WM_KEYUP: case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+    case WM_CAPTURECHANGED: case CB_SETCURSEL: case CB_SHOWDROPDOWN:
+        if (palette.dark) InvalidateRect(child, nullptr, FALSE);
+        break;
+    }
+    return result;
+}
+void InstallDarkControl(HWND dialog, int id, DialogPalette& palette) {
+    if (const HWND child = GetDlgItem(dialog, id))
+        SetWindowSubclass(child, DarkControlProc, 1, reinterpret_cast<DWORD_PTR>(&palette));
+}
+
 struct DialogState {
     bool english;
     bool readOnly;
@@ -66,6 +213,10 @@ struct DialogState {
     DWORD startupError = ERROR_SUCCESS;
     Preferences initial;
     bool helpOpen = false;
+    Preferences preview;
+    AppearancePreview callback = nullptr;
+    void* context = nullptr;
+    DialogPalette palette;
     const wchar_t* Text(const wchar_t* en, const wchar_t* ru) const { return english ? en : ru; }
 };
 
@@ -101,50 +252,82 @@ void AddChoice(HWND dialog, int id, const wchar_t* text) {
     SendDlgItemMessageW(dialog, id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
 }
 
+void LocalizeSettings(HWND dialog, DialogState& state) {
+    SetWindowTextW(dialog, state.Text(L"LockPeek settings", L"Настройки LockPeek"));
+    SetDlgItemTextW(dialog, kLanguageLabel, state.Text(L"Language:", L"Язык:"));
+    SetDlgItemTextW(dialog, kThemeLabel, state.Text(L"Theme:", L"Тема:"));
+    SendDlgItemMessageW(dialog, kLanguage, CB_RESETCONTENT, 0, 0);
+    SendDlgItemMessageW(dialog, kTheme, CB_RESETCONTENT, 0, 0);
+    AddChoice(dialog, kLanguage, state.Text(L"System (Auto)", L"Системный (Auto)"));
+    AddChoice(dialog, kTheme, state.Text(L"System (Auto)", L"Системная (Auto)"));
+    AddChoice(dialog, kLanguage, L"Русский");
+    AddChoice(dialog, kLanguage, L"English");
+    AddChoice(dialog, kTheme, state.Text(L"Light", L"Светлая"));
+    AddChoice(dialog, kTheme, state.Text(L"Dark", L"Тёмная"));
+    SendDlgItemMessageW(dialog, kLanguage, CB_SETCURSEL, static_cast<WPARAM>(state.preview.language), 0);
+    SendDlgItemMessageW(dialog, kTheme, CB_SETCURSEL, static_cast<WPARAM>(state.preview.theme), 0);
+    SetDlgItemTextW(dialog, kPreferenceNote, state.readOnly ?
+        state.Text(L"Read-only outside verified standard mode. Change settings in a normal window.",
+                    L"Без подтверждённого обычного режима доступен только просмотр. Измените настройки в обычном окне.") :
+        state.Text(L"Language and theme preview immediately. Save keeps changes; Cancel restores them.",
+                    L"Язык и тема меняются сразу. Сохраните изменения или отмените их."));
+    SetDlgItemTextW(dialog, kWaitNotifications,
+        state.Text(L"Notify when previously found handles are no longer visible",
+                    L"Уведомлять, если ранее найденные дескрипторы больше не видны"));
+    EnableWindow(GetDlgItem(dialog, kWaitNotifications), !state.readOnly);
+    SetDlgItemTextW(dialog, kMenuAdd, state.Text(L"Add / refresh", L"Добавить / обновить"));
+    SetDlgItemTextW(dialog, kMenuRemove, state.Text(L"Remove", L"Удалить"));
+    SetDlgItemTextW(dialog, kIntegrationNote,
+        state.Text(L"Integration actions apply immediately. Windows may disable startup in its own settings.",
+                    L"Интеграция меняется сразу. Windows может отдельно отключить автозапуск."));
+    SetDlgItemTextW(dialog, kAbout, L"LockPeek " LOCKPEEK_VERSION_WIDE L" · Windows x64 · Win32 / C++23");
+    SetDlgItemTextW(dialog, kHelp, state.Text(L"About / help", L"О программе / справка"));
+    SetDlgItemTextW(dialog, IDOK, state.Text(L"Save", L"Сохранить"));
+    SetDlgItemTextW(dialog, IDCANCEL, state.readOnly ? state.Text(L"Close", L"Закрыть") :
+        state.Text(L"Cancel", L"Отмена"));
+    EnableWindow(GetDlgItem(dialog, kLanguage), !state.readOnly);
+    EnableWindow(GetDlgItem(dialog, kTheme), !state.readOnly);
+    EnableWindow(GetDlgItem(dialog, IDOK), !state.readOnly);
+    RefreshIntegration(dialog, state);
+}
 INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     if (message == WM_INITDIALOG) {
         auto* state = reinterpret_cast<DialogState*>(l);
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
-        SetWindowTextW(dialog, state->Text(L"LockPeek settings", L"Настройки LockPeek"));
-        SetDlgItemTextW(dialog, kLanguageLabel, state->Text(L"Language:", L"Язык:"));
-        SetDlgItemTextW(dialog, kThemeLabel, state->Text(L"Theme:", L"Тема:"));
-        AddChoice(dialog, kLanguage, state->Text(L"System (Auto)", L"Системный (Auto)"));
-        AddChoice(dialog, kTheme, state->Text(L"System (Auto)", L"Системная (Auto)"));
-        AddChoice(dialog, kLanguage, L"Русский");
-        AddChoice(dialog, kLanguage, L"English");
-        AddChoice(dialog, kTheme, state->Text(L"Light", L"Светлая"));
-        AddChoice(dialog, kTheme, state->Text(L"Dark", L"Тёмная"));
-        SendDlgItemMessageW(dialog, kLanguage, CB_SETCURSEL, static_cast<WPARAM>(state->initial.language), 0);
-        SendDlgItemMessageW(dialog, kTheme, CB_SETCURSEL, static_cast<WPARAM>(state->initial.theme), 0);
-        SetDlgItemTextW(dialog, kPreferenceNote, state->readOnly ?
-            state->Text(L"Read-only outside verified standard mode. Change settings in a normal window.",
-                        L"Без подтверждённого обычного режима доступен только просмотр. Измените настройки в обычном окне.") :
-            state->Text(L"Theme applies to this window after Save. Language applies to new processes; restart the tray.",
-                        L"Тема применяется к этому окну после сохранения. Язык — при новом запуске; перезапустите трей."));
-        SetDlgItemTextW(dialog, kWaitNotifications,
-            state->Text(L"Notify when previously found handles are no longer visible",
-                        L"Уведомлять, если ранее найденные дескрипторы больше не видны"));
+        LocalizeSettings(dialog, *state);
         CheckDlgButton(dialog, kWaitNotifications, state->initial.waitNotifications ? BST_CHECKED : BST_UNCHECKED);
-        EnableWindow(GetDlgItem(dialog, kWaitNotifications), !state->readOnly);
-        SetDlgItemTextW(dialog, kMenuAdd, state->Text(L"Add / refresh", L"Добавить / обновить"));
-        SetDlgItemTextW(dialog, kMenuRemove, state->Text(L"Remove", L"Удалить"));
-        SetDlgItemTextW(dialog, kIntegrationNote,
-            state->Text(L"Integration actions apply immediately. Windows may disable startup in its own settings.",
-                        L"Интеграция меняется сразу. Windows может отдельно отключить автозапуск."));
-        SetDlgItemTextW(dialog, kAbout, L"LockPeek " LOCKPEEK_VERSION_WIDE L" · Windows x64 · Win32 / C++23");
-        SetDlgItemTextW(dialog, kHelp, state->Text(L"About / help", L"О программе / справка"));
-        SetDlgItemTextW(dialog, IDOK, state->Text(L"Save", L"Сохранить"));
-        SetDlgItemTextW(dialog, IDCANCEL, state->readOnly ? state->Text(L"Close", L"Закрыть") :
-            state->Text(L"Cancel", L"Отмена"));
-        EnableWindow(GetDlgItem(dialog, kLanguage), !state->readOnly);
-        EnableWindow(GetDlgItem(dialog, kTheme), !state->readOnly);
-        EnableWindow(GetDlgItem(dialog, IDOK), !state->readOnly);
-        RefreshIntegration(dialog, *state);
+        for (const int id : {kLanguage, kTheme, kWaitNotifications, kMenuAdd, kMenuRemove, kStartupToggle, kHelp, IDOK, IDCANCEL})
+            InstallDarkControl(dialog, id, state->palette);
+        state->palette.Refresh(dialog, state->preview.theme);
         return TRUE;
     }
     auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(dialog, DWLP_USER));
     if (!state) return FALSE;
+    if (message == WM_CTLCOLORDLG || message == WM_CTLCOLORSTATIC || message == WM_CTLCOLOREDIT ||
+        message == WM_CTLCOLORLISTBOX || message == WM_CTLCOLORBTN) return state->palette.Color(message, w, l);
+    if (message == WM_SETTINGCHANGE || message == WM_SYSCOLORCHANGE || message == WM_THEMECHANGED) {
+        state->palette.Refresh(dialog, state->preview.theme);
+        return FALSE;
+    }
     if (message == WM_CLOSE) { if (!state->helpOpen) EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (message == WM_COMMAND && HIWORD(w) == CBN_SELCHANGE && !state->readOnly && !state->helpOpen) {
+        const int id = LOWORD(w);
+        if ((id != kLanguage && id != kTheme) || reinterpret_cast<HWND>(l) != GetDlgItem(dialog, id) ||
+            !IsWindowEnabled(GetDlgItem(dialog, id))) return FALSE;
+        const LRESULT language = SendDlgItemMessageW(dialog, kLanguage, CB_GETCURSEL, 0, 0);
+        const LRESULT theme = SendDlgItemMessageW(dialog, kTheme, CB_GETCURSEL, 0, 0);
+        if (language < 0 || language > 2 || theme < 0 || theme > 2) return TRUE;
+        state->preview.language = static_cast<Language>(language);
+        state->preview.theme = static_cast<Theme>(theme);
+        const bool english = PreferencesEnglish(state->preview);
+        if (english != state->english) {
+            state->english = english;
+            LocalizeSettings(dialog, *state);
+        }
+        if (state->callback) state->callback(state->context, state->preview);
+        state->palette.Refresh(dialog, state->preview.theme);
+        return TRUE;
+    }
     if (message != WM_COMMAND || HIWORD(w) != BN_CLICKED) return FALSE;
     if (state->helpOpen) return TRUE;
     const int id = LOWORD(w);
@@ -153,7 +336,7 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         const HWND button = GetDlgItem(dialog, kHelp);
         if (button && reinterpret_cast<HWND>(l) == button && IsWindowEnabled(button)) {
             state->helpOpen = true;
-            ShowAboutDialog(dialog, state->english);
+            ShowAboutDialog(dialog, state->english, state->preview.theme);
             state->helpOpen = false;
         }
         return TRUE;
@@ -278,17 +461,30 @@ DWORD SetAutostart(bool enabled) {
 namespace {
 struct TextDialogState {
     bool english;
+    Theme theme;
     const wchar_t* caption;
     const std::wstring& text;
+    DialogPalette palette;
 };
 INT_PTR CALLBACK TextDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     if (message == WM_INITDIALOG) {
-        const auto& state = *reinterpret_cast<const TextDialogState*>(l);
+        auto& state = *reinterpret_cast<TextDialogState*>(l);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(&state));
         SetWindowTextW(dialog, state.caption);
         SetDlgItemTextW(dialog, kAboutText, state.text.c_str());
-        SendDlgItemMessageW(dialog, kAboutText, EM_SETSEL, 0, 0);
         SetDlgItemTextW(dialog, IDOK, state.english ? L"Close" : L"Закрыть");
-        return TRUE;
+        InstallDarkControl(dialog, IDOK, state.palette);
+        state.palette.Refresh(dialog, state.theme);
+        SetFocus(GetDlgItem(dialog, IDOK));
+        SendDlgItemMessageW(dialog, kAboutText, EM_SETSEL, 0, 0);
+        return FALSE;
+    }
+    auto* state = reinterpret_cast<TextDialogState*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (state && (message == WM_CTLCOLORDLG || message == WM_CTLCOLORSTATIC || message == WM_CTLCOLOREDIT ||
+                  message == WM_CTLCOLORBTN)) return state->palette.Color(message, w, l);
+    if (state && (message == WM_SETTINGCHANGE || message == WM_SYSCOLORCHANGE || message == WM_THEMECHANGED)) {
+        state->palette.Refresh(dialog, state->theme);
+        return FALSE;
     }
     if (message == WM_CLOSE || (message == WM_COMMAND && HIWORD(w) == BN_CLICKED &&
         (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL))) {
@@ -299,12 +495,12 @@ INT_PTR CALLBACK TextDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
 }
 } // namespace
 
-void ShowReadOnlyTextDialog(HWND owner, bool english, const wchar_t* caption, const std::wstring& text) {
-    const TextDialogState state{english, caption, text};
+void ShowReadOnlyTextDialog(HWND owner, bool english, Theme theme, const wchar_t* caption, const std::wstring& text) {
+    TextDialogState state{english, theme, caption, text, {}};
     DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(kAboutDialog), owner,
         TextDialogProc, reinterpret_cast<LPARAM>(&state));
 }
-void ShowAboutDialog(HWND owner, bool english) {
+void ShowAboutDialog(HWND owner, bool english, Theme theme) {
     constexpr wchar_t en[] =
         L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
         L"Windows 10/11 x64 · Native Win32 / C++23\r\n"
@@ -330,12 +526,13 @@ void ShowAboutDialog(HWND owner, bool english) {
         L"Без телеметрии приложения, отдельного сетевого клиента, служб и драйверов. Windows может обращаться "
         L"к удалённым файлам или выполнять аутентификацию для выбранных UNC или перенаправленных путей. "
         L"Нет принудительного закрытия чужих дескрипторов или завершения чужих процессов.";
-    ShowReadOnlyTextDialog(owner, english, english ? L"LockPeek - About / help" : L"LockPeek - О программе / справка",
+    ShowReadOnlyTextDialog(owner, english, theme, english ? L"LockPeek - About / help" : L"LockPeek - О программе / справка",
         english ? en : ru);
 }
 
-bool ShowSettingsDialog(HINSTANCE instance, HWND owner, bool english, bool readOnly) {
-    DialogState state{english, readOnly, false, ERROR_SUCCESS, LoadPreferences()};
+bool ShowSettingsDialog(HINSTANCE instance, HWND owner, Preferences current, bool readOnly,
+                        AppearancePreview preview, void* context) {
+    DialogState state{PreferencesEnglish(current), readOnly, false, ERROR_SUCCESS, current, false, current, preview, context, {}};
     const INT_PTR result = DialogBoxParamW(instance, MAKEINTRESOURCEW(kDialog), owner,
         SettingsProc, reinterpret_cast<LPARAM>(&state));
     if (result == -1) ErrorBox(owner, state, GetLastError());
