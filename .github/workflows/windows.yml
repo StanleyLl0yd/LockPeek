@@ -16,6 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Verify exact checkout SHA
         shell: pwsh
@@ -35,6 +36,9 @@ jobs:
             [ref]$errors
           ) | Out-Null
           if ($errors) { throw ($errors | Out-String) }
+      - name: Release-verification regression fixtures
+        shell: pwsh
+        run: ./scripts/test-release-verification.ps1
       - name: Identify stable compiler and build Release x64
         id: build
         shell: pwsh
@@ -42,13 +46,15 @@ jobs:
           $ErrorActionPreference='Stop'
           $VsWhere="${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           if (!(Test-Path $VsWhere)) { throw 'VS Installer vswhere.exe not found' }
-          $Root=(& $VsWhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          $Roots=@(& $VsWhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath )
+          if ($LASTEXITCODE -ne 0) { throw "vswhere failed: $LASTEXITCODE" }
+          $Root=$Roots | Select-Object -First 1
           if (!$Root) { throw 'C++ Build Tools not installed' }
           $VcVars=Join-Path $Root 'VC\Auxiliary\Build\vcvars64.bat'
-          $Toolchain=(cmd /d /s /c "call `"$VcVars`" >nul && cl 2>&1") -join "`n"
-          Write-Host $Toolchain
-          if ($Toolchain -notmatch 'Version 19\.(\d+)') { throw 'Could not identify MSVC' }
-          $minor=[int]$Matches[1]
+          . ./scripts/msvc-toolchain.ps1
+          $selected=Get-MsvcToolchain -VcVars $VcVars
+          $minor=$selected.Minor
+          Write-Host $selected.VersionLine
           if ($minor -ge 52) {
             $Preview='false'
             Write-Host 'Stable C++23 target selected: /std:c++23'
@@ -59,14 +65,16 @@ jobs:
             throw 'MSVC 14.51+ is required for provisional C++23 testing, 14.52+ for final release.'
           }
           "LOCKPEEK_PREVIEW=$Preview" >> $env:GITHUB_ENV
+          "LOCKPEEK_VCVARS=$VcVars" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force '.artifacts' | Out-Null
           $MSBuild=Join-Path $Root 'MSBuild\Current\Bin\MSBuild.exe'
           if (!(Test-Path $MSBuild)) { throw 'MSBuild.exe not found' }
-          cmd /d /s /c "call `"$VcVars`" >nul && `"$MSBuild`" LockPeek.sln /m /t:Build /p:Configuration=Release /p:Platform=x64 /p:UsePreviewCxx23=$Preview /v:minimal"
+          cmd /d /s /c "call `"$VcVars`" >nul && `"$MSBuild`" LockPeek.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:UsePreviewCxx23=$Preview /p:VCToolsVersion=$($selected.ToolsetVersion) /v:normal" | Tee-Object -FilePath '.artifacts/msbuild.txt'
           if ($LASTEXITCODE -ne 0) { throw 'MSBuild failed' }
       - name: Inspect PE, CRT imports, hardening and size
         shell: pwsh
         run: |
-          ./scripts/verify-release.ps1 -Exe (Resolve-Path './x64/Release/LockPeek.exe').Path -ReportDirectory '.artifacts' -AllowProvisionalToolchain:($env:LOCKPEEK_PREVIEW -eq 'true')
+          ./scripts/verify-release.ps1 -Exe (Resolve-Path './x64/Release/LockPeek.exe').Path -ReportDirectory '.artifacts' -VcVars $env:LOCKPEEK_VCVARS -BuildLog '.artifacts/msbuild.txt' -AllowProvisionalToolchain:($env:LOCKPEEK_PREVIEW -eq 'true')
       - name: Unit and integration tests (native handle enumeration)
         shell: pwsh
         run: |
@@ -78,7 +86,9 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $exe=(Resolve-Path './x64/Release/LockPeek.exe').Path
-          $proc=Start-Process -FilePath $exe -ArgumentList '--show' -PassThru
+          . ./scripts/owned-process.ps1
+          $owned=[LockPeekOwnedProcess]::Start($exe)
+          $proc=$owned.Process
           try {
             Start-Sleep -Milliseconds 1500
             $proc.Refresh()
@@ -90,7 +100,8 @@ jobs:
             $idleCpuMs=($proc.TotalProcessorTime-$initialCpu).TotalMilliseconds
             $workingSet=$proc.WorkingSet64
             $privateBytes=$proc.PrivateMemorySize64
-            $windowHandle=$proc.MainWindowHandle
+            $windowHandle=$owned.GetVerifiedWindow()
+            if ($owned.IsVerifiedWindow([IntPtr]::Zero)) { throw 'Invalid window accepted' }
             if (!$windowHandle) { throw 'GUI main window handle not found' }
             & .\x64\Release\LockPeekTests.exe --gui-message-smoke "$windowHandle"
             if ($LASTEXITCODE -ne 0) { throw "External window message smoke failed: $LASTEXITCODE" }
@@ -106,14 +117,7 @@ jobs:
             )
             $report | Tee-Object -FilePath '.artifacts/gui-smoke.txt'
           } finally {
-            $proc.Refresh()
-            if (!$proc.HasExited) {
-              $closed=$proc.CloseMainWindow()
-              if (!$closed -or !$proc.WaitForExit(5000)) {
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-              }
-            }
-            $proc.Dispose()
+            $owned.Dispose()
           }
       - name: Tray startup and file invocation smoke (disposable runner)
         shell: pwsh
@@ -121,6 +125,20 @@ jobs:
           $exe=(Resolve-Path './x64/Release/LockPeek.exe').Path
           & .\x64\Release\LockPeekTests.exe --tray-lifecycle-smoke "$exe" 2>&1 | Tee-Object -FilePath '.artifacts/tray-smoke.txt'
           if ($LASTEXITCODE -ne 0) { throw "Tray/file invocation smoke failed: $LASTEXITCODE" }
+      - name: Windows PowerShell 5.1 owned-process and verification regressions (hosted)
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1) { throw 'Windows PowerShell 5.1 required' }
+          foreach ($script in @('qa-client.ps1','verify-release.ps1','owned-process.ps1','msvc-toolchain.ps1','pe-hardening.ps1','test-release-verification.ps1','test-owned-process.ps1')) {
+            $tokens=$null
+            $errors=$null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts/$script").Path, [ref]$tokens, [ref]$errors)
+            if ($errors) { throw ($errors | Out-String) }
+          }
+          Write-Host "Windows PowerShell $($PSVersionTable.PSVersion) script parsing PASS"
+          ./scripts/test-release-verification.ps1
+          ./scripts/test-owned-process.ps1 -Exe (Resolve-Path './x64/Release/LockPeek.exe').Path
       - name: Publish unsigned build and diagnostics (not a GitHub Release)
         if: ${{ always() && steps.build.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

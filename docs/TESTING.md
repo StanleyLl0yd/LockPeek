@@ -6,6 +6,12 @@
 
 GitHub Actions is configured to build Win32 x64 with `/MT`, run these tests, validate imports, PE hardening and file size, and upload the unsigned binary and diagnostic report as CI artifacts. When the runner has stable MSVC 14.51 rather than 14.52+, CI uses an explicitly marked **provisional** `/std:c++23preview` development run. That run can validate behavior but cannot qualify a published release. The build/test workflows have only `contents: read` permissions; publication is separately authorized.
 
+## M5 automated regressions
+
+The native tests additionally exercise cooperating integration mutex owners across processes, exact IPC framing, cancellation, stale completion discard, A-to-B selection while waiting, recovery without a posted wakeup, failed wait/recovery timer creation, worker allocation exception delivery and completion while a real settings modal is open. Deterministic UI fault fixtures compile only into the test executable; the released application has no fault-injection command or environment switch. The mutex tests do not mutate the registry and do not establish atomicity against older or external writers.
+
+Both Windows workflows require actual application and test compiler-command evidence, selected x64-hosted MSVC, exact C++ language mode and numeric PE CFG evidence. The hosted Windows PowerShell 5.1 step parses the QA scripts, runs compiler/CFG evidence fixtures and verifies owned-window identity, bounded cleanup of a deliberately modal owned test process, isolation from a second owned fixture, normal close and already-exited rejection. Forced cleanup is confined to the retained process object of a disposable test fixture, not a LockPeek product feature. Hosted PowerShell 5.1 execution is not ordinary-user Windows 10/11 client acceptance.
+
 ## Historical provisional Windows verification (11 November 2026)
 
 - [Exact-head Windows CI #20](https://github.com/StanleyLl0yd/LockPeek/actions/runs/42992621400) passed **47/47** native unit/integration checks on PR head `18b3273598ccb51391fea5d5ee3e72e33e99ea60`, including the bounded IPC scanner, waiting uncertainty gates, Unicode, two holders, hard links, delete sharing, missing files and cancellation.
@@ -100,7 +106,7 @@ For current release assets and digests, use the [release history](https://github
 
 Use two fresh **x64 client** virtual machines, Windows 10 22H2 and Windows 11. Install neither a standalone VC++ Redistributable nor an additional .NET SDK/Desktop Runtime before the first LockPeek test. Use the **same** unsigned EXE from a single, exact-head, stable-MSVC qualification artifact. Keep its `build-info.txt` and SHA-256. A registry software listing alone cannot establish that an image is clean.
 
-Copy `scripts/qa-client.ps1` to each VM and run from an ordinary, **non-elevated** PowerShell console (substitute the artifact's SHA-256):
+Copy `scripts/qa-client.ps1` and `scripts/owned-process.ps1` together into the same `scripts` directory on each disposable VM. Run from an ordinary, **non-elevated** PowerShell console (substitute the artifact's SHA-256):
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\qa-client.ps1 -Exe .\LockPeek.exe -ExpectedSha256 YOUR_64_CHARACTER_SHA256 -ReportDirectory .\qa-evidence
