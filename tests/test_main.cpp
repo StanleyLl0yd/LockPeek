@@ -1166,6 +1166,23 @@ bool LaunchApp(const std::wstring& exe, const std::wstring& args, Child& child) 
     child.pid = pi.dwProcessId;
     return true;
 }
+void CheckIntegrationLockChild(const wchar_t* mode, const char* label) {
+    Child child;
+    DWORD code = 0;
+    Check(LaunchApp(Self(), mode, child) && WaitForSingleObject(child.p, 5000) == WAIT_OBJECT_0 &&
+          GetExitCodeProcess(child.p, &code) && code == 0, label);
+}
+void IntegrationLockProcessTests() {
+    {
+        const lockpeek::IntegrationLock owner;
+        Check(owner.error() == ERROR_SUCCESS, "parent acquires per-user integration mutex");
+        if (owner.error() == ERROR_SUCCESS)
+            CheckIntegrationLockChild(L"--integration-lock-busy",
+                "independent cooperating process rejects concurrent integration write");
+    }
+    CheckIntegrationLockChild(L"--integration-lock-free",
+        "independent process acquires integration mutex after parent releases it");
+}
 struct WindowSearch { DWORD pid; HWND window; };
 BOOL CALLBACK FindAppWindow(HWND window, LPARAM data) {
     auto* search = reinterpret_cast<WindowSearch*>(data);
@@ -1421,6 +1438,14 @@ void TrayLifecycleSmoke(const std::wstring& exe) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--integration-lock-busy") {
+        const lockpeek::IntegrationLock lock;
+        return lock.error() == ERROR_BUSY ? 0 : 11;
+    }
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--integration-lock-free") {
+        const lockpeek::IntegrationLock lock;
+        return lock.error() == ERROR_SUCCESS ? 0 : 12;
+    }
     if (argc == 3 && std::wstring(argv[1]) == L"--tray-lifecycle-smoke") {
         TrayLifecycleSmoke(argv[2]);
         Check(lockpeek::RunUiCompletionRegression(GetModuleHandleW(nullptr), Check) == 0,
@@ -1485,6 +1510,7 @@ int wmain(int argc, wchar_t** argv) {
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_DELETE_PROBE_FAULT", nullptr);
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);
     UnitTests();
+    IntegrationLockProcessTests();
     IntegrationTests();
     std::printf("TOTAL FAILURES: %d\n", failures);
     return failures ? 1 : 0;
