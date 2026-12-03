@@ -32,6 +32,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          shopt -s inherit_errexit
           ruby -ryaml -ropen3 <<'RUBY'
           workflow = YAML.safe_load_file('.github/workflows/release.yml')
           abort 'Workflow-wide permissions must be empty' unless workflow.fetch('permissions') == {}
@@ -58,7 +59,35 @@ jobs:
             end
           end
           abort 'Publication must depend on qualification' unless jobs.fetch('publish').fetch('needs') == 'qualify'
-          puts 'Release permission and Bash syntax review PASS (no publication)'
+          script = jobs.fetch('qualify').fetch('steps').find { |step| step['id'] == 'package' }.fetch('run')
+          function = script[/^qualified_run\(\) \{\n.*?^\}/m] or abort 'Missing CI qualification function'
+          harness = <<~'BASH'
+            set -euo pipefail
+            shopt -s inherit_errexit
+            repo=StanleyLl0yd/LockPeek
+            sha=0000000000000000000000000000000000000000
+            gh() {
+              case "$*" in
+                *actions/workflows/*)
+                  jq -cn --arg sha "$sha" --arg repo "$repo" --arg outcome "$OUTCOME" \
+                    '{workflow_runs:[{id:123,head_sha:$sha,event:"push",repository:{full_name:$repo},head_repository:{full_name:$repo},path:".github/workflows/windows.yml",head_branch:"main",status:"completed",conclusion:$outcome}]}'
+                  ;;
+                *actions/runs/123/jobs*)
+                  jq -cn --arg outcome "$JOB_OUTCOME" '{jobs:[{name:"windows-x64",status:"completed",conclusion:$outcome}]}'
+                  ;;
+                *) return 1 ;;
+              esac
+            }
+          BASH
+          invocation = 'run="$(qualified_run windows.yml "$sha" push windows-x64 1)"; printf "%s" "$run"'
+          [['success', 'success', true], ['failure', 'success', false], ['success', 'failure', false]].each do |outcome, job_outcome, expected|
+            output, error, status = Open3.capture3(
+              {'OUTCOME' => outcome, 'JOB_OUTCOME' => job_outcome}, 'bash', '-c',
+              [harness, function, invocation].join("\n"))
+            abort "CI qualification regression: #{outcome}/#{job_outcome}: #{error}" unless
+              status.success? == expected && output == (expected ? '123' : '')
+          end
+          puts 'Release permission, Bash syntax and CI fail-closed regression PASS (no publication)'
           RUBY
 
   qualify:
@@ -89,6 +118,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          shopt -s inherit_errexit
           repo="$GITHUB_REPOSITORY"
           sha="$GITHUB_SHA"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
@@ -122,19 +152,19 @@ jobs:
           test "$latest" != "$tag"
           test "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" = "$tag"
           qualified_run() {
-            local workflow="$1" source="$2" event="$3" job="$4" attempts="$5" run id jobs
+            local workflow="$1" source="$2" event="$3" job="$4" attempts="$5" run id jobs runs i
             for ((i=1;i<=attempts;i++)); do
               runs="$(gh api --method GET "repos/$repo/actions/workflows/$workflow/runs" -f "head_sha=$source" -f "event=$event" -f per_page=100)"
               run="$(jq -c --arg sha "$source" --arg event "$event" --arg repo "$repo" --arg path ".github/workflows/$workflow" '[.workflow_runs[]|select(.head_sha==$sha and .event==$event and .repository.full_name==$repo and .head_repository.full_name==$repo and .path==$path and (if $event=="push" then .head_branch=="main" else true end))]|sort_by(.id)|last // empty' <<<"$runs")"
               if [[ -n "$run" && "$(jq -r .status <<<"$run")" == completed ]]; then
-                test "$(jq -r .conclusion <<<"$run")" = success
+                test "$(jq -r .conclusion <<<"$run")" = success || return 1
                 id="$(jq -r .id <<<"$run")"
-                jobs="$(gh api "repos/$repo/actions/runs/$id/jobs?per_page=100")"
-                jq -e --arg job "$job" '[.jobs[]|select(.name==$job and .status=="completed" and .conclusion=="success")]|length==1' <<<"$jobs" >/dev/null
+                jobs="$(gh api "repos/$repo/actions/runs/$id/jobs?per_page=100")" || return 1
+                jq -e --arg job "$job" '[.jobs[]|select(.name==$job and .status=="completed" and .conclusion=="success")]|length==1' <<<"$jobs" >/dev/null || return 1
                 printf '%s\n' "$id"
                 return
               fi
-              test "$i" -lt "$attempts"
+              test "$i" -lt "$attempts" || return 1
               sleep 10
             done
           }
@@ -150,7 +180,7 @@ jobs:
           one() {
             local -a matches
             mapfile -d '' matches < <(find download -type f -name "$1" -print0)
-            test "${#matches[@]}" -eq 1
+            test "${#matches[@]}" -eq 1 || return 1
             printf '%s' "${matches[0]}"
           }
           exe="$(one LockPeek.exe)"
@@ -226,6 +256,7 @@ jobs:
           NOTES_SHA: ${{ needs.qualify.outputs.notes_sha }}
         run: |
           set -euo pipefail
+          shopt -s inherit_errexit
           repo="$GITHUB_REPOSITORY"
           [[ "$SOURCE" =~ ^[0-9a-f]{40}$ && "$SOURCE_RUN" =~ ^[0-9]+$ && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$SOURCE" = "$GITHUB_SHA"
