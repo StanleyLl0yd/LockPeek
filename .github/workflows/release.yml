@@ -1,0 +1,209 @@
+name: Qualified Windows release
+on:
+  push:
+    branches: [main]
+    paths:
+      - src/version.h
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: lockpeek-release
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.repository == 'StanleyLl0yd/LockPeek' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      source: ${{ steps.package.outputs.source }}
+      source_run: ${{ steps.package.outputs.source_run }}
+      tag: ${{ steps.package.outputs.tag }}
+      exe_sha: ${{ steps.package.outputs.exe_sha }}
+      zip_sha: ${{ steps.package.outputs.zip_sha }}
+      sums_sha: ${{ steps.package.outputs.sums_sha }}
+      notes_sha: ${{ steps.package.outputs.notes_sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify protected source, exact CI and release bytes
+        id: package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          sha="$GITHUB_SHA"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$sha"
+          test "$(gh api "repos/$repo/branches/main" --jq .commit.sha)" = "$sha"
+          commit="$(gh api "repos/$repo/commits/$sha")"
+          jq -e '.commit.verification.verified==true and (.parents|length)==1' <<<"$commit" >/dev/null
+          tree="$(jq -r .commit.tree.sha <<<"$commit")"
+          pulls="$(gh api "repos/$repo/commits/$sha/pulls?per_page=100")"
+          pull="$(jq -ce --arg sha "$sha" --arg repo "$repo" '[.[]|select(.merge_commit_sha==$sha and .merged_at!=null and .base.ref=="main" and .base.repo.full_name==$repo and .head.repo.full_name==$repo)]|if length==1 then .[0] else error("Expected one merged same-repository PR") end' <<<"$pulls")"
+          head="$(jq -r .head.sha <<<"$pull")"
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]]
+          test "$(gh api "repos/$repo/git/commits/$head" --jq .tree.sha)" = "$tree"
+          version="$(sed -n 's/^#define LOCKPEEK_VERSION_TEXT "\([0-9.]*\)"$/\1/p' src/version.h)"
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$(grep -Ec '^#define LOCKPEEK_VERSION_TEXT ' src/version.h)" = 1
+          grep -Fx "#define LOCKPEEK_VERSION_NUMERIC ${version//./,},0" src/version.h
+          tag="v$version"
+          notes="docs/releases/$tag.md"
+          test -s "$notes"
+          absent() {
+            local tags releases
+            tags="$(gh api "repos/$repo/git/matching-refs/tags/$tag")"
+            jq -e --arg ref "refs/tags/$tag" '[.[]|select(.ref==$ref)]|length==0' <<<"$tags" >/dev/null
+            releases="$(gh api --paginate --slurp "repos/$repo/releases?per_page=100")"
+            jq -e --arg tag "$tag" '[.[][]|select(.tag_name==$tag)]|length==0' <<<"$releases" >/dev/null
+          }
+          absent
+          qualified_run() {
+            local workflow="$1" source="$2" event="$3" job="$4" attempts="$5" run id jobs
+            for ((i=1;i<=attempts;i++)); do
+              runs="$(gh api --method GET "repos/$repo/actions/workflows/$workflow/runs" -f "head_sha=$source" -f "event=$event" -f per_page=100)"
+              run="$(jq -c --arg sha "$source" --arg event "$event" --arg repo "$repo" --arg path ".github/workflows/$workflow" '[.workflow_runs[]|select(.head_sha==$sha and .event==$event and .repository.full_name==$repo and .head_repository.full_name==$repo and .path==$path and (if $event=="push" then .head_branch=="main" else true end))]|sort_by(.id)|last // empty' <<<"$runs")"
+              if [[ -n "$run" && "$(jq -r .status <<<"$run")" == completed ]]; then
+                test "$(jq -r .conclusion <<<"$run")" = success
+                id="$(jq -r .id <<<"$run")"
+                jobs="$(gh api "repos/$repo/actions/runs/$id/jobs?per_page=100")"
+                jq -e --arg job "$job" '[.jobs[]|select(.name==$job and .status=="completed" and .conclusion=="success")]|length==1' <<<"$jobs" >/dev/null
+                printf '%s\n' "$id"
+                return
+              fi
+              test "$i" -lt "$attempts"
+              sleep 10
+            done
+          }
+          qualified_run windows.yml "$head" pull_request windows-x64 1
+          qualified_run stable-cxx23.yml "$head" pull_request stable-cxx23 1
+          run="$(qualified_run windows.yml "$sha" push windows-x64 120)"
+          [[ "$run" =~ ^[0-9]+$ ]]
+          test "$(gh api "repos/$repo/branches/main" --jq .commit.sha)" = "$sha"
+          meta="$(gh api "repos/$repo/actions/runs/$run/artifacts?per_page=100")"
+          jq -e '[.artifacts[]|select(.name=="LockPeek-Windows-x64-unsigned" and .expired==false and (.digest|test("^sha256:[0-9a-f]{64}$")))]|length==1' <<<"$meta" >/dev/null
+          mkdir download dist
+          gh run download "$run" -R "$repo" -n LockPeek-Windows-x64-unsigned -D download
+          one() {
+            local -a matches
+            mapfile -d '' matches < <(find download -type f -name "$1" -print0)
+            test "${#matches[@]}" -eq 1
+            printf '%s' "${matches[0]}"
+          }
+          exe="$(one LockPeek.exe)"
+          tr -d '\r' <"$(one build-info.txt)" >build.txt
+          tr -d '\r' <"$(one qa-runner.txt)" >qa.txt
+          grep -Fx 'Architecture: x64' build.txt
+          grep -Fx 'Language: C++23 (/std:c++23)' build.txt
+          toolset="$(sed -n 's/^MSVC toolset: 14\.\([0-9][0-9]*\)\.[0-9][0-9]*$/\1/p' build.txt)"
+          [[ "$toolset" =~ ^[0-9]+$ ]]
+          test "$toolset" -ge 52
+          grep -Fx "Source commit: $sha" qa.txt
+          cp "$exe" dist/LockPeek.exe
+          test "$(stat -c '%s' dist/LockPeek.exe)" -gt 100000
+          hash="$(sha256sum dist/LockPeek.exe | cut -d' ' -f1)"
+          grep -Fxi "SHA256: $hash" build.txt
+          grep -Fxi "Application SHA256: $hash" qa.txt
+          cp "$notes" dist/notes.md
+          printf '\nExact source: %s\n\nWindows native CI: https://github.com/%s/actions/runs/%s\n\nEXE SHA-256: %s\n' "$sha" "$repo" "$run" "$hash" >>dist/notes.md
+          cat >dist/README.txt <<TEXT
+          LockPeek $tag - portable Windows 10/11 x64, native C++23 Win32.
+          Unsigned EXE; verify SHA-256 against the official GitHub Release.
+          Run normally for tray mode; --show for a standalone window.
+          Disable startup and Explorer integration before moving or deleting the EXE.
+          --file "path" scans a file. Observations do not establish deletion safety.
+          Explicit DELETE-access probe is non-mutating and never automatic.
+          See official release notes for known limitations and client QA.
+          TEXT
+          archive="LockPeek-$tag-win-x64.zip"
+          (
+            cd dist
+            zip -q "$archive" LockPeek.exe README.txt
+            rm README.txt
+            sha256sum LockPeek.exe "$archive" >SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            test "$(unzip -Z1 "$archive" | sort)" = "$(printf 'LockPeek.exe\nREADME.txt')"
+            unzip -p "$archive" LockPeek.exe | cmp - LockPeek.exe
+          )
+          {
+            echo "source=$sha"
+            echo "source_run=$run"
+            echo "tag=$tag"
+            echo "exe_sha=$hash"
+            echo "zip_sha=$(sha256sum "dist/$archive" | cut -d' ' -f1)"
+            echo "sums_sha=$(sha256sum dist/SHA256SUMS.txt | cut -d' ' -f1)"
+            echo "notes_sha=$(sha256sum dist/notes.md | cut -d' ' -f1)"
+          } >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qualified-release-package
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: qualify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Publish ordinary release and verify public asset bytes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ needs.qualify.outputs.source }}
+          SOURCE_RUN: ${{ needs.qualify.outputs.source_run }}
+          TAG: ${{ needs.qualify.outputs.tag }}
+          EXE_SHA: ${{ needs.qualify.outputs.exe_sha }}
+          ZIP_SHA: ${{ needs.qualify.outputs.zip_sha }}
+          SUMS_SHA: ${{ needs.qualify.outputs.sums_sha }}
+          NOTES_SHA: ${{ needs.qualify.outputs.notes_sha }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ && "$SOURCE_RUN" =~ ^[0-9]+$ && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$SOURCE" = "$GITHUB_SHA"
+          test "$(gh api "repos/$repo/branches/main" --jq .commit.sha)" = "$SOURCE"
+          test "$(gh api "repos/$repo/commits/$SOURCE" --jq .commit.verification.verified)" = true
+          archive="LockPeek-$TAG-win-x64.zip"
+          gh run download "$GITHUB_RUN_ID" -R "$repo" -n qualified-release-package -D dist
+          for hash in "$EXE_SHA" "$ZIP_SHA" "$SUMS_SHA" "$NOTES_SHA"; do [[ "$hash" =~ ^[0-9a-f]{64}$ ]]; done
+          (
+            cd dist
+            printf '%s  %s\n' "$EXE_SHA" LockPeek.exe "$ZIP_SHA" "$archive" "$SUMS_SHA" SHA256SUMS.txt "$NOTES_SHA" notes.md | sha256sum -c -
+            printf '%s  %s\n' "$EXE_SHA" LockPeek.exe "$ZIP_SHA" "$archive" | cmp - SHA256SUMS.txt
+            unzip -p "$archive" LockPeek.exe | cmp - LockPeek.exe
+          )
+          tags="$(gh api "repos/$repo/git/matching-refs/tags/$TAG")"
+          jq -e --arg ref "refs/tags/$TAG" '[.[]|select(.ref==$ref)]|length==0' <<<"$tags" >/dev/null
+          releases="$(gh api --paginate --slurp "repos/$repo/releases?per_page=100")"
+          jq -e --arg tag "$TAG" '[.[][]|select(.tag_name==$tag)]|length==0' <<<"$releases" >/dev/null
+          test "$(gh api "repos/$repo/branches/main" --jq .commit.sha)" = "$SOURCE"
+          gh release create "$TAG" dist/LockPeek.exe "dist/$archive" dist/SHA256SUMS.txt \
+            --repo "$repo" --target "$SOURCE" --title "LockPeek $TAG" --notes-file dist/notes.md --latest
+          release="$(gh api "repos/$repo/releases/tags/$TAG")"
+          jq -e --arg tag "$TAG" --arg sha "$SOURCE" --arg zip "$archive" '.tag_name==$tag and .target_commitish==$sha and .draft==false and .prerelease==false and ([.assets[].name]|sort)==(["LockPeek.exe",$zip,"SHA256SUMS.txt"]|sort)' <<<"$release" >/dev/null
+          test "$(gh api "repos/$repo/git/ref/tags/$TAG" --jq .object.sha)" = "$SOURCE"
+          test "$(gh api "repos/$repo/releases/latest" --jq .tag_name)" = "$TAG"
+          mkdir public-download
+          for asset in LockPeek.exe "$archive" SHA256SUMS.txt; do
+            expected="sha256:$(sha256sum "dist/$asset" | cut -d' ' -f1)"
+            jq -e --arg name "$asset" --arg digest "$expected" '[.assets[]|select(.name==$name and .state=="uploaded")|.digest]==[$digest]' <<<"$release" >/dev/null
+            curl --fail --silent --show-error --location --retry 4 --retry-all-errors --proto '=https' --proto-redir '=https' --output "public-download/$asset" "https://github.com/$repo/releases/download/$TAG/$asset"
+            cmp "dist/$asset" "public-download/$asset"
+          done
+          (cd public-download; sha256sum -c SHA256SUMS.txt)
+          echo "Published ordinary $TAG from $SOURCE (CI $SOURCE_RUN); public byte verification PASS" >>"$GITHUB_STEP_SUMMARY"
