@@ -18,6 +18,7 @@
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <processsnapshot.h>
+#include <winsvc.h>
 #include <thread>
 #include <array>
 #include <cstddef>
@@ -1512,12 +1513,11 @@ void PrintGuiSoakSample(const char* label, unsigned scans, ULONGLONG elapsed, co
         static_cast<unsigned long long>(sample.cpuTicks));
     std::fflush(stdout);
 }
-bool ReportOwnedGuiHandleTypes(HWND window, const Child& child, const char* label, unsigned scans) {
-    if (!OwnsLiveGui(child, window)) return false;
+bool ReportHandleTypes(HANDLE process, const char* label, unsigned scans) {
     HPSS snapshot = nullptr;
     const auto flags = static_cast<PSS_CAPTURE_FLAGS>(
         PSS_CAPTURE_HANDLES | PSS_CAPTURE_HANDLE_TYPE_SPECIFIC_INFORMATION);
-    DWORD error = PssCaptureSnapshot(child.p, flags, 0, &snapshot);
+    DWORD error = PssCaptureSnapshot(process, flags, 0, &snapshot);
     if (error != ERROR_SUCCESS) {
         std::printf("SOAK handle-types unavailable stage=%s scans=%u capture_error=%lu\n", label, scans, error);
         return false;
@@ -1538,7 +1538,7 @@ bool ReportOwnedGuiHandleTypes(HWND window, const Child& child, const char* labe
         if (error == ERROR_NO_MORE_ITEMS) error = markerError;
     }
     const DWORD freeError = PssFreeSnapshot(GetCurrentProcess(), snapshot);
-    if (error != ERROR_SUCCESS || freeError != ERROR_SUCCESS || !OwnsLiveGui(child, window)) {
+    if (error != ERROR_SUCCESS || freeError != ERROR_SUCCESS) {
         std::printf("SOAK handle-types unavailable stage=%s scans=%u walk_error=%lu free_error=%lu\n",
             label, scans, error, freeError);
         return false;
@@ -1548,6 +1548,123 @@ bool ReportOwnedGuiHandleTypes(HWND window, const Child& child, const char* labe
     std::fflush(stdout);
     return counts[1] || counts[2] || counts[3] || counts[4] || counts[5] || counts[6];
 }
+bool ReportOwnedGuiHandleTypes(HWND window, const Child& child, const char* label, unsigned scans) {
+    return OwnsLiveGui(child, window) && ReportHandleTypes(child.p, label, scans) && OwnsLiveGui(child, window);
+}
+
+bool AttributionScmQuery() {
+    const SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
+    if (!scm) return false;
+    struct CloseScm {
+        SC_HANDLE handle;
+        ~CloseScm() { if (handle) CloseServiceHandle(handle); }
+    } guard{scm};
+    DWORD bytes = 0, count = 0, resume = 0;
+    if (EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL,
+        nullptr, 0, &bytes, &count, &resume, nullptr) ||
+        GetLastError() != ERROR_MORE_DATA || !bytes || bytes > 4u * 1024u * 1024u) return false;
+    std::vector<std::byte> data(bytes);
+    count = resume = 0;
+    const bool queried = EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL,
+        reinterpret_cast<LPBYTE>(data.data()), bytes, &bytes, &count, &resume, nullptr) != FALSE;
+    const bool closed = CloseServiceHandle(scm) != FALSE;
+    if (closed) guard.handle = nullptr;
+    return queried && closed;
+}
+
+int ResourceAttribution(std::wstring_view mode) {
+    const bool scm = mode == L"scm" || mode == L"scm-reused";
+    const bool scan = mode == L"scan";
+    const bool reused = mode == L"scm-reused";
+    if (!scm && !scan && mode != L"thread") return 2;
+    SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);
+    SetEnvironmentVariableW(L"LOCKPEEK_TEST_DELETE_PROBE_FAULT", nullptr);
+    struct OwnedFile {
+        std::wstring path;
+        ~OwnedFile() { if (!path.empty()) DeleteFileW(path.c_str()); }
+    } temporary;
+    if (scan) {
+        wchar_t directory[MAX_PATH]{}, file[MAX_PATH]{};
+        const DWORD length = GetTempPathW(MAX_PATH, directory);
+        if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpa", 0, file)) return 3;
+        temporary.path = file;
+    }
+    const Handle holder(scan ? CreateFileW(temporary.path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr) : nullptr);
+    if (scan && !holder.good()) return 3;
+    const DWORD ownPid = GetCurrentProcessId();
+    auto operation = [&]() {
+        if (scm) return AttributionScmQuery();
+        if (!scan) return GetCurrentThreadId() != 0;
+        const auto result = lockpeek::RunIsolatedScan(temporary.path, nullptr);
+        if (result.win32Error || result.ntstatus || result.timeout || result.canceled ||
+            !result.targetIdentityAvailable) return false;
+        for (const auto& hit : result.hits)
+            if (hit.pid == ownPid && hit.match == lockpeek::Match::FileId) return true;
+        return false;
+    };
+    auto once = [&]() {
+        bool ok = false;
+        if (reused) return operation();
+        std::thread worker([&] {
+            try { ok = operation(); } catch (...) { ok = false; }
+        });
+        worker.join();
+        return ok;
+    };
+    const auto run = [&]() {
+        std::printf("ATTRIBUTION mode=%s iterations=320 interval_ms=2000\n",
+            scan ? "scan" : reused ? "scm-reused" : scm ? "scm" : "thread");
+        // Measurements are self-snapshots in independent test processes.
+        // They are diagnostic, not the GUI acceptance screen.
+        DWORD baseline = 0;
+        const auto sample = [&](const char* stage, unsigned count, DWORD& handles) {
+            if (!GetProcessHandleCount(GetCurrentProcess(), &handles)) return false;
+            std::printf("ATTRIBUTION %s iterations=%u handles=%lu\n", stage, count, handles);
+            std::fflush(stdout);
+            return ReportHandleTypes(GetCurrentProcess(), stage, count);
+        };
+        for (unsigned i = 0; i < 10; ++i) if (!once()) return false;
+        Sleep(1000);
+        if (!sample("baseline", 0, baseline)) return false;
+        unsigned firstCrossing = 0;
+        DWORD peak = baseline;
+        for (unsigned i = 1; i <= 320; ++i) {
+            Sleep(2000);
+            if (!once()) {
+                std::printf("ATTRIBUTION operation failed at %u\n", i);
+                return false;
+            }
+            if (i % 10 == 0) {
+                Sleep(1000);
+                DWORD count = 0;
+                if (!sample("sample", i, count)) return false;
+                if (count > peak) peak = count;
+                if (!firstCrossing && count > baseline + 2ULL) firstCrossing = i;
+            }
+        }
+        DWORD idle10 = 0, idle60 = 0;
+        Sleep(10000);
+        if (!sample("idle10", 320, idle10)) return false;
+        Sleep(50000);
+        if (!sample("idle60", 320, idle60)) return false;
+        std::printf("ATTRIBUTION summary baseline=%lu peak=%lu idle10=%lu idle60=%lu first_crossing=%u\n",
+            baseline, peak, idle10, idle60, firstCrossing);
+        std::fflush(stdout);
+        return true;
+    };
+    bool ok = false;
+    try {
+        if (reused) {
+            std::thread worker([&] { try { ok = run(); } catch (...) { ok = false; } });
+            worker.join();
+        } else ok = run();
+    } catch (...) { ok = false; }
+    Check(ok, "bounded resource attribution completed (not GUI acceptance)");
+    return failures ? 10 : 0;
+}
+
 bool SoakWithinBounds(const GuiSoakSample& baseline, const GuiSoakSample& sample) {
     return sample.gui.handles <= baseline.gui.handles + 2ULL &&
         sample.gui.gdi <= baseline.gui.gdi + 2ULL &&
@@ -1808,6 +1925,8 @@ void FileInvocationSmoke(const std::wstring& exe, ResourceSoak mode = ResourceSo
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--resource-attribution")
+        return ResourceAttribution(argv[2]);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--integration-lock-busy") {
         const lockpeek::IntegrationLock lock;
         return lock.error() == ERROR_BUSY ? 0 : 11;
