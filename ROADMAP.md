@@ -39,7 +39,7 @@ Tracked in [#31](https://github.com/StanleyLl0yd/LockPeek/issues/31). Separate s
 
 - [x] Full static passes, findings ledger and protected remediation integration.
 - [x] Short hosted native/GUI regression, including measured kernel/GDI/USER counts.
-- [ ] Independent published-asset byte re-download and verification; distinguish the released 0.3.1 from the newer unreleased M5 tree.
+- [x] Independent published-asset byte re-download and verification for v0.3.1 (#36, run 47069057241); distinct from the newer unreleased M5 tree.
 - [ ] Sustained resource, worker lifecycle and ordinary-token clean Windows 10/11 compatibility evidence on the qualified final candidate; see [test plan](docs/TESTING.md).
 - [ ] Final code and security acceptance (0/2 at this checkpoint), actual client QA and authorized release decision. Static coverage and hosted Windows Server results do not establish client compatibility or long-duration leak freedom. No external certification implied.
 
