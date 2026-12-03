@@ -12,6 +12,9 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <sddl.h>
+#define PSAPI_VERSION 2
+#include <psapi.h>
+#include <tlhelp32.h>
 #include <thread>
 #include <array>
 #include <cstddef>
@@ -1289,7 +1292,7 @@ void DeleteProbeGuiSmoke(HWND window) {
     Check(ReadControlText(summary).find(L"DELETE") == std::wstring::npos,
           "ordinary re-scan clears recorded DELETE-access observation");
 }
-void ProcessDetailsSmoke(HWND window, DWORD appPid) {
+void ProcessDetailsSmoke(HWND window, DWORD appPid, bool probe = true) {
     const HWND list = GetDlgItem(window, 108);
     const HWND retry = GetDlgItem(window, 102);
     DWORD_PTR count = 0;
@@ -1348,7 +1351,7 @@ void ProcessDetailsSmoke(HWND window, DWORD appPid) {
         if (foundExpected) break;
     }
     Check(foundExpected, "process details identifies exact PID of own disposable test-file holder");
-    if (foundExpected) DeleteProbeGuiSmoke(window);
+    if (foundExpected && probe) DeleteProbeGuiSmoke(window);
 }
 struct GuiResources { DWORD handles = 0, gdi = 0, user = 0; };
 bool SampleGuiResources(const Child& child, HWND window, GuiResources& sample) {
@@ -1360,18 +1363,24 @@ bool SampleGuiResources(const Child& child, HWND window, GuiResources& sample) {
     sample.user = GetGuiResources(child.p, GR_USEROBJECTS);
     return sample.handles && sample.gdi && sample.user;
 }
-void GuiResourceGrowthSmoke(HWND window, const Child& child) {
+bool OwnsLiveGui(const Child& child, HWND window) {
+    DWORD pid = 0;
+    return WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT &&
+        GetWindowThreadProcessId(window, &pid) && pid == child.pid;
+}
+bool RecheckOwnedFile(HWND window, const Child& child) {
+    if (!OwnsLiveGui(child, window)) return false;
     const HWND retry = GetDlgItem(window, 102);
     const HWND list = GetDlgItem(window, 108);
-    const auto scan = [&]() {
-        DWORD pid = 0;
-        DWORD_PTR rows = 0;
-        return WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT &&
-            GetWindowThreadProcessId(window, &pid) && pid == child.pid &&
-            AwaitEnabled(retry) && ClickOwnedButton(window, 102) && AwaitEnabled(retry) &&
-            list && SendMessageTimeoutW(list, LVM_GETITEMCOUNT, 0, 0,
-                SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &rows) && rows > 0;
-    };
+    DWORD_PTR rows = 0;
+    return AwaitEnabled(retry) && OwnsLiveGui(child, window) &&
+        ClickOwnedButton(window, 102) && AwaitEnabled(retry) &&
+        OwnsLiveGui(child, window) && list &&
+        SendMessageTimeoutW(list, LVM_GETITEMCOUNT, 0, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &rows) && rows > 0;
+}
+void GuiResourceGrowthSmoke(HWND window, const Child& child) {
+    const auto scan = [&]() { return RecheckOwnedFile(window, child); };
     GuiResources baseline{};
     const bool warmed = scan() && scan() && SampleGuiResources(child, window, baseline);
     Check(warmed, "owned GUI resource baseline after two warmup scans");
@@ -1392,6 +1401,154 @@ void GuiResourceGrowthSmoke(HWND window, const Child& child) {
             static_cast<unsigned long long>(sample.user) <= baseline.user + 2ULL;
     }
     Check(bounded, "owned GUI kernel/GDI/USER resource growth stays within two objects");
+}
+enum class ResourceSoak { None, Smoke, Sustained };
+struct GuiSoakSample {
+    GuiResources gui{};
+    SIZE_T privateBytes = 0, workingSet = 0;
+    DWORD threads = 0, childEntries = 0;
+    ULONGLONG cpuTicks = 0;
+};
+bool SnapshotOwnedGui(const Child& child, bool live, DWORD& threads, DWORD& childEntries) {
+    if (GetProcessId(child.p) != child.pid ||
+        WaitForSingleObject(child.p, 0) != (live ? WAIT_TIMEOUT : WAIT_OBJECT_0)) return false;
+    Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (!snapshot.good() || !Process32FirstW(snapshot.get(), &entry)) return false;
+    bool found = false;
+    threads = childEntries = 0;
+    do {
+        if (entry.th32ProcessID == child.pid) {
+            found = true;
+            threads = entry.cntThreads;
+        } else if (entry.th32ParentProcessID == child.pid) {
+            ++childEntries;
+        }
+    } while (Process32NextW(snapshot.get(), &entry));
+    return GetLastError() == ERROR_NO_MORE_FILES && (!live || (found && threads != 0));
+}
+bool AwaitNoGuiChildren(const Child& child, bool live, DWORD& threads, DWORD& childEntries) {
+    const ULONGLONG start = GetTickCount64();
+    do {
+        if (!SnapshotOwnedGui(child, live, threads, childEntries)) return false;
+        if (!childEntries) return true;
+        Sleep(100);
+    } while (GetTickCount64() - start < 10000ULL);
+    return false;
+}
+ULONGLONG FileTimeTicks(FILETIME time) {
+    return (static_cast<ULONGLONG>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+}
+bool SampleGuiSoak(HWND window, const Child& child, GuiSoakSample& sample) {
+    if (!AwaitNoGuiChildren(child, true, sample.threads, sample.childEntries) ||
+        !SampleGuiResources(child, window, sample.gui)) return false;
+    PROCESS_MEMORY_COUNTERS_EX memory{};
+    memory.cb = sizeof(memory);
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetProcessMemoryInfo(child.p, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory)) ||
+        !GetProcessTimes(child.p, &creation, &exit, &kernel, &user) ||
+        !OwnsLiveGui(child, window)) return false;
+    sample.privateBytes = memory.PrivateUsage;
+    sample.workingSet = memory.WorkingSetSize;
+    sample.cpuTicks = FileTimeTicks(kernel) + FileTimeTicks(user);
+    return sample.privateBytes != 0 && sample.workingSet != 0;
+}
+void PrintGuiSoakSample(const char* label, unsigned scans, ULONGLONG elapsed, const GuiSoakSample& sample) {
+    std::printf("SOAK %s scans=%u elapsed_ms=%llu handles=%lu GDI=%lu USER=%lu threads=%lu child_entries=%lu private=%llu working_set=%llu cpu_100ns=%llu\n",
+        label, scans, static_cast<unsigned long long>(elapsed),
+        sample.gui.handles, sample.gui.gdi, sample.gui.user, sample.threads, sample.childEntries,
+        static_cast<unsigned long long>(sample.privateBytes),
+        static_cast<unsigned long long>(sample.workingSet),
+        static_cast<unsigned long long>(sample.cpuTicks));
+    std::fflush(stdout);
+}
+bool SoakWithinBounds(const GuiSoakSample& baseline, const GuiSoakSample& sample) {
+    return sample.gui.handles <= baseline.gui.handles + 2ULL &&
+        sample.gui.gdi <= baseline.gui.gdi + 2ULL &&
+        sample.gui.user <= baseline.gui.user + 2ULL &&
+        sample.threads <= baseline.threads + 2ULL &&
+        (sample.privateBytes <= baseline.privateBytes ||
+         sample.privateBytes - baseline.privateBytes <= 8ULL * 1024 * 1024) &&
+        !sample.childEntries;
+}
+void GuiResourceSoak(HWND window, const Child& child, ResourceSoak mode) {
+    const bool full = mode == ResourceSoak::Sustained;
+    const ULONGLONG minimumMs = full ? 1800000ULL : 30000ULL;
+    const ULONGLONG maximumMs = minimumMs + (full ? 600000ULL : 120000ULL);
+    const unsigned minimumScans = full ? 100u : 10u;
+    HANDLE raw = nullptr;
+    const bool opened = OpenProcessToken(child.p, TOKEN_QUERY, &raw) != FALSE;
+    Handle token(raw);
+    TOKEN_ELEVATION elevation{};
+    DWORD returned = 0;
+    const bool known = opened && GetTokenInformation(token.get(), TokenElevation,
+        &elevation, sizeof(elevation), &returned) && returned == sizeof(elevation);
+    Check(known, "resource soak identifies owned GUI token");
+    if (!known) return;
+    std::printf("SOAK mode=%s elevated=%lu minimum_ms=%llu minimum_scans=%u\n",
+        full ? "sustained" : "smoke", elevation.TokenIsElevated,
+        static_cast<unsigned long long>(minimumMs), minimumScans);
+    for (unsigned i = 0; i < 10; ++i) {
+        if (!RecheckOwnedFile(window, child)) {
+            Check(false, "resource soak warmup recheck completes");
+            return;
+        }
+    }
+    Sleep(1000);
+    GuiSoakSample baseline{};
+    const bool warmed = SampleGuiSoak(window, child, baseline);
+    Check(warmed, "resource soak warmed baseline and no direct child entries");
+    if (!warmed) return;
+    PrintGuiSoakSample("baseline", 0, 0, baseline);
+    const ULONGLONG start = GetTickCount64();
+    ULONGLONG lastSample = start;
+    unsigned scans = 0;
+    size_t samples = 0;
+    std::array<SIZE_T, 5> lastPrivate{};
+    for (;;) {
+        if (GetTickCount64() - start >= maximumMs) {
+            Check(false, "resource soak reaches required duration and count within deadline");
+            return;
+        }
+        Sleep(2000);
+        if (!RecheckOwnedFile(window, child)) {
+            Check(false, "resource soak measured recheck completes with results");
+            return;
+        }
+        ++scans;
+        const ULONGLONG now = GetTickCount64();
+        const bool finished = scans >= minimumScans && now - start >= minimumMs;
+        if (finished || scans % 10 == 0 || now - lastSample >= 300000ULL) {
+            Sleep(finished ? 10000 : 1000);
+            GuiSoakSample sample{};
+            const bool sampled = SampleGuiSoak(window, child, sample);
+            Check(sampled, "resource soak obtains quiescent sample and no direct child entries");
+            if (!sampled) return;
+            lastSample = GetTickCount64();
+            PrintGuiSoakSample("sample", scans, lastSample - start, sample);
+            const bool bounded = SoakWithinBounds(baseline, sample);
+            Check(bounded, "resource soak handles/GDI/USER/threads/private bytes within screening limits");
+            if (!bounded) return;
+            lastPrivate[samples % lastPrivate.size()] = sample.privateBytes;
+            ++samples;
+        }
+        if (finished) break;
+    }
+    Check(GetTickCount64() - start >= minimumMs && scans >= minimumScans,
+          "resource soak reaches minimum measured duration and scan count");
+    if (samples >= lastPrivate.size()) {
+        bool increasing = true;
+        const size_t first = samples % lastPrivate.size();
+        for (size_t i = 1; i < lastPrivate.size(); ++i)
+            increasing = increasing &&
+                lastPrivate[(first + i) % lastPrivate.size()] >
+                lastPrivate[(first + i - 1) % lastPrivate.size()];
+        Check(!increasing, "resource soak last five private-byte samples not strictly increasing");
+    } else {
+        Check(!full, "sustained resource soak has at least five measured samples");
+        std::puts("SKIP: short resource soak does not establish a five-sample trend");
+    }
 }
 void TrayLifecycleSmoke(const std::wstring& exe) {
     Child tray;
@@ -1432,7 +1589,9 @@ void TrayLifecycleSmoke(const std::wstring& exe) {
         } else Check(false, "launch duplicate resident");
     } else std::puts("SKIP: ordinary-user resident singleton requires an ordinary token");
     StopOwnedApp(tray, window, hidden ? WM_ENDSESSION : WM_CLOSE, hidden ? TRUE : 0);
-
+}
+void FileInvocationSmoke(const std::wstring& exe, ResourceSoak mode = ResourceSoak::None) {
+    HWND window = nullptr;
     wchar_t directory[MAX_PATH]{}, temp[MAX_PATH]{};
     if (!GetTempPathW(MAX_PATH, directory) || !GetTempFileNameW(directory, L"lpk", 0, temp)) {
         Check(false, "create own temporary file for Explorer invocation"); return;
@@ -1472,10 +1631,24 @@ void TrayLifecycleSmoke(const std::wstring& exe) {
             Check(selected,
                   "Explorer file path selected exactly, including Cyrillic and spaces");
             if (selected && holder.good()) {
-                ProcessDetailsSmoke(window, file.pid);
-                GuiResourceGrowthSmoke(window, file);
+                const int previousFailures = failures;
+                ProcessDetailsSmoke(window, file.pid, mode == ResourceSoak::None);
+                if (mode == ResourceSoak::None) GuiResourceGrowthSmoke(window, file);
+                else if (failures == previousFailures) {
+                    GuiResourceSoak(window, file, mode);
+                    if (failures == previousFailures && OwnsLiveGui(file, window))
+                        ProcessDetailsSmoke(window, file.pid, false);
+                }
             }
-            StopOwnedApp(file, window, WM_CLOSE);
+            StopOwnedApp(file, OwnsLiveGui(file, window) ? window : nullptr, WM_CLOSE);
+            if (mode != ResourceSoak::None) {
+                DWORD threads = 0, children = 0, code = 0;
+                Check(WaitForSingleObject(file.p, 0) == WAIT_OBJECT_0 &&
+                    GetExitCodeProcess(file.p, &code) && code == 0,
+                    "resource soak owned GUI exits normally");
+                Check(AwaitNoGuiChildren(file, false, threads, children),
+                    "resource soak no direct child entries after GUI exit");
+            }
         } else Check(false, "launch Explorer file invocation");
     }
     Check(DeleteFileW(path.c_str()) != FALSE, "remove own GUI test file");
@@ -1494,9 +1667,18 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 3 && std::wstring(argv[1]) == L"--tray-lifecycle-smoke") {
         TrayLifecycleSmoke(argv[2]);
+        FileInvocationSmoke(argv[2]);
         Check(lockpeek::RunUiCompletionRegression(GetModuleHandleW(nullptr), Check) == 0,
               "native completion regression window created and cleaned up");
         std::printf("TRAY LIFECYCLE SMOKE FAILURES: %d\n", failures);
+        return failures ? 10 : 0;
+    }
+    if (argc == 3 && (std::wstring_view(argv[1]) == L"--resource-soak-smoke" ||
+                      std::wstring_view(argv[1]) == L"--resource-soak")) {
+        const auto mode = std::wstring_view(argv[1]) == L"--resource-soak" ?
+            ResourceSoak::Sustained : ResourceSoak::Smoke;
+        FileInvocationSmoke(argv[2], mode);
+        std::printf("RESOURCE SOAK FAILURES: %d\n", failures);
         return failures ? 10 : 0;
     }
     if (argc == 3 && std::wstring(argv[1]) == L"--gui-message-smoke") {

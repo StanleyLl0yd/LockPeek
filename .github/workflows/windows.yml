@@ -125,6 +125,20 @@ jobs:
           $exe=(Resolve-Path './x64/Release/LockPeek.exe').Path
           & .\x64\Release\LockPeekTests.exe --tray-lifecycle-smoke "$exe" 2>&1 | Tee-Object -FilePath '.artifacts/tray-smoke.txt'
           if ($LASTEXITCODE -ne 0) { throw "Tray/file invocation smoke failed: $LASTEXITCODE" }
+      - name: Owned GUI resource soak harness smoke (not sustained client QA)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $exe=(Resolve-Path './x64/Release/LockPeek.exe').Path
+          $runner=(Resolve-Path './x64/Release/LockPeekTests.exe').Path
+          & $runner --resource-soak-smoke "$exe" 2>&1 | Tee-Object -FilePath '.artifacts/resource-soak-smoke.txt'
+          if ($LASTEXITCODE -ne 0) { throw "Resource soak smoke failed: $LASTEXITCODE" }
+          @(
+            "Source commit: $((git rev-parse HEAD).Trim())",
+            "Application SHA256: $((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash)",
+            "Test runner SHA256: $((Get-FileHash -LiteralPath $runner -Algorithm SHA256).Hash)",
+            'QA ONLY: disposable profile/VM; not a release asset'
+          ) | Set-Content -LiteralPath '.artifacts/qa-runner.txt' -Encoding utf8
       - name: Windows PowerShell 5.1 owned-process and verification regressions (hosted)
         shell: powershell
         run: |
@@ -150,3 +164,12 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           include-hidden-files: true
+      - name: Upload separate disposable-VM QA test runner (not a release asset)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: LockPeek-M5-QA-test-runner
+          path: |
+            x64/Release/LockPeekTests.exe
+            .artifacts/qa-runner.txt
+          if-no-files-found: error
+          retention-days: 14
