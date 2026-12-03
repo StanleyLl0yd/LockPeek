@@ -138,6 +138,10 @@ For every test, record PASS/FAIL/NOT-TESTED with screenshots or a reproducible n
 - Compare reports from complete, partial, truncated, canceled and errored scans; target identity availability, reasons and unverified-handle counts must be explicit, with no safety guarantee.
 - Unit tests cover every reason flag, unavailable metadata, both match types and conservative Explorer path eligibility (including aliases and embedded NUL). Hosted tray/file-invocation smoke additionally holds its own temporary file, selects real result rows with the keyboard until it finds the exact PID of its own holder, opens and closes the process details dialog, and verifies read-only snapshot text. Actual clipboard, context menu, full keyboard UX and Shell selection remain client checks.
 
+## M5 bounded GUI resource regression
+
+The existing owned-file GUI fixture performs two warmup scans followed by eight measured rechecks. Each completed scan must retain nonempty results; kernel handle, GDI and USER object counts are sampled through the retained child-process handle. Every sample must stay within two objects of its warmed baseline for each counter. The tolerance permits small transient or lazy allocations, not sustained per-scan growth. This short hosted regression is not proof of leak freedom, worker-process absence, long-duration memory stability or Windows 10/11 client acceptance. No production behavior or test target scope is changed.
+
 ## Remaining manual QA and future release gates
 
 - For future releases, retain the confirmed stable MSVC 14.52+ `/std:c++23` qualification, exact-head required checks, protected squash merge, source-tree and artifact verification. A 14.51 preview-language build is not release-qualified.
