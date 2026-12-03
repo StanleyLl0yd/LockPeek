@@ -1234,7 +1234,9 @@ class App {
     void OpenSettings() {
         if (settingsOpen_) return;
         settingsOpen_ = true;
-        const auto previous = preferences_;
+        const auto previous = LoadPreferences();
+        preferences_.waitNotifications = previous.waitNotifications;
+        ApplyAppearance(previous);
         const bool saved = ShowSettingsDialog(instance_, window_, preferences_, !Ordinary(), PreviewAppearance, this);
         settingsOpen_ = false;
         if (!IsWindow(window_)) return;
@@ -1819,6 +1821,15 @@ private:
             UpdateButtons();
             return 0;
         }
+        case WM_ACTIVATE:
+            if (LOWORD(w) != WA_INACTIVE && list_ && !settingsOpen_) {
+                const auto current = LoadPreferences();
+                if (current != preferences_) {
+                    preferences_.waitNotifications = current.waitNotifications;
+                    ApplyAppearance(current);
+                }
+            }
+            return DefWindowProcW(h, m, w, l);
         case WM_MOVE: RememberPlacement(); return 0;
         case WM_SIZE: Resize(); RememberPlacement(); return 0;
         case WM_EXITSIZEMOVE: PersistPlacement(); return 0;

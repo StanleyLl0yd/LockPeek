@@ -321,6 +321,8 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         state->preview.theme = static_cast<Theme>(theme);
         const bool english = PreferencesEnglish(state->preview);
         if (english != state->english) {
+            SendDlgItemMessageW(dialog, kLanguage, CB_SHOWDROPDOWN, FALSE, 0);
+            SendDlgItemMessageW(dialog, kTheme, CB_SHOWDROPDOWN, FALSE, 0);
             state->english = english;
             LocalizeSettings(dialog, *state);
         }
