@@ -1,15 +1,15 @@
 # LockPeek roadmap
 
-Status: 2026-12-02. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. No forced termination/handle closure in existing releases; M4-C is the explicitly authorized, opt-in design exception subject to safety gates. File ownership evidence is not proof of a deletion lock.
+Status: 2026-12-03. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. No forced termination/handle closure in existing releases; M4-C is the explicitly authorized, opt-in design exception subject to safety gates. File ownership evidence is not proof of a deletion lock.
 
 | Milestone | Target | Status |
 | --- | --- | --- |
 | M1 | 0.1.0–0.1.7 | Core scanner, privilege handling and performance: accepted on owner workload |
 | M2 | 0.1.8–0.1.11 | Native UI, tray, Explorer integration: core client acceptance passed; remaining client matrix in #2 |
 | M3 | 0.2.x | Development published through 0.2.3; client acceptance pending in #2 |
-| M4 | 0.3.x | In progress: extended diagnostics, process information, report usability and explicit lock management (#22) |
-| M5 | 0.9.x | Planned: full repository audit, security audit, leak/compatibility checks, final optimization |
-| M6 | 1.0.0 | Planned: final acceptance, documentation, license and signing decision |
+| M4 | 0.3.x | A/B published through 0.3.1; client acceptance pending; M4-C design only, production NO-GO (#22, #28, #32) |
+| M5 | 0.9.x | Static code/security passes and remediation integrated; runtime evidence and final acceptance pending (#31) |
+| M6 | 1.0.0 | Blocked on mandatory M4/M5 disposition and acceptance; license and signing decision pending |
 
 ## M3 — Everyday usability
 
@@ -23,15 +23,25 @@ Status: 2026-12-02. Scope: a lightweight, portable native Windows diagnostic uti
 Tracked in [#22](https://github.com/StanleyLl0yd/LockPeek/issues/22).
 
 - [x] M4-A (0.3.0 published; client acceptance pending in #2): diagnostic reason reporting, process details, copy path, ordinary-user Explorer location selection and report usability.
-- [ ] M4-B (0.3.1 candidate, #28): separate explicit non-mutating DELETE-access diagnostic; isolated worker, pinned identity and separate path-level failure observations. Publication and client acceptance pending.
-- [ ] M4-C: evaluate and implement optional manual process termination and individual file-handle closure, subject to the following mandatory safety gates:
+- [ ] M4-B (0.3.1 published, #28): separate explicit non-mutating DELETE-access diagnostic; isolated worker, pinned identity and separate path-level failure observations. Engineering qualification and publication complete; actual client acceptance remains pending.
+- [ ] M4-C (#32): evaluate optional manual process termination and individual file-handle closure. Owner authorization covers design; production remains NO-GO until separate review and explicit implementation/release gates. Mandatory safety requirements:
   - Off by default; separate explicit opt-in in Settings and confirmation for every action with data-loss and instability warnings.
   - Revalidate process and selected file/handle identity immediately before acting; refuse stale or ambiguous targets. Document residual races; do not ship handle closure if the safety gate cannot be met.
   - Refuse critical, protected, system and security-service targets. Respect Windows access restrictions; no bypass of protection or privilege boundaries.
   - No automatic destructive actions or bulk closure/termination. Re-scan and report actual outcome, retaining uncertainty.
   - Dedicated negative tests, isolated disposable-process tests, security review and explicit client acceptance before publication.
 
-M3 remains unchanged. M4-C is a planned capability, not an implemented feature. M5 full repository audit and security audit remain mandatory.
+M3 remains unchanged. M4-C is a design-stage capability, not an implemented feature.
+
+## M5 — Repository assurance and runtime verification (0.9.x)
+
+Tracked in [#31](https://github.com/StanleyLl0yd/LockPeek/issues/31). Separate static code/quality and security passes covered all 32 baseline paths. All 21 remediation candidates or documented dispositions are integrated through #33/#34; #35 adds bounded GUI resource regression. The integrated #35 tree was statically checked across all 39 tracked paths and passed exact-head/exact-main CI. Subsequent changes require identity-based final-tree re-verification of every tracked path, with review of all changed/new content.
+
+- [x] Full static passes, findings ledger and protected remediation integration.
+- [x] Short hosted native/GUI regression, including measured kernel/GDI/USER counts.
+- [ ] Independent published-asset byte re-download and verification; distinguish the released 0.3.1 from the newer unreleased M5 tree.
+- [ ] Sustained resource, worker lifecycle and ordinary-token clean Windows 10/11 compatibility evidence on the qualified final candidate; see [test plan](docs/TESTING.md).
+- [ ] Final code and security acceptance (0/2 at this checkpoint), actual client QA and authorized release decision. Static coverage and hosted Windows Server results do not establish client compatibility or long-duration leak freedom. No external certification implied.
 
 ## Gates
 

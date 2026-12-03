@@ -1,0 +1,63 @@
+name: Published release byte verification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release-byte-verification.yml'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-byte-verification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release-bytes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Independently re-download and verify pinned v0.3.1 assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          cd "$work"
+          tag=v0.3.1
+          commit=813e8bbeee769ef90f9ea6ba158df16d239e5de6
+          api=https://api.github.com/repos/StanleyLl0yd/LockPeek
+          base=https://github.com/StanleyLl0yd/LockPeek/releases/download/$tag
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --max-filesize 1048576 "$api/git/ref/tags/$tag" -o tag.json
+          jq -e --arg tag "$tag" --arg commit "$commit" '.ref == ("refs/tags/" + $tag) and .object.type == "commit" and .object.sha == $commit' tag.json >/dev/null
+          for asset in LockPeek.exe LockPeek-v0.3.1-win-x64.zip SHA256SUMS.txt; do
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --max-filesize 1048576 "$base/$asset" -o "$asset"
+          done
+          cat > pinned.sha256 <<'SUMS'
+          17bdb8b6168fe90b6dd93704684df6af14cf84f05c9bd2028e5ae09d42f98fd6  LockPeek.exe
+          6d71df3dd54affb1b023141d866abb1ea90aad6a89de0d527128f638d3a54121  LockPeek-v0.3.1-win-x64.zip
+          1372d6e7332fb7795a7e8c9bfe0aa55b5737df94d58e45087865374eada75dac  SHA256SUMS.txt
+          SUMS
+          sha256sum --strict -c pinned.sha256
+          test "$(wc -c < LockPeek.exe)" -eq 379904
+          test "$(wc -c < LockPeek-v0.3.1-win-x64.zip)" -eq 170205
+          test "$(wc -c < SHA256SUMS.txt)" -eq 173
+          head -n 2 pinned.sha256 > expected-manifest.txt
+          cmp expected-manifest.txt SHA256SUMS.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          with ZipFile("LockPeek-v0.3.1-win-x64.zip") as archive:
+              names = sorted(archive.namelist())
+              if names != ["LockPeek.exe", "README.txt"]:
+                  raise SystemExit("Unexpected or duplicate ZIP members")
+              if archive.testzip() is not None:
+                  raise SystemExit("Corrupt ZIP member")
+              executable = Path("LockPeek.exe").read_bytes()
+              if archive.read("LockPeek.exe") != executable:
+                  raise SystemExit("ZIP executable differs from standalone asset")
+              if not archive.read("README.txt"):
+                  raise SystemExit("Empty ZIP README")
+          PY
+          echo "PASS: pinned tag, all three downloaded asset byte hashes, manifest and ZIP identity"
