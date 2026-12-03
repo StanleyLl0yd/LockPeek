@@ -6,6 +6,7 @@
 #include "../src/placement.h"
 #include "../src/wait_observation.h"
 #include "../src/diagnostics.h"
+#include "../src/completion_slot.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <sddl.h>
@@ -55,7 +56,17 @@ struct Child {
     HANDLE t = nullptr;
     DWORD pid = 0;
     ~Child() {
-        if (p) { WaitForSingleObject(p, 10000); CloseHandle(p); }
+        if (p) {
+            if (WaitForSingleObject(p, 10000) != WAIT_OBJECT_0) {
+                Check(false, "owned test child did not exit within cleanup deadline");
+                // Only the retained object handle from our CreateProcess.
+                const bool requested = TerminateProcess(p, 10) != FALSE;
+                const bool exited = WaitForSingleObject(p, 5000) == WAIT_OBJECT_0;
+                Check(requested || exited, "owned test child cleanup request or prior exit");
+                Check(exited, "owned test child cleanup observed exit");
+            }
+            CloseHandle(p);
+        }
         if (t) CloseHandle(t);
     }
     Child() = default;
@@ -87,10 +98,57 @@ int HoldFile(const wchar_t* filename, const wchar_t* ready, const wchar_t* stop,
     Handle readyEvent(OpenEventW(EVENT_MODIFY_STATE, FALSE, ready));
     Handle stopEvent(OpenEventW(SYNCHRONIZE, FALSE, stop));
     if (!readyEvent.good() || !stopEvent.good()) return 4;
-    SetEvent(readyEvent.get());
-    return WaitForSingleObject(stopEvent.get(), 30000) == WAIT_OBJECT_0 ? 0 : 5;
+    if (!SetEvent(readyEvent.get())) return 5;
+    // Several sequential isolated scans can each consume their watchdog.
+    // Keep an independent finite lifetime in case the test parent disappears.
+    return WaitForSingleObject(stopEvent.get(), 300000) == WAIT_OBJECT_0 ? 0 : 5;
+}
+void CheckHolderExit(const Child& child) {
+    if (!child.p) return;
+    DWORD code = 0;
+    Check(WaitForSingleObject(child.p, 10000) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(child.p, &code) && code == 0,
+        "owned file holder exits cooperatively with success");
 }
 void UnitTests() {
+    {
+        using namespace lockpeek;
+        Check(ClassifyTokenElevation(true, sizeof(TOKEN_ELEVATION), 0) == TokenMode::Ordinary,
+              "verified ordinary token");
+        Check(ClassifyTokenElevation(true, sizeof(TOKEN_ELEVATION), 1) == TokenMode::Elevated,
+              "verified elevated token");
+        Check(ClassifyTokenElevation(false, sizeof(TOKEN_ELEVATION), 0) == TokenMode::Unknown,
+              "failed query is not ordinary");
+        Check(ClassifyTokenElevation(true, sizeof(TOKEN_ELEVATION) - 1, 0) == TokenMode::Unknown,
+              "truncated token reply is not ordinary");
+        Check(ClassifyTokenElevation(true, sizeof(TOKEN_ELEVATION) + 1, 0) == TokenMode::Unknown,
+              "oversized token reply is not ordinary");
+    }
+    {
+        using namespace lockpeek;
+        CompletionSlot<ScanResult> slot;
+        ScanResult selected{};
+        selected.targetVolume = 42;
+        uint32_t error = 0;
+        Check(!slot.Take(1, false, selected, error), "no completion before publication");
+        ScanResult previous{};
+        previous.targetVolume = 17;
+        slot.Publish(1, std::move(previous));
+        Check(!slot.Take(2, false, selected, error) && selected.targetVolume == 42,
+              "wrong generation cannot consume scan");
+        Check(slot.Take(1, true, selected, error) && selected.targetVolume == 42 && !error,
+              "superseded scan does not change current selection");
+        Check(!slot.Take(1, false, selected, error), "duplicate wakeup cannot consume twice");
+        slot.PublishFailure(2, ERROR_NOT_ENOUGH_MEMORY);
+        Check(slot.Take(2, false, selected, error) && error == ERROR_NOT_ENOUGH_MEMORY,
+              "scalar error completion needs no result allocation");
+        Check(!slot.Take(2, false, selected, error), "error completion is one shot");
+        ScanResult next{};
+        next.targetVolume = 33;
+        slot.Publish(3, std::move(next));
+        Check(slot.Take(3, false, selected, error) && !error && selected.targetVolume == 33,
+              "next generation completes after failure");
+    }
     {
         using namespace lockpeek;
         ScanResult diagnostic{};
@@ -405,17 +463,27 @@ void UnitTests() {
           "LPK6 IPC preserves bounded layout while adding skipped-path counter");
     std::array<std::byte, 56> snap{};
     size_t count = 7;
-    Check(!ValidateExtendedHandleBuffer(snap.data(), 15, count) && count == 0,
+    Check(!ValidateExtendedHandleBuffer(snap.data(), snap.size(), 15, count) && count == 0,
           "reject truncated extended-handle header");
-    Check(!ValidateExtendedHandleBuffer(nullptr, 56, count) && count == 0,
+    Check(!ValidateExtendedHandleBuffer(nullptr, 56, 56, count) && count == 0,
           "reject null extended-handle data");
     uintptr_t handleCount = 2;
     std::memcpy(snap.data(), &handleCount, sizeof(handleCount));
-    Check(!ValidateExtendedHandleBuffer(snap.data(), snap.size(), count), "reject bad native count");
+    Check(!ValidateExtendedHandleBuffer(snap.data(), snap.size(), snap.size(), count), "reject bad native count");
     handleCount = 1;
     std::memcpy(snap.data(), &handleCount, sizeof(handleCount));
-    Check(ValidateExtendedHandleBuffer(snap.data(), snap.size(), count) && count == 1,
+    Check(ValidateExtendedHandleBuffer(snap.data(), snap.size(), snap.size(), count) && count == 1,
           "accept bounded native table");
+    Check(!ValidateExtendedHandleBuffer(snap.data(), snap.size(), 55, count) && count == 0,
+          "reject count outside returned native length despite adequate allocation");
+    Check(!ValidateExtendedHandleBuffer(snap.data(), snap.size(), 57, count) && count == 0,
+          "reject reported native length beyond allocation");
+    Check(!ValidateExtendedHandleBuffer(snap.data(), snap.size(), 0, count) && count == 0,
+          "reject absent native returned length");
+    handleCount = 0;
+    std::memcpy(snap.data(), &handleCount, sizeof(handleCount));
+    Check(ValidateExtendedHandleBuffer(snap.data(), snap.size(), 16, count) && count == 0,
+          "accept exactly empty returned native table");
     Check(QuoteArgument(L"a b\\") == L"\"a b\\\\\"", "escape spaces and trailing backslash");
     Check(QuoteArgument(L"a\"b") == L"\"a\\\"b\"", "escape inner quote");
     Check(QuoteArgument(L"документ\\") == L"\"документ\\\\\"", "escape Cyrillic argument and trailing slash");
@@ -459,7 +527,9 @@ void UnitTests() {
         result.win32Error = 0; result.ntstatus = 1;
         Check(evaluate(true, true, true) == WaitObservation::None, "no notification on NTSTATUS error");
         result.ntstatus = 0; result.targetIdentityAvailable = false;
-        Check(evaluate(true, true, true) == WaitObservation::None, "no notification without current identity");
+        Check(evaluate(true, true, true) == WaitObservation::None &&
+              evaluate(true, true, false) == WaitObservation::None,
+              "no notification without current identity, even with prior matches");
         Check(!lockpeek::NotifyWaitObservation(false, WaitObservation::MissingPinned) &&
               !lockpeek::NotifyWaitObservation(true, WaitObservation::None) &&
               !lockpeek::NotifyWaitObservation(true, WaitObservation::Replaced) &&
@@ -604,6 +674,29 @@ void DeleteProbeFaultTests(const std::wstring& path, const lockpeek::TargetIdent
     SetEnvironmentVariableW(fault, nullptr);
 }
 
+// Owner, group and DACL only: ordinary-token QA does not assert SACL equality.
+bool ReadFixtureSecurity(const std::wstring& path, std::wstring& sddl) {
+    constexpr SECURITY_INFORMATION parts =
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    DWORD bytes = 0;
+    if (GetFileSecurityW(path.c_str(), parts, nullptr, 0, &bytes) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || !bytes || bytes > 1024u * 1024u)
+        return false;
+    std::vector<std::byte> storage(bytes);
+    DWORD used = 0;
+    auto* descriptor = reinterpret_cast<PSECURITY_DESCRIPTOR>(storage.data());
+    if (!GetFileSecurityW(path.c_str(), parts, descriptor, bytes, &used) ||
+        !IsValidSecurityDescriptor(descriptor)) return false;
+    struct LocalString {
+        LPWSTR text = nullptr;
+        ~LocalString() { if (text) LocalFree(text); }
+    } value;
+    if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1,
+        parts, &value.text, nullptr) || !value.text) return false;
+    sddl = value.text;
+    return true;
+}
+
 void IntegrationTests() {
     wchar_t directory[MAX_PATH + 1]{};
     if (!GetTempPathW(MAX_PATH, directory)) { Check(false, "get temporary directory"); return; }
@@ -632,6 +725,16 @@ void IntegrationTests() {
                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
         Check(h.good() && GetFileTime(h.get(), nullptr, nullptr, &originalWrite), "record fixture write timestamp");
     }
+    wchar_t volumeRoot[MAX_PATH + 1]{};
+    DWORD volumeFlags = 0;
+    const bool volumeKnown = GetVolumePathNameW(path.c_str(), volumeRoot, MAX_PATH + 1) &&
+        GetVolumeInformationW(volumeRoot, nullptr, 0, nullptr, nullptr, &volumeFlags, nullptr, 0);
+    Check(volumeKnown, "identify disposable fixture filesystem ACL support");
+    const bool checkAcl = volumeKnown && (volumeFlags & FILE_PERSISTENT_ACLS);
+    std::wstring originalSecurity;
+    const bool recordedSecurity = checkAcl && ReadFixtureSecurity(path, originalSecurity);
+    if (checkAcl) Check(recordedSecurity, "record fixture owner, group and DACL");
+    else if (volumeKnown) std::puts("SKIP: fixture filesystem has no persistent ACL support");
     const auto basename = std::wstring(L"Local\\LockPeek-") + std::to_wstring(GetCurrentProcessId()) + L"-" +
                           std::to_wstring(GetTickCount64());
     const auto r1 = basename + L"-ready1", r2 = basename + L"-ready2",
@@ -697,13 +800,15 @@ void IntegrationTests() {
                       "recognize holders through hard link by volume/file ID");
             }
         }
-        SetEvent(quit.get()); // Child destructors join and close process handles.
+        Check(SetEvent(quit.get()) != FALSE, "signal both owned holders to stop");
+        CheckHolderExit(a);
+        CheckHolderExit(b);
     }
     const auto cleared = lockpeek::RunIsolatedScan(path, nullptr);
     DescribeScan("cleared", cleared);
     Check(!cleared.win32Error && !cleared.timeout, "recheck after holders exit");
     Check(cleared.hits.empty(), "no stale holders after processes exited");
-    ResetEvent(quit.get());
+    Check(ResetEvent(quit.get()) != FALSE, "reset owned fixture stop event");
     {
         Child permissive;
         const bool launched = LaunchHold(path, r3, stop, permissive, true) &&
@@ -729,7 +834,8 @@ void IntegrationTests() {
             Check(lockpeek::RunIsolatedDeleteProbe(path, {scan.targetVolume, scan.targetFileId}, &canceled).status ==
                   lockpeek::DeleteProbeStatus::Canceled, "pre-canceled probe does not launch worker");
         }
-        SetEvent(quit.get());
+        Check(SetEvent(quit.get()) != FALSE, "signal permissive holder to stop");
+        CheckHolderExit(permissive);
     }
     const lockpeek::TargetIdentity expected{cleared.targetVolume, cleared.targetFileId};
     {
@@ -744,6 +850,11 @@ void IntegrationTests() {
               CompareFileTime(&afterWrite, &originalWrite) == 0 &&
               GetFileAttributesW(path.c_str()) == originalAttributes,
               "probe preserves contents, attributes and write time and closes its DELETE handle");
+    }
+    if (checkAcl) {
+        std::wstring afterSecurity;
+        Check(recordedSecurity && ReadFixtureSecurity(path, afterSecurity) &&
+            afterSecurity == originalSecurity, "probe preserves fixture owner, group and DACL");
     }
     const auto saved = path + L"-original";
     if (MoveFileW(path.c_str(), saved.c_str())) {
@@ -1117,37 +1228,50 @@ void ProcessDetailsSmoke(HWND window, DWORD appPid) {
     }
     Check(ready, "file invocation displays own test-file holder after completed scan");
     if (!ready) return;
-    DWORD_PTR ignored = 0, selected = 0;
-    const bool key = SendMessageTimeoutW(list, WM_KEYDOWN, VK_HOME, 0,
-        SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &ignored) != 0;
-    const bool row = key && SendMessageTimeoutW(list, LVM_GETNEXTITEM, static_cast<WPARAM>(-1),
-        LVNI_SELECTED, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &selected) &&
-        static_cast<INT_PTR>(selected) >= 0;
-    Check(row, "native list keyboard selects a process row");
-    if (!row) return;
-    const bool opened = PostMessageW(list, WM_KEYDOWN, VK_RETURN, 0) != FALSE;
-    ProcessDialogSearch search{appPid, window};
-    for (int i = 0; opened && !search.dialog && i < 80; ++i) {
-        EnumWindows(FindProcessDialog, reinterpret_cast<LPARAM>(&search));
-        if (!search.dialog) Sleep(50);
+    Check(count <= lockpeek::kMaxHits, "GUI result row count is bounded");
+    if (count > lockpeek::kMaxHits) return;
+    const std::wstring expectedPid = L"\r\nPID " + std::to_wstring(GetCurrentProcessId()) + L"\r\n";
+    bool foundExpected = false;
+    // WM_GETTEXT is system-marshaled; do not send foreign LVM_GETITEMTEXT
+    // pointers or allocate memory in the application process.
+    for (DWORD_PTR expectedRow = 0; expectedRow < count; ++expectedRow) {
+        DWORD_PTR ignored = 0, selected = 0;
+        const bool key = SendMessageTimeoutW(list, WM_KEYDOWN, expectedRow ? VK_DOWN : VK_HOME, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &ignored) != 0;
+        const bool row = key && SendMessageTimeoutW(list, LVM_GETNEXTITEM, static_cast<WPARAM>(-1),
+            LVNI_SELECTED, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &selected) &&
+            selected == expectedRow;
+        Check(row, "native list keyboard selects expected process row");
+        if (!row) return;
+        const bool opened = PostMessageW(list, WM_KEYDOWN, VK_RETURN, 0) != FALSE;
+        ProcessDialogSearch search{appPid, window};
+        for (int i = 0; opened && !search.dialog && i < 80; ++i) {
+            EnumWindows(FindProcessDialog, reinterpret_cast<LPARAM>(&search));
+            if (!search.dialog) Sleep(50);
+        }
+        Check(search.dialog != nullptr, "Enter opens read-only process details");
+        if (!search.dialog) return;
+        const HWND field = GetDlgItem(search.dialog, 324);
+        wchar_t text[4096]{};
+        DWORD_PTR copied = 0;
+        const bool read = field && SendMessageTimeoutW(field, WM_GETTEXT, std::size(text),
+            reinterpret_cast<LPARAM>(text), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &copied) && copied > 0;
+        const std::wstring detail(text);
+        const bool evidence = read && (GetWindowLongPtrW(field, GWL_STYLE) & ES_READONLY) &&
+              detail.find(L"PID ") != std::wstring::npos &&
+              (detail.find(L"not a live process query") != std::wstring::npos ||
+               detail.find(L"не текущий запрос к процессу") != std::wstring::npos);
+        Check(evidence, "process dialog contains read-only snapshot evidence and caveat");
+        foundExpected = evidence && detail.find(expectedPid) != std::wstring::npos;
+        PostMessageW(search.dialog, WM_CLOSE, 0, 0);
+        for (int i = 0; i < 80 && (IsWindow(search.dialog) || !IsWindowEnabled(window)); ++i) Sleep(50);
+        const bool closed = !IsWindow(search.dialog) && IsWindowEnabled(window);
+        Check(closed, "process details closes and restores owner");
+        if (!closed) return;
+        if (foundExpected) break;
     }
-    Check(search.dialog != nullptr, "Enter opens read-only process details");
-    if (!search.dialog) return;
-    const HWND field = GetDlgItem(search.dialog, 324);
-    wchar_t text[4096]{};
-    DWORD_PTR copied = 0;
-    const bool read = field && SendMessageTimeoutW(field, WM_GETTEXT, std::size(text),
-        reinterpret_cast<LPARAM>(text), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &copied) && copied > 0;
-    const std::wstring detail(text);
-    Check(read && (GetWindowLongPtrW(field, GWL_STYLE) & ES_READONLY) &&
-          detail.find(L"PID ") != std::wstring::npos &&
-          (detail.find(L"not a live process query") != std::wstring::npos ||
-           detail.find(L"не текущий запрос к процессу") != std::wstring::npos),
-          "process dialog contains read-only snapshot evidence and caveat");
-    PostMessageW(search.dialog, WM_CLOSE, 0, 0);
-    for (int i = 0; i < 80 && (IsWindow(search.dialog) || !IsWindowEnabled(window)); ++i) Sleep(50);
-    Check(!IsWindow(search.dialog) && IsWindowEnabled(window), "process details closes and restores owner");
-    if (!IsWindow(search.dialog) && IsWindowEnabled(window)) DeleteProbeGuiSmoke(window);
+    Check(foundExpected, "process details identifies exact PID of own disposable test-file holder");
+    if (foundExpected) DeleteProbeGuiSmoke(window);
 }
 void TrayLifecycleSmoke(const std::wstring& exe) {
     Child tray;

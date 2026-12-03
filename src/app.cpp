@@ -8,6 +8,7 @@
 #include "placement.h"
 #include "wait_observation.h"
 #include "diagnostics.h"
+#include "completion_slot.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -40,6 +41,7 @@ constexpr UINT kTrayOpen = 201, kTrayChoose = 202, kTrayRegister = 203,
 constexpr wchar_t kTrayMutex[] = L"Local\\StanleyLl0yd.LockPeek.Tray.1";
 constexpr UINT_PTR kWaitTimer = 1;
 constexpr UINT_PTR kCopyFeedbackTimer = 2;
+constexpr UINT_PTR kCompletionTimer = 3;
 constexpr UINT kProcessDetails = 401, kProcessCopyPath = 402, kProcessReveal = 403;
 constexpr int kChoose = 101;
 constexpr int kRetry = 102;
@@ -68,7 +70,8 @@ class App {
     HIMAGELIST rowHeightImages_ = nullptr;
     enum class Tone { Neutral, Active, Caution, Error };
     Tone tone_ = Tone::Neutral;
-    bool highContrast_ = false, dark_ = false, elevated_ = false;
+    bool highContrast_ = false, dark_ = false;
+    TokenMode tokenMode_ = TokenMode::Unknown;
     bool resident_ = false, trayAdded_ = false, trayVersion4_ = false;
     UINT taskbarCreated_ = 0;
     HANDLE trayMutex_ = nullptr;
@@ -94,15 +97,14 @@ class App {
     // Cross-thread results stay in process-owned memory; no pointer travels in
     // a WM_APP message that another process could forge.
     std::mutex resultMutex_;
-    std::unique_ptr<ScanResult> pendingResult_;
+    CompletionSlot<ScanResult> pendingResult_;
     struct PendingDeleteProbe {
         TargetIdentity expected{};
         DeleteProbeResult observation{};
     };
-    std::optional<PendingDeleteProbe> pendingDeleteProbe_;
+    CompletionSlot<PendingDeleteProbe> pendingDeleteProbe_;
     DeleteProbeResult deleteProbe_{};
     bool probeBusy_ = false;
-    uint64_t pendingGeneration_ = 0;
     volatile LONG stop_ = 0;
     bool busy_ = false;
     bool pending_ = false;
@@ -373,7 +375,7 @@ class App {
         EnableWindow(wait_, !selected_.empty() && !probeBusy_);
         EnableWindow(deleteProbeButton_, CanDeleteProbe());
         EnableWindow(copy_, !selected_.empty() && !busy_);
-        EnableWindow(elevate_, !busy_ && !elevated_);
+        EnableWindow(elevate_, !busy_ && Ordinary());
         SetWindowTextW(wait_, waiting_ ? Text(L"Stop waiting", L"Остановить ожидание") :
                                        Text(L"Wait for release", L"Ждать освобождения"));
         std::wstring metrics;
@@ -392,16 +394,8 @@ class App {
         for (HWND button : {choose_, retry_, wait_, copy_, elevate_, deleteProbeButton_}) InvalidateRect(button, nullptr, TRUE);
         InvalidateRect(list_, nullptr, TRUE);
     }
-    static bool Elevated() {
-        HANDLE token = nullptr;
-        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-        TOKEN_ELEVATION elevation{};
-        DWORD size = 0;
-        const bool elevated = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) &&
-                              elevation.TokenIsElevated != 0;
-        CloseHandle(token);
-        return elevated;
-    }
+    bool Ordinary() const noexcept { return tokenMode_ == TokenMode::Ordinary; }
+    bool ElevatedMode() const noexcept { return tokenMode_ == TokenMode::Elevated; }
     void ShowStatus(const std::wstring& title, const std::wstring& detail = {}, Tone tone = Tone::Neutral) {
         tone_ = tone;
         if (status_) SetWindowTextW(status_, title.c_str());
@@ -511,7 +505,7 @@ class App {
         if (!NotifyWaitObservation(preferences_.waitNotifications, observation)) return;
         // Only the ordinary resident owns a notification icon. Separate
         // and elevated windows use bounded taskbar attention instead.
-        if (resident_ && trayAdded_ && !elevated_) {
+        if (resident_ && trayAdded_ && Ordinary()) {
             NOTIFYICONDATAW icon{};
             icon.cbSize = sizeof(icon);
             icon.hWnd = window_;
@@ -530,6 +524,7 @@ class App {
         FlashWindowEx(&flash);
     }
     void Finish() {
+        KillTimer(window_, kCompletionTimer);
         if (thread_.joinable()) thread_.join();
         busy_ = false;
         if (pending_) {
@@ -590,6 +585,22 @@ class App {
         if (!result_.hits.empty()) hadMatches_ = true;
         UpdateButtons();
     }
+    DWORD ArmCompletionTimer() {
+        SetLastError(ERROR_SUCCESS);
+        if (SetTimer(window_, kCompletionTimer, 200, nullptr)) return ERROR_SUCCESS;
+        const DWORD error = GetLastError();
+        return error ? error : ERROR_GEN_FAILURE;
+    }
+    void FailScanStart(DWORD error) {
+        KillTimer(window_, kCompletionTimer);
+        busy_ = waiting_ = false;
+        KillTimer(window_, kWaitTimer);
+        result_ = {};
+        result_.win32Error = error;
+        result_.partial = true;
+        RefreshList();
+        UpdateButtons();
+    }
     void Start() {
         if (selected_.empty()) return;
         deleteProbe_ = {};
@@ -605,38 +616,37 @@ class App {
         KillTimer(window_, kCopyFeedbackTimer);
         SetWindowTextW(copy_, Text(L"Copy report", L"Копировать отчёт"));
         const auto currentGeneration = generation_;
-        const auto path = selected_;
         HWND destination = window_;
         ShowStatus(Text(L"Scanning handles…", L"Проверка дескрипторов…"),
                    Text(L"Checking file handles. You can choose a different file.",
                         L"Проверяются файловые дескрипторы. Можно выбрать другой файл."), Tone::Active);
         UpdateButtons();
+        const DWORD timerError = ArmCompletionTimer();
+        if (timerError) { FailScanStart(timerError); return; }
         try {
-            thread_ = std::thread([this, destination, path, currentGeneration]() {
-                std::unique_ptr<ScanResult> scan;
+            thread_ = std::thread([this, destination, path = selected_, currentGeneration]() {
+                uint32_t error = 0;
                 try {
-                    scan = std::make_unique<ScanResult>(RunIsolatedScan(path, &stop_));
-                } catch (const std::bad_alloc&) {
-                    scan.reset(new (std::nothrow) ScanResult{});
-                    if (scan) { scan->win32Error = ERROR_NOT_ENOUGH_MEMORY; scan->partial = true; }
-                } catch (...) {
-                    scan.reset(new (std::nothrow) ScanResult{});
-                    if (scan) { scan->win32Error = ERROR_GEN_FAILURE; scan->partial = true; }
-                }
-                {
+                    auto scan = RunIsolatedScan(path, &stop_);
                     std::lock_guard<std::mutex> lock(resultMutex_);
-                    pendingGeneration_ = currentGeneration;
-                    pendingResult_ = std::move(scan);
+                    pendingResult_.Publish(currentGeneration, std::move(scan));
+                } catch (const std::bad_alloc&) {
+                    error = ERROR_NOT_ENOUGH_MEMORY;
+                } catch (...) {
+                    error = ERROR_GEN_FAILURE;
                 }
-                // Only a wakeup token is posted, never a heap pointer.
+                if (error) {
+                    std::lock_guard<std::mutex> lock(resultMutex_);
+                    pendingResult_.PublishFailure(currentGeneration, error);
+                }
+                // A failed post does not lose the owned completion.
                 PostMessageW(destination, kResultMessage,
                              static_cast<WPARAM>(currentGeneration), 0);
             });
+        } catch (const std::bad_alloc&) {
+            FailScanStart(ERROR_NOT_ENOUGH_MEMORY);
         } catch (...) {
-            busy_ = false;
-            result_.win32Error = ERROR_NOT_ENOUGH_MEMORY;
-            UpdateButtons();
-            RefreshList();
+            FailScanStart(ERROR_GEN_FAILURE);
         }
     }
     void StartDeleteProbe() {
@@ -646,7 +656,6 @@ class App {
         busy_ = probeBusy_ = true;
         deleteProbe_ = {};
         const auto currentGeneration = ++generation_;
-        const auto path = selected_;
         const TargetIdentity expected{result_.targetVolume, result_.targetFileId};
         HWND destination = window_;
         KillTimer(window_, kCopyFeedbackTimer);
@@ -654,8 +663,15 @@ class App {
         ShowStatus(Text(L"Checking DELETE access…", L"Проверка DELETE-доступа…"),
                    Text(L"Explicit open only; no deletion or rename.", L"Только открытие; без удаления и переименования."), Tone::Active);
         UpdateButtons();
+        const DWORD timerError = ArmCompletionTimer();
+        if (timerError) {
+            busy_ = probeBusy_ = false;
+            deleteProbe_ = {DeleteProbeStatus::Unavailable, timerError};
+            ShowDeleteProbe();
+            return;
+        }
         try {
-            thread_ = std::thread([this, destination, path, expected, currentGeneration]() {
+            thread_ = std::thread([this, destination, path = selected_, expected, currentGeneration]() {
                 DeleteProbeResult probe{DeleteProbeStatus::Unavailable, ERROR_GEN_FAILURE};
                 try {
                     probe = RunIsolatedDeleteProbe(path, expected, &stop_);
@@ -664,14 +680,14 @@ class App {
                 } catch (...) {}
                 {
                     std::lock_guard<std::mutex> lock(resultMutex_);
-                    pendingGeneration_ = currentGeneration;
-                    pendingDeleteProbe_ = PendingDeleteProbe{expected, probe};
+                    pendingDeleteProbe_.Publish(currentGeneration, PendingDeleteProbe{expected, probe});
                 }
                 PostMessageW(destination, kResultMessage, static_cast<WPARAM>(currentGeneration), 0);
             });
         } catch (...) {
+            KillTimer(window_, kCompletionTimer);
             busy_ = probeBusy_ = false;
-            deleteProbe_ = {DeleteProbeStatus::Unavailable, ERROR_NOT_ENOUGH_MEMORY};
+            deleteProbe_ = {DeleteProbeStatus::Unavailable, ERROR_GEN_FAILURE};
             ShowDeleteProbe();
         }
     }
@@ -682,6 +698,7 @@ class App {
         UpdateButtons();
     }
     void FinishDeleteProbe(const PendingDeleteProbe& probe, uint64_t requestedGeneration) {
+        KillTimer(window_, kCompletionTimer);
         if (thread_.joinable()) thread_.join();
         busy_ = probeBusy_ = false;
         // A new selection supersedes the whole observation, including failures.
@@ -698,6 +715,29 @@ class App {
         }
         deleteProbe_ = probe.observation;
         ShowDeleteProbe();
+    }
+    void DrainCompletion() {
+        if (!busy_) return;
+        uint32_t error = 0;
+        if (probeBusy_) {
+            PendingDeleteProbe incoming{};
+            {
+                std::lock_guard<std::mutex> lock(resultMutex_);
+                if (!pendingDeleteProbe_.Take(generation_, false, incoming, error)) return;
+            }
+            FinishDeleteProbe(incoming, generation_);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(resultMutex_);
+            if (!pendingResult_.Take(generation_, pending_, result_, error)) return;
+        }
+        if (!pending_ && error) {
+            result_ = {};
+            result_.win32Error = error;
+            result_.partial = true;
+        }
+        Finish();
     }
     void Select(const std::wstring& path) {
         if (path.empty()) return;
@@ -915,7 +955,7 @@ class App {
     }
     void RevealProcessLocation(int row) {
         const auto index = ProcessIndex(row);
-        if (!index || elevated_ || !RecordedImageAvailable(result_.hits[*index])) return;
+        if (!index || !Ordinary() || !RecordedImageAvailable(result_.hits[*index])) return;
         const auto path = result_.hits[*index].image;
         settingsOpen_ = true;
         const HRESULT result = RevealRecordedExecutable(path);
@@ -954,7 +994,7 @@ class App {
         AppendMenuW(menu, MF_STRING, kProcessDetails, Text(L"Process details", L"Сведения о процессе"));
         AppendMenuW(menu, MF_STRING | (RecordedImageAvailable(result_.hits[*index]) ? MF_ENABLED : MF_GRAYED),
             kProcessCopyPath, Text(L"Copy executable path", L"Копировать путь программы"));
-        AppendMenuW(menu, MF_STRING | (!elevated_ && RecordedImageAvailable(result_.hits[*index]) &&
+        AppendMenuW(menu, MF_STRING | (Ordinary() && RecordedImageAvailable(result_.hits[*index]) &&
             RevealPathEligible(result_.hits[*index].image) ? MF_ENABLED : MF_GRAYED),
             kProcessReveal, Text(L"Open recorded location in Explorer", L"Открыть расположение в Проводнике"));
         SetMenuDefaultItem(menu, kProcessDetails, FALSE);
@@ -969,7 +1009,7 @@ class App {
         else if (action == kProcessReveal) RevealProcessLocation(row);
     }
     void Elevate() {
-        if (busy_ || elevated_ || Elevated()) return;
+        if (busy_ || !Ordinary() || RequireOrdinaryToken() != ERROR_SUCCESS) return;
         std::wstring exe(32768, L'\0');
         DWORD n = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
         if (!n || n >= exe.size()) return;
@@ -1020,7 +1060,7 @@ class App {
         trayAdded_ = trayVersion4_ = false;
     }
     void RememberPlacement() {
-        if (elevated_ || restoringPlacement_) return;
+        if (!Ordinary() || restoringPlacement_) return;
         const auto next = CaptureWindowPlacement(window_, WindowDpi(window_));
         if (!next) return;
         if (normalPlacement_ && normalPlacement_->x == next->x && normalPlacement_->y == next->y &&
@@ -1031,7 +1071,7 @@ class App {
     }
     void PersistPlacement() {
         RememberPlacement();
-        if (!elevated_ && placementDirty_ && normalPlacement_ &&
+        if (Ordinary() && placementDirty_ && normalPlacement_ &&
             SaveWindowPlacement(*normalPlacement_) == ERROR_SUCCESS)
             placementDirty_ = false;
     }
@@ -1061,7 +1101,7 @@ class App {
     void OpenSettings() {
         if (settingsOpen_) return;
         settingsOpen_ = true;
-        const bool saved = ShowSettingsDialog(instance_, window_, english_, elevated_);
+        const bool saved = ShowSettingsDialog(instance_, window_, english_, !Ordinary());
         settingsOpen_ = false;
         if (!IsWindow(window_)) return;
         if (saved) {
@@ -1088,7 +1128,7 @@ class App {
         AppendMenuW(menu, MF_STRING, kTraySettings, Text(L"Settings…", L"Настройки…"));
         AppendMenuW(menu, MF_STRING, kTrayAbout, Text(L"About / help…", L"О программе / справка…"));
         SetMenuDefaultItem(menu, kTrayOpen, FALSE);
-        if (!elevated_) {
+        if (Ordinary()) {
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, kTrayRegister,
                 Text(L"Add / refresh Explorer menu", L"Добавить / обновить меню Проводника"));
@@ -1111,7 +1151,7 @@ class App {
         case kTrayAbout: OpenAbout(); break;
         case kTrayRegister:
         case kTrayUnregister: {
-            if (elevated_) break;
+            if (!Ordinary()) break;
             integrationError_ = SetExplorerMenu(action == kTrayRegister);
             const std::wstring message = integrationError_ ?
                 Text(L"Explorer integration error: ", L"Ошибка интеграции с Проводником: ") +
@@ -1133,7 +1173,7 @@ public:
     explicit App(HINSTANCE instance) : instance_(instance) {
         preferences_ = LoadPreferences();
         english_ = PreferencesEnglish(preferences_);
-        elevated_ = Elevated();
+        tokenMode_ = QueryTokenMode().mode;
     }
     ~App() {
         InterlockedExchange(&stop_, 1);
@@ -1150,7 +1190,7 @@ public:
         // Explorer's medium-integrity notification callbacks are not an
         // activation channel for elevated windows. Never hide an elevated
         // instance behind an icon that would require relaxing UIPI.
-        resident_ = resident && !elevated_;
+        resident_ = resident && Ordinary();
         if (resident_) {
             trayMutex_ = CreateMutexW(nullptr, FALSE, kTrayMutex);
             if (trayMutex_ && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
@@ -1188,7 +1228,7 @@ public:
         if (!window_) return 2;
         normalPlacement_ = LoadWindowPlacement();
         RestorePlacement();
-        if (resident_ && !elevated_) integrationError_ = EnsureExplorerMenu();
+        if (resident_ && Ordinary()) integrationError_ = EnsureExplorerMenu();
         if (!resident_ || !AddTrayIcon()) {
             ShowWindow(window_, show == SW_HIDE ? SW_SHOWNORMAL : show);
             UpdateWindow(window_);
@@ -1223,7 +1263,7 @@ private:
         RECT rect = draw.rcItem;
         FillRect(draw.hDC, &rect, backgroundBrush_ ? backgroundBrush_ : GetSysColorBrush(COLOR_WINDOW));
         // A concise badge, with a text label so color is never the only signal.
-        const COLORREF color = elevated_ && !highContrast_ ? accent_ : muted_;
+        const COLORREF color = !Ordinary() && !highContrast_ ? accent_ : muted_;
         Rounded(draw.hDC, rect, surface_, border_, 24);
         const int saved = SaveDC(draw.hDC);
         if (!saved) return;
@@ -1277,7 +1317,7 @@ private:
         wchar_t label[128]{};
         GetWindowTextW(button, label, static_cast<int>(std::size(label)));
         InflateRect(&rect, -U(6), 0);
-        if (button == elevate_ && !elevated_ && !disabled) {
+        if (button == elevate_ && Ordinary() && !disabled) {
             const HICON shield = LoadIconW(nullptr, IDI_SHIELD);
             if (shield) {
                 SIZE textSize{};
@@ -1477,8 +1517,9 @@ private:
         }
         case WM_CREATE: {
             title_ = Make(L"STATIC", L"LockPeek", SS_LEFT | SS_NOPREFIX);
-            mode_ = Make(L"STATIC", elevated_ ? Text(L"Administrator mode", L"Режим администратора") :
-                                                Text(L"Standard mode", L"Обычный режим"), SS_OWNERDRAW, kModeLabel);
+            mode_ = Make(L"STATIC", ElevatedMode() ? Text(L"Administrator mode", L"Режим администратора") :
+                Ordinary() ? Text(L"Standard mode", L"Обычный режим") :
+                Text(L"Token unverified", L"Токен не проверен"), SS_OWNERDRAW, kModeLabel);
             settings_ = Make(L"BUTTON", Text(L"Settings", L"Настройки"), WS_TABSTOP | BS_OWNERDRAW, kSettingsButton);
             hint_ = Make(L"STATIC", Text(L"Find processes that have a file open",
                                           L"Найдите процессы, открывшие выбранный файл"), SS_LEFT);
@@ -1509,8 +1550,9 @@ private:
             copy_ = Make(L"BUTTON", Text(L"Copy report", L"Копировать отчёт"), WS_TABSTOP | BS_OWNERDRAW, kCopy);
             deleteProbeButton_ = Make(L"BUTTON", Text(L"DELETE access", L"DELETE-доступ"),
                                       WS_TABSTOP | BS_OWNERDRAW, kDeleteProbeButton);
-            elevate_ = Make(L"BUTTON", elevated_ ? Text(L"Elevated", L"Повышенные права") :
-                            Text(L"Run as admin", L"Повысить права"), WS_TABSTOP | BS_OWNERDRAW, kElevate);
+            elevate_ = Make(L"BUTTON", ElevatedMode() ? Text(L"Elevated", L"Повышенные права") :
+                Ordinary() ? Text(L"Run as admin", L"Повысить права") :
+                Text(L"Unavailable", L"Недоступно"), WS_TABSTOP | BS_OWNERDRAW, kElevate);
             for (HWND child : {file_, list_, choose_, retry_, wait_, copy_, elevate_, settings_, deleteProbeButton_}) {
                 if (!child || !SetWindowSubclass(child, UiChildProc, kUiSubclass, reinterpret_cast<DWORD_PTR>(this))) return -1;
             }
@@ -1594,7 +1636,7 @@ private:
             const bool muted = control == hint_ || control == fileLabel_ || control == statusDetails_ || control == metrics_;
             SetBkMode(dc, OPAQUE);
             SetBkColor(dc, panel ? surface_ : background_);
-            SetTextColor(dc, control == mode_ && !highContrast_ && elevated_ ? accent_ : muted ? muted_ : ink_);
+            SetTextColor(dc, control == mode_ && !highContrast_ && !Ordinary() ? accent_ : muted ? muted_ : ink_);
             return reinterpret_cast<LRESULT>(panel ?
                 (surfaceBrush_ ? surfaceBrush_ : GetSysColorBrush(COLOR_WINDOW)) :
                 (backgroundBrush_ ? backgroundBrush_ : GetSysColorBrush(COLOR_WINDOW)));
@@ -1668,35 +1710,16 @@ private:
             }
             return 0;
         case WM_TIMER:
+            if (w == kCompletionTimer) { DrainCompletion(); return 0; }
             if (w == kWaitTimer && waiting_ && !busy_) Start();
             if (w == kCopyFeedbackTimer) {
                 KillTimer(h, kCopyFeedbackTimer);
                 SetWindowTextW(copy_, Text(L"Copy report", L"Копировать отчёт"));
             }
             return 0;
-        case kResultMessage: {
-            if (l != 0 || static_cast<uint64_t>(w) != generation_) return 0;
-            if (probeBusy_) {
-                std::optional<PendingDeleteProbe> incomingProbe;
-                {
-                    std::lock_guard<std::mutex> lock(resultMutex_);
-                    if (pendingGeneration_ != generation_ || !pendingDeleteProbe_) return 0;
-                    incomingProbe = pendingDeleteProbe_;
-                    pendingDeleteProbe_.reset();
-                }
-                FinishDeleteProbe(*incomingProbe, static_cast<uint64_t>(w));
-                return 0;
-            }
-            std::unique_ptr<ScanResult> incoming;
-            {
-                std::lock_guard<std::mutex> lock(resultMutex_);
-                if (pendingGeneration_ != generation_ || !pendingResult_) return 0;
-                incoming = std::move(pendingResult_);
-            }
-            result_ = std::move(*incoming);
-            Finish();
+        case kResultMessage:
+            if (l == 0 && static_cast<uint64_t>(w) == generation_) DrainCompletion();
             return 0;
-        }
         case WM_CLOSE:
             if (settingsOpen_) return 0;
             if (resident_ && trayAdded_) { HideMainWindow(); return 0; }
@@ -1710,6 +1733,7 @@ private:
             if (w) { PersistPlacement(); DestroyWindow(h); }
             return 0;
         case WM_DESTROY: {
+            KillTimer(h, kCompletionTimer);
             RemoveTrayIcon();
             InterlockedExchange(&stop_, 1);
             if (thread_.joinable()) thread_.join();

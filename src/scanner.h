@@ -148,7 +148,7 @@ bool ShouldFallbackToPath(bool targetIdentityAvailable) noexcept;
 size_t ScanShardForObject(uintptr_t object, size_t position, size_t workers) noexcept;
 // Fairly interleave handles by PID while retaining original order within each PID.
 std::vector<size_t> FairHandleOrder(const std::vector<uint32_t>& pids);
-bool ValidateExtendedHandleBuffer(const void* data, size_t bytes, size_t& count) noexcept;
+bool ValidateExtendedHandleBuffer(const void* data, size_t capacity, size_t bytes, size_t& count) noexcept;
 std::wstring NormalizePath(const std::wstring& path);
 std::wstring QuoteArgument(const std::wstring& s);
 ScanResult ScanHandles(const std::wstring& filename); // INTERNAL SUBPROCESS ONLY
