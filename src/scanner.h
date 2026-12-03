@@ -52,6 +52,10 @@ struct ScanResult {
     uint32_t examinedHandles = 0;
     uint32_t cachedNegativeHandles = 0;
     uint32_t skippedPathQueries = 0; // file ID unknown for candidate, target ID verified
+    uint32_t inaccessibleHandleCandidates = 0;
+    uint32_t duplicateFailures = 0;
+    uint32_t unknownFileTypes = 0;
+    uint32_t unavailablePaths = 0;
     uint32_t elapsedMs = 0;
     DebugPrivilegeStatus debugPrivilegeStatus = DebugPrivilegeStatus::NotElevated;
     uint32_t debugPrivilegeError = 0;
@@ -63,7 +67,7 @@ struct ScanResult {
 };
 
 // Fixed-size, versioned IPC payload. No C++ objects or pointers cross the pipe.
-constexpr uint32_t kMagic = 0x364B504C; // LPK6: conservative path query suppression
+constexpr uint32_t kMagic = 0x374B504C; // LPK7: disjoint candidate inspection failure counters
 struct WireHit {
     uint32_t pid;
     uint32_t match;
@@ -95,14 +99,18 @@ struct WireResult {
     uint32_t slowestOperationMs = 0;
     uint32_t slowestOperationPid = 0;
     uint32_t slowestOperationStage = 0;
-    uint32_t skippedPathQueries = 0; // previously alignment padding, fixed IPC size unchanged
+    uint32_t skippedPathQueries = 0;
+    uint32_t inaccessibleHandleCandidates = 0;
+    uint32_t duplicateFailures = 0;
+    uint32_t unknownFileTypes = 0;
+    uint32_t unavailablePaths = 0;
     uint64_t targetVolume = 0;
     std::array<uint8_t, 16> targetFileId{};
     WireHit hits[kMaxHits]{};
     WireInaccessible inaccessibleDetails[kMaxInaccessibleDetails]{};
 };
 static_assert(sizeof(WireHit) == 16);
-static_assert(sizeof(WireResult) == 104 + 16 * kMaxHits + 16 * kMaxInaccessibleDetails);
+static_assert(sizeof(WireResult) == 120 + 16 * kMaxHits + 16 * kMaxInaccessibleDetails);
 static_assert(sizeof(WireResult) <= 8192, "Worker must fit pipe buffer");
 
 // A separately requested DELETE-access observation, never a deletion operation.

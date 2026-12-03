@@ -307,8 +307,15 @@ bool ValidWire(const WireResult& w) noexcept {
     if (w.magic != kMagic || w.size != sizeof(WireResult) || w.count > kMaxHits) return false;
     if ((w.flags & ~15u) || ((w.flags & 8u) && !(w.flags & 1u))) return false;
     if (w.examinedHandles > w.eligibleHandles || w.cachedNegativeHandles > w.examinedHandles) return false;
-    if (w.skippedPathQueries > w.uninspectable || w.skippedPathQueries > w.examinedHandles ||
-        (w.skippedPathQueries && (w.flags & 5u) != 5u)) return false;
+    const uint64_t failedInspection = uint64_t{w.duplicateFailures} + w.unknownFileTypes +
+        w.unavailablePaths + w.skippedPathQueries;
+    if (failedInspection != w.uninspectable ||
+        failedInspection + w.inaccessibleHandleCandidates + w.cachedNegativeHandles > w.examinedHandles ||
+        ((w.uninspectable || w.inaccessibleHandleCandidates) && !(w.flags & 1u)) ||
+        (w.skippedPathQueries && (w.flags & 5u) != 5u) ||
+        (w.unavailablePaths && (w.flags & 4u)) ||
+        w.inaccessible > w.inaccessibleHandleCandidates ||
+        ((w.inaccessible == 0) != (w.inaccessibleHandleCandidates == 0))) return false;
     if (w.inaccessible > w.examinedHandles ||
         w.inaccessibleDetailsCount != std::min(w.inaccessible, static_cast<uint32_t>(kMaxInaccessibleDetails))) return false;
     if (w.debugPrivilegeStatus > static_cast<uint32_t>(DebugPrivilegeStatus::Failed) ||
@@ -541,6 +548,10 @@ ScanResult ScanHandles(const std::wstring& file) {
         uint32_t cachedNegative = 0;
         uint32_t uninspectable = 0;
         uint32_t skippedPathQueries = 0;
+        uint32_t inaccessibleHandleCandidates = 0;
+        uint32_t duplicateFailures = 0;
+        uint32_t unknownFileTypes = 0;
+        uint32_t unavailablePaths = 0;
         uint32_t slowestMs = 0;
         uint32_t slowestPid = 0;
         ScanStage slowestStage = ScanStage::None;
@@ -604,7 +615,10 @@ ScanResult ScanHandles(const std::wstring& file) {
                         part.partial = true;
                     }
                 }
-                if (!it->second.duplicator.valid()) continue;
+                if (!it->second.duplicator.valid()) {
+                    ++part.inaccessibleHandleCandidates;
+                    continue;
+                }
                 if (h.object && part.negativeObjects.contains(h.object)) {
                     ++part.cachedNegative;
                     continue;
@@ -624,6 +638,7 @@ ScanResult ScanHandles(const std::wstring& file) {
                     0, FALSE, DUPLICATE_SAME_ACCESS);
                 recordTime(targetPid, ScanStage::Duplicate, duplicateStarted);
                 if (!copied) {
+                    ++part.duplicateFailures;
                     ++part.uninspectable;
                     part.partial = true;
                     continue;
@@ -634,7 +649,8 @@ ScanResult ScanHandles(const std::wstring& file) {
                 recordTime(targetPid, ScanStage::FileType, typeStarted);
                 if (kind != FILE_TYPE_DISK) {
                     if (h.object && IsDefiniteNonDiskType(kind)) part.negativeObjects.insert(h.object);
-                    if (kind == FILE_TYPE_UNKNOWN) {
+                    if (!IsDefiniteNonDiskType(kind)) {
+                        ++part.unknownFileTypes;
                         ++part.uninspectable;
                         part.partial = true;
                     }
@@ -658,7 +674,7 @@ ScanResult ScanHandles(const std::wstring& file) {
                     const std::wstring actual = NormalizePath(FinalPath(duplicated.get()));
                     recordTime(targetPid, ScanStage::Path, pathStarted);
                     if (!actual.empty()) matched = SamePath(actual, physicalTarget) || SamePath(actual, targetPath);
-                    else { ++part.uninspectable; part.partial = true; }
+                    else { ++part.unavailablePaths; ++part.uninspectable; part.partial = true; }
                 } else {
                     ++part.skippedPathQueries;
                     ++part.uninspectable;
@@ -692,6 +708,10 @@ ScanResult ScanHandles(const std::wstring& file) {
         result.cachedNegativeHandles += part.cachedNegative;
         result.uninspectable += part.uninspectable;
         result.skippedPathQueries += part.skippedPathQueries;
+        result.inaccessibleHandleCandidates += part.inaccessibleHandleCandidates;
+        result.duplicateFailures += part.duplicateFailures;
+        result.unknownFileTypes += part.unknownFileTypes;
+        result.unavailablePaths += part.unavailablePaths;
         result.partial = result.partial || part.partial;
         result.timeout = result.timeout || part.timeout;
         if (part.slowestMs > result.slowestOperationMs) {
@@ -941,6 +961,10 @@ int RunScanWorker(const std::wstring& filename) {
     out.examinedHandles = result.examinedHandles;
     out.cachedNegativeHandles = result.cachedNegativeHandles;
     out.skippedPathQueries = result.skippedPathQueries;
+    out.inaccessibleHandleCandidates = result.inaccessibleHandleCandidates;
+    out.duplicateFailures = result.duplicateFailures;
+    out.unknownFileTypes = result.unknownFileTypes;
+    out.unavailablePaths = result.unavailablePaths;
     out.elapsedMs = result.elapsedMs;
     out.debugPrivilegeStatus = static_cast<uint32_t>(result.debugPrivilegeStatus);
     out.debugPrivilegeError = result.debugPrivilegeError;
@@ -1201,6 +1225,10 @@ ScanResult RunIsolatedScan(const std::wstring& filename, const volatile LONG* ca
     result.examinedHandles = wire.examinedHandles;
     result.cachedNegativeHandles = wire.cachedNegativeHandles;
     result.skippedPathQueries = wire.skippedPathQueries;
+    result.inaccessibleHandleCandidates = wire.inaccessibleHandleCandidates;
+    result.duplicateFailures = wire.duplicateFailures;
+    result.unknownFileTypes = wire.unknownFileTypes;
+    result.unavailablePaths = wire.unavailablePaths;
     result.elapsedMs = wire.elapsedMs;
     result.debugPrivilegeStatus = static_cast<DebugPrivilegeStatus>(wire.debugPrivilegeStatus);
     result.debugPrivilegeError = wire.debugPrivilegeError;

@@ -368,6 +368,8 @@ void UnitTests() {
     WireResult access{};
     access.size = sizeof(access);
     access.eligibleHandles = access.examinedHandles = access.inaccessible = 2;
+    access.inaccessibleHandleCandidates = 2;
+    access.flags = 1;
     access.inaccessibleDetailsCount = 2;
     access.inaccessibleDetails[0] = {123, ERROR_ACCESS_DENIED, 77};
     access.inaccessibleDetails[1] = {456, ERROR_INVALID_PARAMETER, 0};
@@ -390,6 +392,45 @@ void UnitTests() {
     Check(!ValidWire(access), "reject zero PID for access failure");
     access.inaccessibleDetails[0].pid = 123;
     Check(ValidWire(access), "accept restored inaccessible diagnostic records");
+    access.inaccessibleHandleCandidates = 1;
+    Check(!ValidWire(access), "reject fewer inaccessible candidate records than inaccessible PIDs");
+    access.inaccessibleHandleCandidates = 2;
+    access.flags = 0;
+    Check(!ValidWire(access), "reject unmarked process access gaps");
+    access.flags = 1;
+    access.duplicateFailures = access.uninspectable = 1;
+    Check(!ValidWire(access), "reject double-counting inaccessible and attempted candidates");
+    WireResult breakdown{};
+    breakdown.size = sizeof(breakdown);
+    breakdown.flags = 1;
+    breakdown.eligibleHandles = breakdown.examinedHandles = 8;
+    breakdown.inaccessible = breakdown.inaccessibleDetailsCount = 1;
+    breakdown.inaccessibleDetails[0] = {123, ERROR_ACCESS_DENIED, 0};
+    breakdown.inaccessibleHandleCandidates = 2;
+    breakdown.duplicateFailures = 1;
+    breakdown.unknownFileTypes = 2;
+    breakdown.unavailablePaths = 1;
+    breakdown.uninspectable = 4;
+    breakdown.cachedNegativeHandles = 2;
+    Check(ValidWire(breakdown), "accept disjoint candidate inspection failure breakdown");
+    --breakdown.uninspectable;
+    Check(!ValidWire(breakdown), "reject mismatched aggregate inspection failure count");
+    ++breakdown.uninspectable;
+    breakdown.duplicateFailures = UINT32_MAX;
+    breakdown.unknownFileTypes = 2;
+    breakdown.unavailablePaths = 0;
+    breakdown.uninspectable = 1;
+    Check(!ValidWire(breakdown), "reject overflowing breakdown arithmetic");
+    breakdown.duplicateFailures = 1;
+    breakdown.unavailablePaths = 1;
+    breakdown.uninspectable = 4;
+    breakdown.flags = 5;
+    Check(!ValidWire(breakdown), "reject final-path lookup failures when verified target identity forbids lookup");
+    breakdown.unavailablePaths = 0;
+    breakdown.skippedPathQueries = 1;
+    Check(ValidWire(breakdown), "accept conservative path suppression as a disjoint failure reason");
+    ++breakdown.cachedNegativeHandles;
+    Check(!ValidWire(breakdown), "reject overlapping cached negative and failed candidate counts");
     Check(sizeof(WireResult) <= 8192, "worker IPC must fit pipe buffer");
     WireResult privilege{};
     privilege.size = sizeof(privilege);
@@ -419,6 +460,8 @@ void UnitTests() {
     WireResult capped{};
     capped.size = sizeof(capped);
     capped.eligibleHandles = capped.examinedHandles = capped.inaccessible = kMaxInaccessibleDetails + 1;
+    capped.inaccessibleHandleCandidates = capped.inaccessible;
+    capped.flags = 1;
     capped.inaccessibleDetailsCount = kMaxInaccessibleDetails;
     for (uint32_t i = 0; i < kMaxInaccessibleDetails; ++i) {
         capped.inaccessibleDetails[i] = {1000 + i, ERROR_ACCESS_DENIED, 0};
@@ -493,8 +536,8 @@ void UnitTests() {
     timedOut.targetIdentityAvailable = true;
     Check(!NoMatchingHandlesObserved(timedOut),
           "internal scan timeout can never imply an open file was released");
-    Check(sizeof(WireResult) == 104 + 16 * kMaxHits + 16 * kMaxInaccessibleDetails,
-          "LPK6 IPC preserves bounded layout while adding skipped-path counter");
+    Check(sizeof(WireResult) == 120 + 16 * kMaxHits + 16 * kMaxInaccessibleDetails,
+          "LPK7 IPC preserves bounded layout with disjoint diagnostic counters");
     std::array<std::byte, 56> snap{};
     size_t count = 7;
     Check(!ValidateExtendedHandleBuffer(snap.data(), snap.size(), 15, count) && count == 0,

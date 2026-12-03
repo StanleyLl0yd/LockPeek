@@ -20,7 +20,7 @@ LockPeek is a diagnostic tool. An open file handle **does not prove** that a pro
 
 ### Process diagnostics
 
-After a completed scan (not while scanning or waiting), right-click a matching row for **Process details**, **Copy executable path** or **Open recorded location in Explorer**; select a row and press Enter for details. These are recorded observations, not live process queries. Unverified or unavailable executable paths cannot be copied. Explorer selection is only available to ordinary users for supported local paths on fixed drives; observed reparse points, non-files and unavailable locations are refused. It selects the recorded file, not a running process, and never invokes its executable verb. Reports explicitly state target identity availability, incompleteness indicators and unverified-handle counts; absence of recorded indicators is not proof of release.
+After a completed scan (not while scanning or waiting), right-click a matching row for **Process details**, **Copy executable path** or **Open recorded location in Explorer**; select a row and press Enter for details. These are recorded observations, not live process queries. Unverified or unavailable executable paths cannot be copied. Explorer selection is only available to ordinary users for supported local paths on fixed drives; observed reparse points, non-files and unavailable locations are refused. It selects the recorded file, not a running process, and never invokes its executable verb. Reports explicitly state target identity availability, incompleteness indicators, visited snapshot records, process-access skips and separate inspection failure causes; absence of recorded indicators is not proof of release.
 
 ### Explicit DELETE-access check
 

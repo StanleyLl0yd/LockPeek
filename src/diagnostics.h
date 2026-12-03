@@ -22,7 +22,7 @@ inline std::wstring DiagnosticReasons(const ScanResult& r, bool english) {
     if (r.win32Error || r.ntstatus) add(L"scan error", L"ошибка проверки");
     if (r.truncated) add(L"match limit reached", L"достигнут лимит совпадений");
     if (r.inaccessible) add(L"inaccessible processes", L"недоступные процессы");
-    if (r.uninspectable) add(L"unverified handles", L"непроверенные дескрипторы");
+    if (r.uninspectable) add(L"unverified accessible candidates", L"непроверенные доступные кандидаты");
     if (r.skippedPathQueries) add(L"path lookups skipped", L"запросы пути пропущены");
     if (r.partial && reasons.empty()) add(L"other incomplete evidence", L"другие неполные данные");
     return reasons;

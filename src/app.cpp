@@ -124,6 +124,7 @@ class App {
     UINT_PTR regressionFailTimer_ = 0;
     ULONGLONG regressionModalDeadline_ = 0;
     bool regressionModalCompleted_ = false;
+    bool regressionAppearanceCompleted_ = false;
     static constexpr UINT_PTR kRegressionModalTimer = 4;
     static ScanResult RegressionScan(const std::wstring& path) {
         if (path == L"fixture:allocation") throw std::bad_alloc{};
@@ -507,10 +508,14 @@ class App {
         }
         if (result_.inaccessible) {
             details += Text(L" Inaccessible processes: ", L" Нет доступа к процессам: ") +
-                       std::to_wstring(result_.inaccessible) + L".";
+                       std::to_wstring(result_.inaccessible);
+            if (result_.inaccessibleHandleCandidates)
+                details += Text(L" (records skipped: ", L" (пропущено записей: ") +
+                           std::to_wstring(result_.inaccessibleHandleCandidates) + L")";
+            details += L".";
         }
         if (result_.uninspectable) {
-            details += Text(L" Unverified handles: ", L" Непроверенные дескрипторы: ") +
+            details += Text(L" Inspection failures: ", L" Ошибок проверки: ") +
                        std::to_wstring(result_.uninspectable) + L".";
         }
         if (result_.debugPrivilegeStatus == DebugPrivilegeStatus::Enabled) {
@@ -520,7 +525,7 @@ class App {
             details += L" SeDebugPrivilege: unavailable.";
         }
         if (result_.timeout && result_.eligibleHandles) {
-            details += Text(L" Examined handles: ", L" Проверено дескрипторов: ") +
+            details += Text(L" Candidates visited: ", L" Обработано записей снимка: ") +
                        std::to_wstring(result_.examinedHandles) + L"/" +
                        std::to_wstring(result_.eligibleHandles) + L".";
         }
@@ -895,25 +900,37 @@ class App {
         const auto reasons = DiagnosticReasons(result_, english_);
         if (!reasons.empty()) report += L" (" + reasons + L")";
         report += L"\r\n";
-        report += Text(L"Unverified handles: ", L"Непроверенные дескрипторы: ") +
+        report += Text(L"Unverified candidates after obtaining process duplication access: ",
+                       L"Непроверенные кандидаты при наличии доступа к процессу: ") +
                   std::to_wstring(result_.uninspectable) + L"\r\n";
-        report += Text(L"Scan diagnostics: examined ", L"Диагностика сканирования: проверено ") +
+        report += Text(L"  DuplicateHandle failures: ", L"  Ошибки DuplicateHandle: ") +
+                  std::to_wstring(result_.duplicateFailures) + L"\r\n";
+        report += Text(L"  Unknown or unsupported file types: ", L"  Неизвестный или неподдерживаемый тип файла: ") +
+                  std::to_wstring(result_.unknownFileTypes) + L"\r\n";
+        report += Text(L"  Final path unavailable: ", L"  Не удалось получить конечный путь: ") +
+                  std::to_wstring(result_.unavailablePaths) + L"\r\n";
+        report += Text(L"  Path lookup skipped (candidate File ID unavailable, target ID known): ",
+                       L"  Запрос пути пропущен (File ID кандидата недоступен, ID цели известен): ") +
+                  std::to_wstring(result_.skippedPathQueries) + L"\r\n";
+        report += Text(L"Candidates skipped because process duplication access failed: ",
+                       L"Кандидаты, пропущенные из-за отсутствия доступа PROCESS_DUP_HANDLE: ") +
+                  std::to_wstring(result_.inaccessibleHandleCandidates) + L"\r\n";
+        report += Text(L"Scan diagnostics: visited snapshot records ", L"Диагностика сканирования: обработано записей снимка ") +
                   std::to_wstring(result_.examinedHandles) + L"/" +
                   std::to_wstring(result_.eligibleHandles) +
-                  Text(L" eligible handles; cached skips ", L" подходящих дескрипторов; пропущено по кэшу ") +
+                  Text(L"; cached negative observations ", L"; отрицательных совпадений из кэша ") +
                   std::to_wstring(result_.cachedNegativeHandles) +
                   Text(L"; elapsed ms ", L"; длительность, мс ") +
                   std::to_wstring(result_.elapsedMs) + L"\r\n";
-        report += Text(L"Skipped path lookups for unverified candidate File IDs: ",
-                       L"Пропущено запросов пути при неизвестном File ID дескриптора: ") +
-                  std::to_wstring(result_.skippedPathQueries) + L"\r\n";
+        report += Text(L"Visited records include skipped candidates; counts are not verified file-holder counts.\r\n",
+                       L"Обход записей включает пропуски; счётчики не равны числу подтверждённых держателей файла.\r\n");
         report += Text(L"Concurrent scanner workers: ", L"Параллельных потоков сканирования: ") +
                   std::to_wstring(result_.workersUsed) + L"\r\n";
-        const wchar_t* debugState = L"not elevated";
+        const wchar_t* debugState = Text(L"not elevated", L"обычный режим");
         switch (result_.debugPrivilegeStatus) {
-        case DebugPrivilegeStatus::Enabled: debugState = L"enabled and verified"; break;
-        case DebugPrivilegeStatus::NotAssigned: debugState = L"not assigned to token"; break;
-        case DebugPrivilegeStatus::Failed: debugState = L"verification/activation failed"; break;
+        case DebugPrivilegeStatus::Enabled: debugState = Text(L"enabled and verified", L"включена и проверена"); break;
+        case DebugPrivilegeStatus::NotAssigned: debugState = Text(L"not assigned to token", L"не назначена токену"); break;
+        case DebugPrivilegeStatus::Failed: debugState = Text(L"verification/activation failed", L"ошибка включения или проверки"); break;
         default: break;
         }
         report += std::wstring(L"SeDebugPrivilege: ") + debugState +
@@ -1231,13 +1248,14 @@ class App {
     static void PreviewAppearance(void* context, Preferences next) {
         static_cast<App*>(context)->ApplyAppearance(next);
     }
-    void OpenSettings() {
+    void OpenSettings() { RunSettingsModal(!Ordinary()); }
+    void RunSettingsModal(bool readOnly) {
         if (settingsOpen_) return;
         settingsOpen_ = true;
         const auto previous = LoadPreferences();
         preferences_.waitNotifications = previous.waitNotifications;
         ApplyAppearance(previous);
-        const bool saved = ShowSettingsDialog(instance_, window_, preferences_, !Ordinary(), PreviewAppearance, this);
+        const bool saved = ShowSettingsDialog(instance_, window_, preferences_, readOnly, PreviewAppearance, this);
         settingsOpen_ = false;
         if (!IsWindow(window_)) return;
         const auto next = saved ? LoadPreferences() : previous;
@@ -1339,6 +1357,71 @@ class App {
         KillTimer(window, id);
         SendMessageW(search.dialog, WM_CLOSE, 0, 0);
     }
+    static bool RegressionTextIs(HWND control, const wchar_t* expected) {
+        wchar_t text[128]{};
+        GetWindowTextW(control, text, static_cast<int>(std::size(text)));
+        return std::wstring(text) == expected;
+    }
+    static void CALLBACK RegressionAppearanceTimer(HWND window, UINT, UINT_PTR id, DWORD) {
+        auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (!app) { KillTimer(window, id); return; }
+        RegressionDialogSearch search{window, nullptr};
+        EnumThreadWindows(GetCurrentThreadId(), FindRegressionDialog, reinterpret_cast<LPARAM>(&search));
+        if (!search.dialog) {
+            if (GetTickCount64() >= app->regressionModalDeadline_) {
+                KillTimer(window, id);
+                PostQuitMessage(1);
+            }
+            return;
+        }
+        KillTimer(window, id);
+        auto check = app->regressionCheck_;
+        const HWND language = GetDlgItem(search.dialog, 311), theme = GetDlgItem(search.dialog, 313);
+        const HWND notifications = GetDlgItem(search.dialog, 322);
+        const bool committedNotifications = app->preferences_.waitNotifications;
+        CheckDlgButton(search.dialog, 322, committedNotifications ? BST_UNCHECKED : BST_CHECKED);
+        auto select = [&search](HWND control, int index) {
+            if (!control || !IsWindowEnabled(control) ||
+                SendMessageW(control, CB_SETCURSEL, static_cast<WPARAM>(index), 0) != index) return false;
+            SendMessageW(search.dialog, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(control), CBN_SELCHANGE),
+                         reinterpret_cast<LPARAM>(control));
+            return SendMessageW(control, CB_GETCURSEL, 0, 0) == index;
+        };
+        check(select(language, static_cast<int>(Language::English)) &&
+              RegressionTextIs(search.dialog, L"LockPeek settings") &&
+              RegressionTextIs(app->settings_, L"Settings") &&
+              RegressionTextIs(app->status_, L"Waiting stopped."),
+              "native Settings English selection immediately localizes dialog and retained owner status");
+        check(select(theme, static_cast<int>(Theme::Dark)) && app->dark_ == !app->highContrast_,
+              "native Settings dark selection immediately updates owner and respects high contrast");
+        if (!app->highContrast_) {
+            const HDC dc = GetDC(search.dialog);
+            LOGBRUSH brush{};
+            bool painted = false;
+            if (dc) {
+                const auto background = reinterpret_cast<HBRUSH>(SendMessageW(search.dialog, WM_CTLCOLORDLG,
+                    reinterpret_cast<WPARAM>(dc), reinterpret_cast<LPARAM>(search.dialog)));
+                painted = background && GetObjectW(background, sizeof(brush), &brush) == sizeof(brush) &&
+                          brush.lbColor == app->background_;
+                ReleaseDC(search.dialog, dc);
+            }
+            check(painted, "native dark Settings dialog uses the same background as its owner");
+        }
+        check(select(language, static_cast<int>(Language::Russian)) &&
+              RegressionTextIs(search.dialog, L"Настройки LockPeek") &&
+              RegressionTextIs(app->settings_, L"Настройки") &&
+              RegressionTextIs(app->status_, L"Ожидание остановлено.") &&
+              SendMessageW(theme, CB_GETCURSEL, 0, 0) == static_cast<LRESULT>(Theme::Dark),
+              "native Settings Russian selection preserves chosen theme and retained status");
+        check(notifications &&
+              IsDlgButtonChecked(search.dialog, 322) == (committedNotifications ? BST_UNCHECKED : BST_CHECKED) &&
+              app->preferences_.waitNotifications == committedNotifications,
+              "appearance preview preserves unsaved checkbox without changing committed notification behavior");
+        check(select(theme, static_cast<int>(Theme::Light)) && !app->dark_,
+              "native Settings light selection immediately updates owner");
+        app->regressionAppearanceCompleted_ = true;
+        SendMessageW(search.dialog, WM_CLOSE, 0, 0);
+    }
     void RunRegressionChecks() {
         auto check = regressionCheck_;
         Select(L"fixture:A");
@@ -1361,23 +1444,23 @@ class App {
               "only B evidence reaches waiting state and result list");
         if (waiting_) ToggleWait();
         if (busy_) return;
-        const auto previousAppearance = preferences_;
+        const auto previousAppearance = LoadPreferences();
         const auto previousGeneration = generation_;
-        auto checkText = [](HWND control, const wchar_t* expected) {
-            wchar_t text[128]{};
-            GetWindowTextW(control, text, static_cast<int>(std::size(text)));
-            return std::wstring(text) == expected;
-        };
-        ApplyAppearance({Language::English, Theme::Dark, false});
-        check(checkText(settings_, L"Settings") && checkText(status_, L"Waiting stopped.") &&
-              dark_ == !highContrast_, "live English/dark preview updates existing UI and respects high contrast");
-        ApplyAppearance({Language::Russian, Theme::Light, false});
-        check(checkText(settings_, L"Настройки") && checkText(status_, L"Ожидание остановлено.") && !dark_,
-              "live Russian/light preview updates status without restarting");
+        regressionModalDeadline_ = GetTickCount64() + 5000;
+        const auto appearanceTimer = SetTimer(window_, kRegressionModalTimer, 50, RegressionAppearanceTimer);
+        check(appearanceTimer != 0, "native appearance regression watchdog armed");
+        if (appearanceTimer) {
+            // Exercise the writable presentation in the test executable only.
+            // No Save/integration command is issued; the registry guard remains intact.
+            RunSettingsModal(false);
+            KillTimer(window_, kRegressionModalTimer);
+            check(regressionAppearanceCompleted_ && !settingsOpen_ && IsWindowEnabled(window_) &&
+                  preferences_ == previousAppearance && LoadPreferences() == previousAppearance,
+                  "native Settings Cancel restores committed appearance without writing preferences");
+        }
         check(generation_ == previousGeneration && result_.targetVolume == 2 && ListView_GetItemCount(list_) == 1 &&
               preferences_.waitNotifications == previousAppearance.waitNotifications,
-              "appearance preview preserves scan evidence and committed notification preference");
-        ApplyAppearance(previousAppearance);
+              "native appearance preview preserves scan evidence and committed notification preference");
 
         regressionFailTimer_ = kWaitTimer;
         ToggleWait();
