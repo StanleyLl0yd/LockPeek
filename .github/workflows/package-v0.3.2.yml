@@ -1,0 +1,109 @@
+name: Prepare v0.3.2 release assets (read-only)
+on:
+  push:
+    branches: [release/v0.3.2-package]
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+jobs:
+  package:
+    if: github.repository == 'StanleyLl0yd/LockPeek'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Verify qualified source and download exact-main artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE_SHA: 049fcbf91a21f53c11aca66dd6e8d89366577fca
+          SOURCE_TREE: 2485fd1a50ad8f09974c18b189be64b9fc0c2e93
+          SOURCE_RUN: "47085273813"
+          PR_SHA: b0800f284fa4958edabaee57fdf221f2c94da6ed
+        run: |
+          set -euo pipefail
+          pull="$(gh api "repos/$GH_REPO/pulls/40")"
+          jq -e --arg head "$PR_SHA" --arg sha "$SOURCE_SHA" '.merged==true and .head.sha==$head and .merge_commit_sha==$sha and .base.ref=="main"' <<<"$pull" >/dev/null
+          commit="$(gh api "repos/$GH_REPO/commits/$SOURCE_SHA")"
+          jq -e --arg tree "$SOURCE_TREE" '.commit.tree.sha==$tree and .commit.verification.verified==true' <<<"$commit" >/dev/null
+          test "$(gh api "repos/$GH_REPO/git/commits/$PR_SHA" --jq .tree.sha)" = "$SOURCE_TREE"
+          for id in 47083077109 47083077078; do
+            run="$(gh api "repos/$GH_REPO/actions/runs/$id")"
+            jq -e --arg sha "$PR_SHA" --arg repo "$GH_REPO" '.head_sha==$sha and .event=="pull_request" and .repository.full_name==$repo and .head_repository.full_name==$repo and .status=="completed" and .conclusion=="success"' <<<"$run" >/dev/null
+          done
+          for attempt in $(seq 1 36); do
+            run="$(gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN")"
+            jq -e --arg sha "$SOURCE_SHA" --arg repo "$GH_REPO" '.head_sha==$sha and .head_branch=="main" and .event=="push" and .path==".github/workflows/windows.yml" and .repository.full_name==$repo and .head_repository.full_name==$repo' <<<"$run" >/dev/null
+            if [[ "$(jq -r .status <<<"$run")" == completed ]]; then
+              test "$(jq -r .conclusion <<<"$run")" = success
+              break
+            fi
+            test "$attempt" -lt 36
+            sleep 15
+          done
+          meta="$(gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN/artifacts?per_page=100")"
+          jq -e '[.artifacts[]|select(.name=="LockPeek-Windows-x64-unsigned" and .expired==false and (.digest|test("^sha256:[0-9a-f]{64}$")))]|length==1' <<<"$meta" >/dev/null
+          mkdir download
+          gh run download "$SOURCE_RUN" -R "$GH_REPO" -n LockPeek-Windows-x64-unsigned -D download
+      - name: Verify extracted executable and prepare three assets
+        shell: bash
+        env:
+          SOURCE_SHA: 049fcbf91a21f53c11aca66dd6e8d89366577fca
+        run: |
+          set -euo pipefail
+          one() {
+            local -a matches
+            mapfile -d '' matches < <(find download -type f -name "$1" -print0)
+            test "${#matches[@]}" -eq 1
+            printf '%s' "${matches[0]}"
+          }
+          exe="$(one LockPeek.exe)"
+          build="$(one build-info.txt)"
+          qa="$(one qa-runner.txt)"
+          tr -d '\r' <"$build" >build.txt
+          tr -d '\r' <"$qa" >qa.txt
+          grep -Fx 'Architecture: x64' build.txt
+          grep -Fx 'Language: C++23 (/std:c++23)' build.txt
+          toolset="$(sed -n 's/^MSVC toolset: 14\.\([0-9][0-9]*\)\.[0-9][0-9]*$/\1/p' build.txt)"
+          [[ "$toolset" =~ ^[0-9]+$ ]]
+          test "$toolset" -ge 52
+          grep -Fx "Source commit: $SOURCE_SHA" qa.txt
+          mkdir dist
+          cp "$exe" dist/LockPeek.exe
+          test "$(stat -c '%s' dist/LockPeek.exe)" -gt 100000
+          hash="$(sha256sum dist/LockPeek.exe | cut -d' ' -f1)"
+          grep -Fxi "SHA256: $hash" build.txt
+          grep -Fxi "Application SHA256: $hash" qa.txt
+          cat >dist/README.txt <<'TEXT'
+          LockPeek v0.3.2, portable Windows 10/11 x64.
+          Native C++23 Win32; no installer or third-party runtime.
+          Unsigned executable; verify SHA-256 against the checksum file.
+          Run normally for tray mode; --show for a standalone window.
+          Settings: Auto/RU/EN, Auto/Light/Dark, opt-in startup and waiting notifications.
+          Disable startup and Explorer integration before moving or deleting the EXE.
+          Windows 11 Explorer verb: Show more options.
+          --file "path" scans a file. Observations do not establish deletion safety.
+          Explicit DELETE-access probe is non-mutating and never automatic.
+          No process termination or foreign-handle closure feature.
+          Known limitation: sustained resource screening remains open; initial
+          hosted run exceeded the kernel-handle growth threshold by one.
+          Client acceptance is ongoing. Report issues in #2 or #31.
+          TEXT
+          (
+            cd dist
+            zip -q LockPeek-v0.3.2-win-x64.zip LockPeek.exe README.txt
+            rm README.txt
+            sha256sum LockPeek.exe LockPeek-v0.3.2-win-x64.zip >SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            test "$(unzip -Z1 LockPeek-v0.3.2-win-x64.zip | sort)" = "$(printf 'LockPeek.exe\nREADME.txt')"
+            unzip -p LockPeek-v0.3.2-win-x64.zip LockPeek.exe | cmp - LockPeek.exe
+            cat SHA256SUMS.txt
+          )
+          echo 'Package qualification PASS; no release or tag created'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: LockPeek-v0.3.2-release-assets
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
