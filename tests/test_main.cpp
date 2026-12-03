@@ -12,7 +12,9 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <sddl.h>
+#ifndef PSAPI_VERSION
 #define PSAPI_VERSION 2
+#endif
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <thread>
@@ -1545,8 +1547,9 @@ void GuiResourceSoak(HWND window, const Child& child, ResourceSoak mode) {
                 lastPrivate[(first + i) % lastPrivate.size()] >
                 lastPrivate[(first + i - 1) % lastPrivate.size()];
         Check(!increasing, "resource soak last five private-byte samples not strictly increasing");
+    } else if (full) {
+        Check(false, "sustained resource soak has at least five measured samples");
     } else {
-        Check(!full, "sustained resource soak has at least five measured samples");
         std::puts("SKIP: short resource soak does not establish a five-sample trend");
     }
 }
@@ -1636,8 +1639,11 @@ void FileInvocationSmoke(const std::wstring& exe, ResourceSoak mode = ResourceSo
                 if (mode == ResourceSoak::None) GuiResourceGrowthSmoke(window, file);
                 else if (failures == previousFailures) {
                     GuiResourceSoak(window, file, mode);
-                    if (failures == previousFailures && OwnsLiveGui(file, window))
-                        ProcessDetailsSmoke(window, file.pid, false);
+                    if (failures == previousFailures) {
+                        const bool live = OwnsLiveGui(file, window);
+                        Check(live, "resource soak GUI remains alive for final fixture identity check");
+                        if (live) ProcessDetailsSmoke(window, file.pid, false);
+                    }
                 }
             }
             StopOwnedApp(file, OwnsLiveGui(file, window) ? window : nullptr, WM_CLOSE);
