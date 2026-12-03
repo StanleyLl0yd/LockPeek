@@ -144,7 +144,7 @@ The existing owned-file GUI fixture performs two warmup scans followed by eight 
 
 ## M5 sustained resource and client acceptance protocol
 
-The owner-authorized v0.3.2 ordinary release is intended for iterative client testing. The initial sustained hosted run 47071984042 failed its kernel-handle growth screen (186 to 189, allowed maximum 188, after 170 scans / 375688 ms). The cause is not established; neither release publication nor the short smoke closes the sustained or client acceptance gates. Record new observations in #31 and client evidence in #2.
+The owner-authorized ordinary v0.3.2/v0.3.3 builds are intended for iterative client testing; only v0.3.1 has been published so far. The initial sustained hosted run 47071984042 failed its kernel-handle growth screen (186 to 189, allowed maximum 188, after 170 scans / 375688 ms). The cause is not established; neither release publication nor the short smoke closes the sustained or client acceptance gates. Record new observations in #31 and client evidence in #2.
 
 This protocol defines proposed engineering acceptance limits for the outstanding runtime gate in #31; no result is implied. Use a disposable local desktop VM and account on each clean Windows 10 x64 and Windows 11 x64 image. Record the OS build, CPU architecture, token mode, clean-image provenance and source commit/tree, workflow run, artifact identity and EXE SHA-256. Test the final M5 candidate separately from published 0.3.1; do not combine evidence from different executable hashes. CI artifacts expire; retain a verified copy or obtain a newly qualified build, and document its actual hash. Do not treat a rebuilt binary as byte-identical without checking it.
 
@@ -175,6 +175,10 @@ The Windows native CI executes only `--resource-soak-smoke` (at least 30 seconds
 ### Independent published asset verification
 
 The read-only release re-download workflow pins the published v0.3.1 tag commit and three previously recorded asset SHA-256 values. It downloads the public HTTPS assets without credentials, hashes the downloaded bytes, compares the checksum manifest to the pinned values and checks the ZIP contains the identical executable and its README. It does not execute the binary, modify the release, publish assets, or qualify a newer M5 build. Record the workflow run result in #31; a digest reported by the API alone is not independent byte verification. A future release requires its own pinned evidence and authorization.
+
+### Permanent release process
+
+The release controller is intended for an ordinary numeric release after an authorized version change and version-specific notes enter protected main, or a manual dispatch from current main. It resolves the version from `src/version.h`, verifies the signed exact main commit, its merged PR and matching tree, exact PR-head Windows/stable qualification and successful exact-main Windows native CI. It uses only that CI artifact, independently hashes the extracted EXE against both manifests, requires stable MSVC 14.52+ C++23 x64, packages exactly the EXE, ZIP and checksum manifest, and isolates publication permission to a separate job. Existing releases/tags are never overwritten. The release tag must identify the qualified source commit; all three public assets are re-downloaded and compared byte-for-byte. The canonical release is not a pre-release. Release publication is independent of final M5 acceptance; notes must disclose known open gates. Never change repository-wide token permissions or branch rules for publication.
 
 ## Remaining manual QA and future release gates
 
