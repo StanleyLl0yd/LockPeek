@@ -7,6 +7,7 @@
 #include "../src/wait_observation.h"
 #include "../src/diagnostics.h"
 #include "../src/completion_slot.h"
+#include "../src/integration_lock.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <sddl.h>
@@ -111,6 +112,21 @@ void CheckHolderExit(const Child& child) {
         "owned file holder exits cooperatively with success");
 }
 void UnitTests() {
+    {
+        const lockpeek::IntegrationLock owner;
+        Check(owner.error() == ERROR_SUCCESS, "acquire current-user integration mutex");
+        DWORD competing = ERROR_GEN_FAILURE;
+        std::thread contender([&] {
+            const lockpeek::IntegrationLock lock;
+            competing = lock.error();
+        });
+        contender.join();
+        Check(competing == ERROR_BUSY, "concurrent integration writer fails without waiting");
+    }
+    {
+        const lockpeek::IntegrationLock next;
+        Check(next.error() == ERROR_SUCCESS, "integration mutex released for next writer");
+    }
     {
         using namespace lockpeek;
         Check(ClassifyTokenElevation(true, sizeof(TOKEN_ELEVATION), 0) == TokenMode::Ordinary,

@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include "settings.h"
 #include "shell_integration.h"
+#include "integration_lock.h"
 #include "scanner.h"
 #include "version.h"
 #include <string>
@@ -254,6 +255,8 @@ DWORD QueryAutostart(bool& enabled) {
 DWORD SetAutostart(bool enabled) {
     const DWORD token = RequireOrdinaryToken();
     if (token) return token;
+    const IntegrationLock lock;
+    if (lock.error()) return lock.error();
     std::wstring command;
     const DWORD error = StartupCommand(command);
     if (error) return error;
