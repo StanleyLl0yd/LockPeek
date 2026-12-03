@@ -82,6 +82,8 @@ $redist = @(
 )
 New-Item -ItemType Directory -Force -Path $ReportDirectory | Out-Null
 
+. (Join-Path $PSScriptRoot 'owned-process.ps1')
+$owned = $null
 $proc = $null
 $started = $false
 $idleMs = $null
@@ -89,11 +91,12 @@ $workingSet = $null
 $privateBytes = $null
 $windowFound = $false
 try {
-  $proc = Start-Process -FilePath $exePath -ArgumentList '--show' -PassThru
+  $owned = [LockPeekOwnedProcess]::Start($exePath)
+  $proc = $owned.Process
   Start-Sleep -Milliseconds 1600
   $proc.Refresh()
   if ($proc.HasExited) { throw "LockPeek exited early with code $($proc.ExitCode)" }
-  $windowFound = $proc.MainWindowHandle -ne [IntPtr]::Zero
+  $windowFound = $owned.GetVerifiedWindow() -ne [IntPtr]::Zero
   if (!$windowFound) { throw 'LockPeek main window not found' }
   $before = $proc.TotalProcessorTime
   Start-Sleep -Milliseconds 2000
@@ -104,18 +107,7 @@ try {
   $privateBytes = $proc.PrivateMemorySize64
   $started = $true
 } finally {
-  if ($null -ne $proc) {
-    try {
-      $proc.Refresh()
-      if (!$proc.HasExited) {
-        if (!$proc.CloseMainWindow() -or !$proc.WaitForExit(5000)) {
-          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-        }
-      }
-    } finally {
-      $proc.Dispose()
-    }
-  }
+  if ($null -ne $owned) { $owned.Dispose() }
 }
 $report = [ordered]@{
   result = 'AUTOMATED_PREFLIGHT_PASS_MANUAL_QA_PENDING'

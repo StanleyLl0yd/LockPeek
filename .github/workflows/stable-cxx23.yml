@@ -90,12 +90,15 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $exe=(Resolve-Path './x64/Release/LockPeek.exe').Path
-          $proc=Start-Process -FilePath $exe -ArgumentList '--show' -PassThru
+          . ./scripts/owned-process.ps1
+          $owned=[LockPeekOwnedProcess]::Start($exe)
+          $proc=$owned.Process
           try {
             Start-Sleep -Milliseconds 1600
             $proc.Refresh()
             if ($proc.HasExited) { throw "Stable-built GUI exited on startup: $($proc.ExitCode)" }
-            $handle=$proc.MainWindowHandle
+            $handle=$owned.GetVerifiedWindow()
+            if ($owned.IsVerifiedWindow([IntPtr]::Zero)) { throw 'Invalid window accepted' }
             if (!$handle) { throw 'Stable-built GUI has no main window' }
             & .\x64\Release\LockPeekTests.exe --gui-message-smoke "$handle"
             if ($LASTEXITCODE -ne 0) { throw 'Forged window-message smoke failed' }
@@ -103,13 +106,7 @@ jobs:
             $proc.Refresh()
             if ($proc.HasExited) { throw "Stable-built GUI crashed: $($proc.ExitCode)" }
           } finally {
-            $proc.Refresh()
-            if (!$proc.HasExited) {
-              if (!$proc.CloseMainWindow() -or !$proc.WaitForExit(5000)) {
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-              }
-            }
-            $proc.Dispose()
+            $owned.Dispose()
           }
       - name: Tray startup and file invocation smoke (disposable runner)
         shell: pwsh

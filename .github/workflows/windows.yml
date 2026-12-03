@@ -84,7 +84,9 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $exe=(Resolve-Path './x64/Release/LockPeek.exe').Path
-          $proc=Start-Process -FilePath $exe -ArgumentList '--show' -PassThru
+          . ./scripts/owned-process.ps1
+          $owned=[LockPeekOwnedProcess]::Start($exe)
+          $proc=$owned.Process
           try {
             Start-Sleep -Milliseconds 1500
             $proc.Refresh()
@@ -96,7 +98,8 @@ jobs:
             $idleCpuMs=($proc.TotalProcessorTime-$initialCpu).TotalMilliseconds
             $workingSet=$proc.WorkingSet64
             $privateBytes=$proc.PrivateMemorySize64
-            $windowHandle=$proc.MainWindowHandle
+            $windowHandle=$owned.GetVerifiedWindow()
+            if ($owned.IsVerifiedWindow([IntPtr]::Zero)) { throw 'Invalid window accepted' }
             if (!$windowHandle) { throw 'GUI main window handle not found' }
             & .\x64\Release\LockPeekTests.exe --gui-message-smoke "$windowHandle"
             if ($LASTEXITCODE -ne 0) { throw "External window message smoke failed: $LASTEXITCODE" }
@@ -112,14 +115,7 @@ jobs:
             )
             $report | Tee-Object -FilePath '.artifacts/gui-smoke.txt'
           } finally {
-            $proc.Refresh()
-            if (!$proc.HasExited) {
-              $closed=$proc.CloseMainWindow()
-              if (!$closed -or !$proc.WaitForExit(5000)) {
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-              }
-            }
-            $proc.Dispose()
+            $owned.Dispose()
           }
       - name: Tray startup and file invocation smoke (disposable runner)
         shell: pwsh
