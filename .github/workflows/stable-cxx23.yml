@@ -13,6 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          persist-credentials: false
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ github.event.pull_request.head.sha }}
       - name: Verify exact PR SHA
@@ -23,6 +24,9 @@ jobs:
           if ((git rev-parse HEAD).Trim() -ne $env:EXPECTED_SHA) {
             throw "Checkout SHA differs from PR head $env:EXPECTED_SHA"
           }
+      - name: Release-verification regression fixtures
+        shell: pwsh
+        run: ./scripts/test-release-verification.ps1
       - name: Update hosted Visual Studio to current Stable channel
         shell: pwsh
         run: |
@@ -32,7 +36,9 @@ jobs:
           if (!(Test-Path -LiteralPath $vswhere) -or !(Test-Path -LiteralPath $setup)) {
             throw 'Visual Studio Installer is unavailable'
           }
-          $all = & $vswhere -all -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | Out-String | ConvertFrom-Json
+          $all = & $vswhere -all -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "vswhere failed: $LASTEXITCODE" }
+          $all = $all | ConvertFrom-Json
           Write-Host "VS instances: $($all | Select-Object installationVersion, channelId, channelUri, isPrerelease | ConvertTo-Json -Depth 4 -Compress)"
           $stable = @($all | Where-Object { ([version]$_.installationVersion).Major -eq 18 -and !$_.isPrerelease } | Sort-Object installationVersion -Descending)[0]
           if (!$stable) { throw 'Visual Studio 2026 Stable C++ installation is unavailable' }
@@ -43,35 +49,36 @@ jobs:
           if ($process.ExitCode -notin @(0, 3010)) {
             throw "Stable VS update failed: exit code $($process.ExitCode)"
           }
-          $after = & $vswhere -all -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | Out-String | ConvertFrom-Json
+          $after = & $vswhere -all -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "vswhere failed: $LASTEXITCODE" }
+          $after = $after | ConvertFrom-Json
           $stable = @($after | Where-Object { ([version]$_.installationVersion).Major -eq 18 -and !$_.isPrerelease } | Sort-Object installationVersion -Descending)[0]
           if (!$stable -or ([version]$stable.installationVersion -lt [version]'18.12')) {
             throw 'Stable Visual Studio 2026 18.12+ not installed'
           }
           $root = $stable.installationPath
           $vcvars = Join-Path $root 'VC\Auxiliary\Build\vcvars64.bat'
-          $toolchain = (cmd /d /s /c "call `"$vcvars`" >nul && cl 2>&1") -join "`n"
-          Write-Host $toolchain
-          if ($toolchain -notmatch 'Version 19\.(\d+)') { throw 'Cannot detect MSVC cl.exe' }
-          if ([int]$Matches[1] -lt 52) {
-            throw "Stable MSVC 19.52+ required; got 19.$($Matches[1])"
-          }
+          . ./scripts/msvc-toolchain.ps1
+          $selected=Get-MsvcToolchain -VcVars $vcvars
+          if ($selected.Minor -lt 52) { throw 'Stable MSVC 19.52+ required' }
+          Write-Host $selected.VersionLine
+          "LOCKPEEK_STABLE_TOOLSET=$($selected.ToolsetVersion)" >> $env:GITHUB_ENV
           "LOCKPEEK_STABLE_VCVARS=$vcvars" >> $env:GITHUB_ENV
           "LOCKPEEK_STABLE_MSBUILD=$(Join-Path $root 'MSBuild\Current\Bin\MSBuild.exe')" >> $env:GITHUB_ENV
           New-Item -ItemType Directory -Force '.artifacts' | Out-Null
-          @("VS Stable: $($stable.installationVersion)", $toolchain, "PR SHA: $((git rev-parse HEAD).Trim())") |
+          @("VS Stable: $($stable.installationVersion)", $selected.VersionLine, $selected.Path, "PR SHA: $((git rev-parse HEAD).Trim())") |
             Out-File -Encoding utf8 '.artifacts/stable-toolchain.txt'
       - name: Build with stable /std:c++23 (no preview mode)
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
           if (!(Test-Path -LiteralPath $env:LOCKPEEK_STABLE_MSBUILD)) { throw 'MSBuild missing' }
-          cmd /d /s /c "call `"$env:LOCKPEEK_STABLE_VCVARS`" >nul && `"$env:LOCKPEEK_STABLE_MSBUILD`" LockPeek.sln /m /t:Build /p:Configuration=Release /p:Platform=x64 /p:UsePreviewCxx23=false /v:minimal"
+          cmd /d /s /c "call `"$env:LOCKPEEK_STABLE_VCVARS`" >nul && `"$env:LOCKPEEK_STABLE_MSBUILD`" LockPeek.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:UsePreviewCxx23=false /p:VCToolsVersion=$env:LOCKPEEK_STABLE_TOOLSET /v:normal" | Tee-Object -FilePath '.artifacts/msbuild.txt'
           if ($LASTEXITCODE -ne 0) { throw "Stable C++23 build failed: $LASTEXITCODE" }
       - name: Verify stable EXE, CRT, PE hardening and imports
         shell: pwsh
         run: |
-          ./scripts/verify-release.ps1 -Exe (Resolve-Path './x64/Release/LockPeek.exe').Path -ReportDirectory '.artifacts'
+          ./scripts/verify-release.ps1 -Exe (Resolve-Path './x64/Release/LockPeek.exe').Path -ReportDirectory '.artifacts' -VcVars $env:LOCKPEEK_STABLE_VCVARS -BuildLog '.artifacts/msbuild.txt'
       - name: Run all native unit and integration tests
         shell: pwsh
         run: |
@@ -82,12 +89,15 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $exe=(Resolve-Path './x64/Release/LockPeek.exe').Path
-          $proc=Start-Process -FilePath $exe -ArgumentList '--show' -PassThru
+          . ./scripts/owned-process.ps1
+          $owned=[LockPeekOwnedProcess]::Start($exe)
+          $proc=$owned.Process
           try {
             Start-Sleep -Milliseconds 1600
             $proc.Refresh()
             if ($proc.HasExited) { throw "Stable-built GUI exited on startup: $($proc.ExitCode)" }
-            $handle=$proc.MainWindowHandle
+            $handle=$owned.GetVerifiedWindow()
+            if ($owned.IsVerifiedWindow([IntPtr]::Zero)) { throw 'Invalid window accepted' }
             if (!$handle) { throw 'Stable-built GUI has no main window' }
             & .\x64\Release\LockPeekTests.exe --gui-message-smoke "$handle"
             if ($LASTEXITCODE -ne 0) { throw 'Forged window-message smoke failed' }
@@ -95,13 +105,7 @@ jobs:
             $proc.Refresh()
             if ($proc.HasExited) { throw "Stable-built GUI crashed: $($proc.ExitCode)" }
           } finally {
-            $proc.Refresh()
-            if (!$proc.HasExited) {
-              if (!$proc.CloseMainWindow() -or !$proc.WaitForExit(5000)) {
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-              }
-            }
-            $proc.Dispose()
+            $owned.Dispose()
           }
       - name: Tray startup and file invocation smoke (disposable runner)
         shell: pwsh
@@ -109,6 +113,20 @@ jobs:
           $exe=(Resolve-Path './x64/Release/LockPeek.exe').Path
           & .\x64\Release\LockPeekTests.exe --tray-lifecycle-smoke "$exe" 2>&1 | Tee-Object -FilePath '.artifacts/tray-smoke.txt'
           if ($LASTEXITCODE -ne 0) { throw "Tray/file invocation smoke failed: $LASTEXITCODE" }
+      - name: Windows PowerShell 5.1 owned-process and verification regressions (hosted)
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1) { throw 'Windows PowerShell 5.1 required' }
+          foreach ($script in @('qa-client.ps1','verify-release.ps1','owned-process.ps1','msvc-toolchain.ps1','pe-hardening.ps1','test-release-verification.ps1','test-owned-process.ps1')) {
+            $tokens=$null
+            $errors=$null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts/$script").Path, [ref]$tokens, [ref]$errors)
+            if ($errors) { throw ($errors | Out-String) }
+          }
+          Write-Host "Windows PowerShell $($PSVersionTable.PSVersion) script parsing PASS"
+          ./scripts/test-release-verification.ps1
+          ./scripts/test-owned-process.ps1 -Exe (Resolve-Path './x64/Release/LockPeek.exe').Path
       - name: Upload stable-compiler unsigned artifact (not a release)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
