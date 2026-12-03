@@ -31,11 +31,21 @@ constexpr bool UseDark(Theme theme, bool systemDark, bool highContrast) noexcept
 }
 Preferences LoadPreferences();
 DWORD SavePreferences(Preferences preferences);
+enum class TokenMode { Unknown, Ordinary, Elevated };
+constexpr TokenMode ClassifyTokenElevation(bool ok, DWORD bytes, DWORD elevated) noexcept {
+    if (!ok || bytes != sizeof(TOKEN_ELEVATION)) return TokenMode::Unknown;
+    return elevated ? TokenMode::Elevated : TokenMode::Ordinary;
+}
+struct TokenModeResult {
+    TokenMode mode = TokenMode::Unknown;
+    DWORD error = ERROR_GEN_FAILURE;
+};
+TokenModeResult QueryTokenMode();
 DWORD RequireOrdinaryToken();
 bool PreferencesEnglish(Preferences preferences);
 DWORD QueryAutostart(bool& enabled);
 DWORD SetAutostart(bool enabled);
 void ShowReadOnlyTextDialog(HWND owner, bool english, const wchar_t* caption, const std::wstring& text);
 void ShowAboutDialog(HWND owner, bool english);
-bool ShowSettingsDialog(HINSTANCE instance, HWND owner, bool english, bool elevated);
+bool ShowSettingsDialog(HINSTANCE instance, HWND owner, bool english, bool readOnly);
 }

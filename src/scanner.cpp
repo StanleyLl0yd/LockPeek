@@ -92,8 +92,9 @@ public:
         TOKEN_ELEVATION elevated{};
         DWORD used = 0;
         if (!GetTokenInformation(token_.get(), TokenElevation, &elevated, sizeof(elevated), &used)) {
-            error = GetLastError(); return;
+            error = GetLastError(); if (!error) error = ERROR_GEN_FAILURE; return;
         }
+        if (used != sizeof(elevated)) { error = ERROR_INVALID_DATA; return; }
         if (!elevated.TokenIsElevated) {
             status = DebugPrivilegeStatus::NotElevated;
             return;
@@ -177,7 +178,8 @@ bool TakeSnapshot(Snapshot& snapshot) {
                                 static_cast<ULONG>(capacity), &wanted);
         if (snapshot.status == 0) {
             size_t count = 0;
-            if (!ValidateExtendedHandleBuffer(snapshot.storage.data(), capacity, count)) {
+            // Validate only the bytes the native query reports as written, not the allocation.
+            if (!ValidateExtendedHandleBuffer(snapshot.storage.data(), capacity, wanted, count)) {
                 snapshot.status = static_cast<LONG>(0xC000000Du);
                 return false;
             }
@@ -285,9 +287,9 @@ bool WriteAll(HANDLE pipe, const void* data, DWORD bytes) {
 }
 } // namespace
 
-bool ValidateExtendedHandleBuffer(const void* data, size_t bytes, size_t& count) noexcept {
+bool ValidateExtendedHandleBuffer(const void* data, size_t capacity, size_t bytes, size_t& count) noexcept {
     count = 0;
-    if (!data || bytes < sizeof(NtHandleHeader)) return false;
+    if (!data || bytes > capacity || bytes < sizeof(NtHandleHeader)) return false;
     NtHandleHeader hdr{};
     std::memcpy(&hdr, data, sizeof(hdr));
     const size_t available = (bytes - sizeof(NtHandleHeader)) / sizeof(NtHandle);
@@ -324,7 +326,12 @@ bool ValidWire(const WireResult& w) noexcept {
         }
     }
     for (uint32_t i = 0; i < w.count; ++i) {
-        if (!w.hits[i].pid || (w.hits[i].match != 1 && w.hits[i].match != 2)) return false;
+        const auto& hit = w.hits[i];
+        if (!hit.pid || (hit.match != 1 && hit.match != 2)) return false;
+        if ((hit.match == static_cast<uint32_t>(Match::FileId)) != ((w.flags & 4u) != 0)) return false;
+        for (uint32_t j = 0; j < i; ++j) {
+            if (w.hits[j].pid == hit.pid && w.hits[j].creation == hit.creation) return false;
+        }
     }
     return true;
 }
@@ -461,7 +468,31 @@ ScanResult ScanHandles(const std::wstring& file) {
 
     Handle target(CreateFileW(win32Target.c_str(), FILE_READ_ATTRIBUTES,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+                              nullptr, OPEN_EXISTING,
+                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (target.valid()) {
+        // Validate the actual opened object, not just earlier path attributes.
+        // OPEN_REPARSE_POINT prevents following a changed final component.
+        if (GetFileType(target.get()) != FILE_TYPE_DISK) {
+            result.win32Error = ERROR_NOT_SUPPORTED;
+            return result;
+        }
+        FILE_ATTRIBUTE_TAG_INFO opened{};
+        if (!GetFileInformationByHandleEx(target.get(), FileAttributeTagInfo, &opened, sizeof(opened))) {
+            const DWORD error = GetLastError();
+            result.win32Error = error ? error : ERROR_GEN_FAILURE;
+            result.partial = true;
+            return result;
+        }
+        if (opened.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            result.win32Error = ERROR_DIRECTORY;
+            return result;
+        }
+        if (opened.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            result.win32Error = ERROR_NOT_SUPPORTED;
+            return result;
+        }
+    }
     FILE_ID_INFO targetId{};
     const bool hasId = target.valid() && FileIdentity(target.get(), targetId);
     result.targetIdentityAvailable = hasId;
@@ -968,6 +999,20 @@ void PopulateProcessNames(ScanResult& result) {
     }
     std::erase_if(result.hits, [](const Hit& hit) { return hit.pid == 0; });
     if (result.hits.empty()) return;
+    // Keep references to verified, live processes across the SCM query.
+    // Missing SYNCHRONIZE rights suppress only optional service metadata.
+    std::vector<Handle> serviceProcesses(result.hits.size());
+    bool anyLive = false;
+    for (size_t i = 0; i < result.hits.size(); ++i) {
+        const auto& hit = result.hits[i];
+        if (!hit.creation || hit.image.empty()) continue;
+        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, hit.pid));
+        if (!process.valid() || CreationTime(process.get()) != hit.creation ||
+            WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) continue;
+        serviceProcesses[i] = std::move(process);
+        anyLive = true;
+    }
+    if (!anyLive) return;
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
     if (!scm) return; // metadata is optional, not a scan error
     ServiceHandle closeScm(scm);
@@ -983,10 +1028,19 @@ void PopulateProcessNames(ScanResult& result) {
                                   bytes, &bytes, &count, &resume, nullptr)) {
             auto* entries = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(storage.data());
             for (DWORD i = 0; i < count; ++i) {
-                const DWORD pid = entries[i].ServiceStatusProcess.dwProcessId;
-                if (pid == 0) continue;
-                for (auto& hit : result.hits) {
-                    if (hit.pid == pid && !hit.image.empty() && entries[i].lpDisplayName) {
+                const auto& status = entries[i].ServiceStatusProcess;
+                const DWORD pid = status.dwProcessId;
+                // QueryServiceStatusEx documents that PID is not necessarily
+                // valid in start/stop pending states, and never in stopped.
+                if (!pid || (status.dwCurrentState != SERVICE_RUNNING &&
+                    status.dwCurrentState != SERVICE_PAUSE_PENDING &&
+                    status.dwCurrentState != SERVICE_PAUSED &&
+                    status.dwCurrentState != SERVICE_CONTINUE_PENDING)) continue;
+                for (size_t j = 0; j < result.hits.size(); ++j) {
+                    auto& hit = result.hits[j];
+                    const auto& process = serviceProcesses[j];
+                    if (hit.pid == pid && process.valid() &&
+                        WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT && entries[i].lpDisplayName) {
                         if (!hit.service.empty()) hit.service += L", ";
                         hit.service += entries[i].lpDisplayName;
                     }
@@ -999,7 +1053,7 @@ void PopulateProcessNames(ScanResult& result) {
 namespace {
 template<class Wire>
 ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG* cancel, Wire& wire,
-                              DWORD deadlineMs, bool exactReply) {
+                              DWORD deadlineMs) {
     ScanResult result{};
     if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
         result.canceled = true;
@@ -1093,13 +1147,16 @@ ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG
     if (!GetExitCodeProcess(process.get(), &code) || code != 0) {
         result.win32Error = ERROR_GEN_FAILURE; result.partial = true; return result;
     }
-    if (exactReply && cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
+    if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
         result.canceled = true; result.partial = true; return result;
     }
     DWORD available = 0;
-    if ((exactReply && (!PeekNamedPipe(read.get(), nullptr, 0, nullptr, &available, nullptr) ||
-                        available != sizeof(wire))) || !ReadAll(read.get(), &wire, sizeof(wire))) {
+    if (!PeekNamedPipe(read.get(), nullptr, 0, nullptr, &available, nullptr) ||
+        available != sizeof(wire) || !ReadAll(read.get(), &wire, sizeof(wire))) {
         result.win32Error = ERROR_INVALID_DATA; result.partial = true;
+    }
+    if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
+        result.canceled = true; result.partial = true;
     }
     return result;
 }
@@ -1112,7 +1169,7 @@ DeleteProbeResult RunIsolatedDeleteProbe(const std::wstring& filename, const Tar
     WireDeleteProbe wire{};
     const auto transport = RunWorkerTransport(L" --delete-probe-worker " + QuoteArgument(filename) +
                                                L" " + EncodeIdentity(expected), cancel, wire,
-                                               kDeleteProbeDeadlineMs, true);
+                                               kDeleteProbeDeadlineMs);
     if (transport.canceled) return {DeleteProbeStatus::Canceled, ERROR_CANCELLED};
     if (transport.timeout) return {DeleteProbeStatus::TimedOut, ERROR_TIMEOUT};
     if (transport.win32Error) return {DeleteProbeStatus::Unavailable, transport.win32Error};
@@ -1123,7 +1180,7 @@ DeleteProbeResult RunIsolatedDeleteProbe(const std::wstring& filename, const Tar
 ScanResult RunIsolatedScan(const std::wstring& filename, const volatile LONG* cancel) {
     WireResult wire{};
     auto result = RunWorkerTransport(L" --scan-worker " + QuoteArgument(filename), cancel, wire,
-                                     kScanDeadlineMs, false);
+                                     kScanDeadlineMs);
     if (result.canceled || result.timeout || result.win32Error) return result;
     if (!ValidWire(wire)) {
         result.win32Error = ERROR_INVALID_DATA; result.partial = true; return result;

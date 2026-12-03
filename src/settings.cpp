@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include "settings.h"
 #include "shell_integration.h"
+#include "integration_lock.h"
 #include "scanner.h"
 #include "version.h"
 #include <string>
@@ -60,7 +61,7 @@ DWORD QueryRunValue(HKEY key, const std::wstring& command, bool& enabled) {
 
 struct DialogState {
     bool english;
-    bool elevated;
+    bool readOnly;
     bool startupEnabled = false;
     DWORD startupError = ERROR_SUCCESS;
     Preferences initial;
@@ -82,8 +83,8 @@ void RefreshIntegration(HWND dialog, DialogState& state) {
         registered ? state.Text(L"registered", L"зарегистрировано") : state.Text(L"not registered", L"не зарегистрировано");
     if (menuError) menu += L" (" + std::to_wstring(menuError) + L")";
     SetDlgItemTextW(dialog, kMenuLabel, menu.c_str());
-    EnableWindow(GetDlgItem(dialog, kMenuAdd), !state.elevated && !menuError);
-    EnableWindow(GetDlgItem(dialog, kMenuRemove), !state.elevated && !menuError && registered);
+    EnableWindow(GetDlgItem(dialog, kMenuAdd), !state.readOnly && !menuError);
+    EnableWindow(GetDlgItem(dialog, kMenuRemove), !state.readOnly && !menuError && registered);
 
     state.startupError = QueryAutostart(state.startupEnabled);
     std::wstring startup = state.Text(L"Windows startup: ", L"Автозапуск Windows: ");
@@ -93,7 +94,7 @@ void RefreshIntegration(HWND dialog, DialogState& state) {
     SetDlgItemTextW(dialog, kStartupLabel, startup.c_str());
     SetDlgItemTextW(dialog, kStartupToggle, state.startupEnabled ?
         state.Text(L"Disable", L"Отключить") : state.Text(L"Enable", L"Включить"));
-    EnableWindow(GetDlgItem(dialog, kStartupToggle), !state.elevated && !state.startupError);
+    EnableWindow(GetDlgItem(dialog, kStartupToggle), !state.readOnly && !state.startupError);
 }
 
 void AddChoice(HWND dialog, int id, const wchar_t* text) {
@@ -115,16 +116,16 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         AddChoice(dialog, kTheme, state->Text(L"Dark", L"Тёмная"));
         SendDlgItemMessageW(dialog, kLanguage, CB_SETCURSEL, static_cast<WPARAM>(state->initial.language), 0);
         SendDlgItemMessageW(dialog, kTheme, CB_SETCURSEL, static_cast<WPARAM>(state->initial.theme), 0);
-        SetDlgItemTextW(dialog, kPreferenceNote, state->elevated ?
-            state->Text(L"Read-only in elevated mode. Change settings in a normal window.",
-                        L"В повышенном режиме только просмотр. Измените настройки в обычном окне.") :
+        SetDlgItemTextW(dialog, kPreferenceNote, state->readOnly ?
+            state->Text(L"Read-only outside verified standard mode. Change settings in a normal window.",
+                        L"Без подтверждённого обычного режима доступен только просмотр. Измените настройки в обычном окне.") :
             state->Text(L"Theme applies to this window after Save. Language applies to new processes; restart the tray.",
                         L"Тема применяется к этому окну после сохранения. Язык — при новом запуске; перезапустите трей."));
         SetDlgItemTextW(dialog, kWaitNotifications,
             state->Text(L"Notify when previously found handles are no longer visible",
                         L"Уведомлять, если ранее найденные дескрипторы больше не видны"));
         CheckDlgButton(dialog, kWaitNotifications, state->initial.waitNotifications ? BST_CHECKED : BST_UNCHECKED);
-        EnableWindow(GetDlgItem(dialog, kWaitNotifications), !state->elevated);
+        EnableWindow(GetDlgItem(dialog, kWaitNotifications), !state->readOnly);
         SetDlgItemTextW(dialog, kMenuAdd, state->Text(L"Add / refresh", L"Добавить / обновить"));
         SetDlgItemTextW(dialog, kMenuRemove, state->Text(L"Remove", L"Удалить"));
         SetDlgItemTextW(dialog, kIntegrationNote,
@@ -133,11 +134,11 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         SetDlgItemTextW(dialog, kAbout, L"LockPeek " LOCKPEEK_VERSION_WIDE L" · Windows x64 · Win32 / C++23");
         SetDlgItemTextW(dialog, kHelp, state->Text(L"About / help", L"О программе / справка"));
         SetDlgItemTextW(dialog, IDOK, state->Text(L"Save", L"Сохранить"));
-        SetDlgItemTextW(dialog, IDCANCEL, state->elevated ? state->Text(L"Close", L"Закрыть") :
+        SetDlgItemTextW(dialog, IDCANCEL, state->readOnly ? state->Text(L"Close", L"Закрыть") :
             state->Text(L"Cancel", L"Отмена"));
-        EnableWindow(GetDlgItem(dialog, kLanguage), !state->elevated);
-        EnableWindow(GetDlgItem(dialog, kTheme), !state->elevated);
-        EnableWindow(GetDlgItem(dialog, IDOK), !state->elevated);
+        EnableWindow(GetDlgItem(dialog, kLanguage), !state->readOnly);
+        EnableWindow(GetDlgItem(dialog, kTheme), !state->readOnly);
+        EnableWindow(GetDlgItem(dialog, IDOK), !state->readOnly);
         RefreshIntegration(dialog, *state);
         return TRUE;
     }
@@ -157,7 +158,7 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         }
         return TRUE;
     }
-    if (state->elevated) return FALSE;
+    if (state->readOnly) return FALSE;
     if (id == IDOK) {
         const LRESULT language = SendDlgItemMessageW(dialog, kLanguage, CB_GETCURSEL, 0, 0);
         const LRESULT theme = SendDlgItemMessageW(dialog, kTheme, CB_GETCURSEL, 0, 0);
@@ -188,15 +189,25 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
 }
 } // namespace
 
-DWORD RequireOrdinaryToken() {
+TokenModeResult QueryTokenMode() {
     HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return GetLastError();
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        const DWORD error = GetLastError();
+        return {TokenMode::Unknown, error ? error : ERROR_GEN_FAILURE};
+    }
     TOKEN_ELEVATION elevation{};
     DWORD size = 0;
     const BOOL ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size);
-    const DWORD error = ok ? (elevation.TokenIsElevated ? ERROR_ACCESS_DENIED : ERROR_SUCCESS) : GetLastError();
+    const DWORD error = ok ? ERROR_INVALID_DATA : GetLastError();
     CloseHandle(token);
-    return error;
+    const auto mode = ClassifyTokenElevation(ok != FALSE, size, elevation.TokenIsElevated);
+    return {mode, mode == TokenMode::Unknown ? (error ? error : ERROR_GEN_FAILURE) : ERROR_SUCCESS};
+}
+
+DWORD RequireOrdinaryToken() {
+    const auto token = QueryTokenMode();
+    if (token.mode == TokenMode::Ordinary) return ERROR_SUCCESS;
+    return token.mode == TokenMode::Elevated ? ERROR_ACCESS_DENIED : token.error;
 }
 
 Preferences LoadPreferences() {
@@ -244,6 +255,8 @@ DWORD QueryAutostart(bool& enabled) {
 DWORD SetAutostart(bool enabled) {
     const DWORD token = RequireOrdinaryToken();
     if (token) return token;
+    const IntegrationLock lock;
+    if (lock.error()) return lock.error();
     std::wstring command;
     const DWORD error = StartupCommand(command);
     if (error) return error;
@@ -302,7 +315,8 @@ void ShowAboutDialog(HWND owner, bool english) {
         L"Before moving or deleting the EXE, use ordinary Settings to disable Windows startup "
         L"and remove the Explorer menu. Close separate windows and Exit from the tray. "
         L"After moving, explicitly enable integrations again if wanted. Preferences may remain.\r\n\r\n"
-        L"No telemetry, network access, service or driver. No forced handle closure or termination of other programs.";
+        L"No application telemetry, dedicated network client, service or driver. Windows may access remote files "
+        L"or authenticate when resolving selected UNC or redirected paths. No forced handle closure or termination of other programs.";
     constexpr wchar_t ru[] =
         L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
         L"Windows 10/11 x64 · Win32 / C++23\r\n"
@@ -313,13 +327,15 @@ void ShowAboutDialog(HWND owner, bool english) {
         L"Перед переносом или удалением EXE в обычных настройках отключите автозапуск Windows "
         L"и удалите пункт Проводника. Закройте отдельные окна и выберите «Выход» в трее. "
         L"После переноса включите интеграции снова, если нужны. Настройки могут сохраниться.\r\n\r\n"
-        L"Без телеметрии, сетевых запросов, служб и драйверов. Нет принудительного закрытия чужих дескрипторов или завершения чужих процессов.";
+        L"Без телеметрии приложения, отдельного сетевого клиента, служб и драйверов. Windows может обращаться "
+        L"к удалённым файлам или выполнять аутентификацию для выбранных UNC или перенаправленных путей. "
+        L"Нет принудительного закрытия чужих дескрипторов или завершения чужих процессов.";
     ShowReadOnlyTextDialog(owner, english, english ? L"LockPeek - About / help" : L"LockPeek - О программе / справка",
         english ? en : ru);
 }
 
-bool ShowSettingsDialog(HINSTANCE instance, HWND owner, bool english, bool elevated) {
-    DialogState state{english, elevated, false, ERROR_SUCCESS, LoadPreferences()};
+bool ShowSettingsDialog(HINSTANCE instance, HWND owner, bool english, bool readOnly) {
+    DialogState state{english, readOnly, false, ERROR_SUCCESS, LoadPreferences()};
     const INT_PTR result = DialogBoxParamW(instance, MAKEINTRESOURCEW(kDialog), owner,
         SettingsProc, reinterpret_cast<LPARAM>(&state));
     if (result == -1) ErrorBox(owner, state, GetLastError());

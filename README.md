@@ -16,7 +16,7 @@ LockPeek is a diagnostic tool. An open file handle **does not prove** that a pro
 - Native settings from the main window or tray: language Auto/RU/EN, theme Auto/Light/Dark (high contrast takes priority), per-user Explorer registration and optional Windows startup. Language takes effect on new processes; theme takes effect in the current window after Save. Elevated settings are read-only. Compact DPI-aware layout, saved normal window geometry with monitor recovery, keyboard navigation and a read-only file field.
 - Relaunch with UAC elevation on demand. The elevated scanner verifies and enables SeDebugPrivilege when assigned, uses up to four workers, and reports access failures; normal scans remain single-threaded. Protected processes may remain inaccessible.
 - A separate, disposable invocation of **the same EXE** performs low-level scanning. A parent watchdog limits long-running/hung native requests; it may terminate **only its own worker process**, never another program holding a file.
-- No installer, service, driver, telemetry, network request, process kill or force-close-handle feature. Only the owned per-user Explorer verb, opt-out setting, language/theme preferences, one normal-window placement record and explicitly enabled current-user startup command persist. Disable startup and remove the Explorer verb before relocating/deleting the EXE. An existing conflicting startup command is not overwritten or removed.
+- No installer, service, driver, application telemetry or dedicated network client, process kill or force-close-handle feature in the current release. Windows filesystem providers may perform remote I/O or authentication for selected UNC or redirected paths. Only the owned per-user Explorer verb, opt-out setting, language/theme preferences, one normal-window placement record and explicitly enabled current-user startup command persist. Disable startup and remove the Explorer verb before relocating/deleting the EXE. An existing conflicting startup command is not overwritten or removed.
 
 ### Process diagnostics
 
@@ -39,15 +39,23 @@ To relocate or remove the portable EXE:
 
 ## Build
 
-The final release requires **Visual Studio 2026 / MSVC v14.52 or newer, confirmed stable**, the Windows SDK, and `/std:c++23`. Stable MSVC 19.52.37029 (toolset 14.52) has successfully qualified published releases. **Provisional development/testing** on stable MSVC 14.51 is explicitly supported with `/std:c++23preview`; this is *not* a release-qualified build. No silent `/std:c++latest` or C++20 fallback is permitted. The project requests `/MT` for the release configuration, uses standard Windows DLLs and enables CFG/ASLR/DEP. Run from a VS 2026 x64 Developer Command Prompt:
+The final release requires **Visual Studio 2026 / MSVC v14.52 or newer, confirmed stable**, the Windows SDK, and `/std:c++23`. Stable MSVC 19.52.37029 (toolset 14.52) has successfully qualified published releases. **Provisional development/testing** on stable MSVC 14.51 is explicitly supported with `/std:c++23preview`; this is *not* a release-qualified build. No silent `/std:c++latest` or C++20 fallback is permitted. The project requests `/MT` for the release configuration, uses standard Windows DLLs and enables CFG/ASLR/DEP. Run from a VS 2026 x64 Developer PowerShell with script execution permitted for the current session:
 
-```cmd
-msbuild LockPeek.sln /m /t:Build /p:Configuration=Release /p:Platform=x64
-x64\Release\LockPeekTests.exe
-powershell -ExecutionPolicy Bypass -File scripts\verify-release.ps1 -Exe x64\Release\LockPeek.exe -ReportDirectory .artifacts
+```powershell
+$ErrorActionPreference = 'Stop'
+$vcvars = Join-Path $env:VSINSTALLDIR 'VC\Auxiliary\Build\vcvars64.bat'
+$msbuild = Join-Path $env:VSINSTALLDIR 'MSBuild\Current\Bin\MSBuild.exe'
+. .\scripts\msvc-toolchain.ps1
+$selected = Get-MsvcToolchain -VcVars $vcvars
+New-Item -ItemType Directory -Force .artifacts | Out-Null
+& $msbuild LockPeek.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 "/p:VCToolsVersion=$($selected.ToolsetVersion)" /v:normal | Tee-Object -FilePath .artifacts\msbuild.txt
+if ($LASTEXITCODE -ne 0) { throw 'MSBuild failed' }
+& .\x64\Release\LockPeekTests.exe
+if ($LASTEXITCODE -ne 0) { throw 'Native tests failed' }
+.\scripts\verify-release.ps1 -Exe .\x64\Release\LockPeek.exe -ReportDirectory .artifacts -VcVars $vcvars -BuildLog .artifacts\msbuild.txt
 ```
 
-For a **provisional MSVC 14.51 development run only**, append `/p:UsePreviewCxx23=true` to the MSBuild command and `-AllowProvisionalToolchain` to the verifier invocation. GitHub Actions selects the mode explicitly and labels C++23 preview artifacts as not release-qualified. The verifier inspects the PE imports, hardening flags, architecture and size. The binary is **unsigned**. Ordinary CI builds and tests artifacts; a separately authorized release workflow publishes the verified stable artifact.
+For a **provisional MSVC 14.51 development run only**, append `/p:UsePreviewCxx23=true` to the MSBuild command and `-AllowProvisionalToolchain` to the verifier invocation. GitHub Actions selects the mode explicitly and labels C++23 preview artifacts as not release-qualified. The verifier checks the selected x64-hosted compiler and actual application/test compilation records, the exact language mode, PE imports, hardening flags, architecture and size. The binary is **unsigned**. Ordinary CI builds and tests artifacts; a separately authorized release workflow publishes the verified stable artifact.
 
 ## Download and current status
 

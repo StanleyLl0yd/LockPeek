@@ -3,6 +3,7 @@
 #include "shell_integration.h"
 #include "scanner.h"
 #include "settings.h"
+#include "integration_lock.h"
 #include "diagnostics.h"
 #include <shellapi.h>
 #include <shlobj.h>
@@ -39,7 +40,7 @@ DWORD VerifyOwner(HKEY key) {
     DWORD bytes = sizeof(owner);
     const LSTATUS status = RegGetValueW(key, nullptr, kOwnerName, RRF_RT_REG_SZ,
                                        nullptr, owner, &bytes);
-    if (status != ERROR_SUCCESS || std::wcscmp(owner, kOwner) != 0)
+    if (status != ERROR_SUCCESS || bytes != sizeof(kOwner) || std::wcscmp(owner, kOwner) != 0)
         return ERROR_ACCESS_DENIED;
     return ERROR_SUCCESS;
 }
@@ -80,11 +81,8 @@ DWORD InstallVerb() {
         error = static_cast<DWORD>(status);
         if (!error) error = WriteString(command.value, nullptr, QuoteArgument(exe) + L" --file \"%1\"");
     }
-    if (error && created) {
-        RegCloseKey(verb.value);
-        verb.value = nullptr;
-        RegDeleteTreeW(HKEY_CURRENT_USER, kVerb);
-    }
+    // A failed installation may leave partial state. Do not recursively
+    // delete a path that an external writer could have replaced.
     if (!error) SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return error;
 }
@@ -118,6 +116,8 @@ DWORD QueryExplorerMenu(bool& registered) {
 DWORD EnsureExplorerMenu() {
     const DWORD token = RequireOrdinaryToken();
     if (token) return token;
+    const IntegrationLock lock;
+    if (lock.error()) return lock.error();
     DWORD disabled = 0, bytes = sizeof(disabled);
     const LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, kSettings, kDisabled,
                                        RRF_RT_REG_DWORD, nullptr, &disabled, &bytes);
@@ -130,6 +130,8 @@ DWORD EnsureExplorerMenu() {
 DWORD SetExplorerMenu(bool enabled) {
     const DWORD token = RequireOrdinaryToken();
     if (token) return token;
+    const IntegrationLock lock;
+    if (lock.error()) return lock.error();
     const DWORD error = enabled ? InstallVerb() : RemoveVerb();
     if (error) return error;
     return RememberDisabled(!enabled);
