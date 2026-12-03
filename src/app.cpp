@@ -70,6 +70,10 @@ class App {
     HIMAGELIST rowHeightImages_ = nullptr;
     enum class Tone { Neutral, Active, Caution, Error };
     Tone tone_ = Tone::Neutral;
+    enum class StatusKind { Empty, Scan, Scanning, Probe, Probing, WaitReplaced, WaitObserved, WaitStopped, WaitFailed, ElevationFailed };
+    StatusKind statusKind_ = StatusKind::Empty;
+    WaitObservation statusObservation_ = WaitObservation::None;
+    DWORD statusError_ = 0;
     bool highContrast_ = false, dark_ = false;
     TokenMode tokenMode_ = TokenMode::Unknown;
     bool resident_ = false, trayAdded_ = false, trayVersion4_ = false;
@@ -434,7 +438,7 @@ class App {
                                     message.back() == L' ')) message.pop_back();
         return message;
     }
-    void RefreshList() {
+    void RefreshListRows() {
         SendMessageW(list_, WM_SETREDRAW, FALSE, 0);
         ListView_DeleteAllItems(list_);
         for (size_t i = 0; i < result_.hits.size(); ++i) {
@@ -460,6 +464,13 @@ class App {
         }
         SendMessageW(list_, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(list_, nullptr, TRUE);
+    }
+    void RefreshList() {
+        RefreshListRows();
+        statusKind_ = StatusKind::Scan;
+        RenderStatus();
+    }
+    void RenderScanStatus() {
         std::wstring summary;
         std::wstring details = Text(
             L"Open handles do not prove a deletion lock; no matches do not guarantee release.",
@@ -539,6 +550,74 @@ class App {
         flash.uCount = 3;
         FlashWindowEx(&flash);
     }
+    void RenderWaitStatus(bool notify) {
+        const wchar_t* summary = Text(L"Previously found handles are no longer visible",
+                                      L"Ранее найденные дескрипторы больше не видны");
+        const wchar_t* details = nullptr;
+        switch (statusObservation_) {
+        case WaitObservation::PartialPinned:
+            details = Text(L"Scan incomplete; the file may still be held. Deletion is not guaranteed.",
+                           L"Проверка неполная. Файл может всё ещё удерживаться. Удаление не гарантировано.");
+            break;
+        case WaitObservation::PartialUnpinned:
+            details = Text(L"Scan incomplete and original file identity unknown. It may still be held or replaced.",
+                           L"Проверка неполная, исходный файл не опознан. Он мог измениться или всё ещё удерживаться.");
+            break;
+        case WaitObservation::MissingPinned:
+            details = Text(L"Release cannot be guaranteed; deletion may still be blocked.",
+                           L"Освобождение не гарантировано, удаление всё ещё может быть заблокировано.");
+            break;
+        case WaitObservation::MissingUnpinned:
+            summary = Text(L"No matching handles visible at this path",
+                           L"По этому пути совпадающих дескрипторов не видно");
+            details = Text(L"The original file identity could not be verified; it may have changed.",
+                           L"Исходная идентичность файла не подтверждена. Он мог измениться.");
+            break;
+        default: break;
+        }
+        if (details) {
+            ShowStatus(summary, details);
+            if (notify) NotifyWait(summary, details, statusObservation_);
+        }
+    }
+    void RenderStatus(bool notify = false) {
+        switch (statusKind_) {
+        case StatusKind::Empty:
+            ShowStatus(Text(L"No file selected", L"Файл не выбран"),
+                       Text(L"Choose a file above or drop it onto the window.",
+                            L"Выберите файл выше или перетащите его в окно."));
+            break;
+        case StatusKind::Scan: RenderScanStatus(); break;
+        case StatusKind::Scanning:
+            ShowStatus(Text(L"Scanning handles…", L"Проверка дескрипторов…"),
+                       Text(L"Checking file handles. You can choose a different file.",
+                            L"Проверяются файловые дескрипторы. Можно выбрать другой файл."), Tone::Active);
+            break;
+        case StatusKind::Probe:
+            ShowStatus(Text(L"Recorded DELETE-access observation", L"Результат проверки DELETE-доступа"),
+                       DeleteProbeDescription(deleteProbe_, english_),
+                       deleteProbe_.status == DeleteProbeStatus::Opened ? Tone::Neutral : Tone::Caution);
+            break;
+        case StatusKind::Probing:
+            ShowStatus(Text(L"Checking DELETE access…", L"Проверка DELETE-доступа…"),
+                       Text(L"Explicit open only; no deletion or rename.", L"Только открытие; без удаления и переименования."), Tone::Active);
+            break;
+        case StatusKind::WaitReplaced:
+            ShowStatus(Text(L"Waiting stopped: file changed", L"Ожидание остановлено: файл заменён"),
+                       Text(L"The selected path now refers to a different file. No release is implied.",
+                            L"По выбранному пути находится другой файл. Освобождение исходного файла не подтверждено."));
+            break;
+        case StatusKind::WaitObserved: RenderWaitStatus(notify); break;
+        case StatusKind::WaitStopped: ShowStatus(Text(L"Waiting stopped.", L"Ожидание остановлено.")); break;
+        case StatusKind::WaitFailed:
+            ShowStatus(Text(L"Cannot start waiting", L"Не удалось начать ожидание"),
+                       Text(L"Windows error: ", L"Ошибка Windows: ") + std::to_wstring(statusError_), Tone::Error);
+            break;
+        case StatusKind::ElevationFailed:
+            ShowStatus(Text(L"Elevation failed: ", L"Не удалось повысить права: ") + std::to_wstring(statusError_));
+            break;
+        }
+    }
     void Finish() {
         KillTimer(window_, kCompletionTimer);
         if (thread_.joinable()) thread_.join();
@@ -554,9 +633,8 @@ class App {
         if (observation == WaitObservation::Replaced) {
             waiting_ = false;
             KillTimer(window_, kWaitTimer);
-            ShowStatus(Text(L"Waiting stopped: file changed", L"Ожидание остановлено: файл заменён"),
-                       Text(L"The selected path now refers to a different file. No release is implied.",
-                            L"По выбранному пути находится другой файл. Освобождение исходного файла не подтверждено."));
+            statusKind_ = StatusKind::WaitReplaced;
+            RenderStatus();
             UpdateButtons();
             return;
         }
@@ -569,34 +647,9 @@ class App {
         if (observation != WaitObservation::None) {
             waiting_ = false;
             KillTimer(window_, kWaitTimer);
-            const wchar_t* summary = Text(L"Previously found handles are no longer visible",
-                                          L"Ранее найденные дескрипторы больше не видны");
-            const wchar_t* details = nullptr;
-            switch (observation) {
-            case WaitObservation::PartialPinned:
-                details = Text(L"Scan incomplete; the file may still be held. Deletion is not guaranteed.",
-                               L"Проверка неполная. Файл может всё ещё удерживаться. Удаление не гарантировано.");
-                break;
-            case WaitObservation::PartialUnpinned:
-                details = Text(L"Scan incomplete and original file identity unknown. It may still be held or replaced.",
-                               L"Проверка неполная, исходный файл не опознан. Он мог измениться или всё ещё удерживаться.");
-                break;
-            case WaitObservation::MissingPinned:
-                details = Text(L"Release cannot be guaranteed; deletion may still be blocked.",
-                               L"Освобождение не гарантировано, удаление всё ещё может быть заблокировано.");
-                break;
-            case WaitObservation::MissingUnpinned:
-                summary = Text(L"No matching handles visible at this path",
-                               L"По этому пути совпадающих дескрипторов не видно");
-                details = Text(L"The original file identity could not be verified; it may have changed.",
-                               L"Исходная идентичность файла не подтверждена. Он мог измениться.");
-                break;
-            default: break;
-            }
-            if (details) {
-                ShowStatus(summary, details);
-                NotifyWait(summary, details, observation);
-            }
+            statusObservation_ = observation;
+            statusKind_ = StatusKind::WaitObserved;
+            RenderStatus(true);
         }
         if (!result_.hits.empty()) hadMatches_ = true;
         UpdateButtons();
@@ -636,9 +689,8 @@ class App {
         SetWindowTextW(copy_, Text(L"Copy report", L"Копировать отчёт"));
         const auto currentGeneration = generation_;
         HWND destination = window_;
-        ShowStatus(Text(L"Scanning handles…", L"Проверка дескрипторов…"),
-                   Text(L"Checking file handles. You can choose a different file.",
-                        L"Проверяются файловые дескрипторы. Можно выбрать другой файл."), Tone::Active);
+        statusKind_ = StatusKind::Scanning;
+        RenderStatus();
         UpdateButtons();
         const DWORD timerError = ArmTimer(kCompletionTimer, 200);
         if (timerError) { FailScanStart(timerError); return; }
@@ -686,8 +738,8 @@ class App {
         HWND destination = window_;
         KillTimer(window_, kCopyFeedbackTimer);
         SetWindowTextW(copy_, Text(L"Copy report", L"Копировать отчёт"));
-        ShowStatus(Text(L"Checking DELETE access…", L"Проверка DELETE-доступа…"),
-                   Text(L"Explicit open only; no deletion or rename.", L"Только открытие; без удаления и переименования."), Tone::Active);
+        statusKind_ = StatusKind::Probing;
+        RenderStatus();
         UpdateButtons();
         const DWORD timerError = ArmTimer(kCompletionTimer, 200);
         if (timerError) {
@@ -718,9 +770,8 @@ class App {
         }
     }
     void ShowDeleteProbe() {
-        ShowStatus(Text(L"Recorded DELETE-access observation", L"Результат проверки DELETE-доступа"),
-                   DeleteProbeDescription(deleteProbe_, english_),
-                   deleteProbe_.status == DeleteProbeStatus::Opened ? Tone::Neutral : Tone::Caution);
+        statusKind_ = StatusKind::Probe;
+        RenderStatus();
         UpdateButtons();
     }
     void FinishDeleteProbe(const PendingDeleteProbe& probe, uint64_t requestedGeneration) {
@@ -795,12 +846,14 @@ class App {
             waiting_ = false;
             KillTimer(window_, kWaitTimer);
             if (busy_) InterlockedExchange(&stop_, 1);
-            ShowStatus(Text(L"Waiting stopped.", L"Ожидание остановлено."));
+            statusKind_ = StatusKind::WaitStopped;
+            RenderStatus();
         } else if (!selected_.empty()) {
             const DWORD timerError = ArmTimer(kWaitTimer, 2000);
             if (timerError) {
-                ShowStatus(Text(L"Cannot start waiting", L"Не удалось начать ожидание"),
-                    Text(L"Windows error: ", L"Ошибка Windows: ") + std::to_wstring(timerError), Tone::Error);
+                statusKind_ = StatusKind::WaitFailed;
+                statusError_ = timerError;
+                RenderStatus();
                 UpdateButtons();
                 return;
             }
@@ -972,7 +1025,7 @@ class App {
         if (!index) return;
         const auto detail = ProcessDetails(result_.hits[*index], english_);
         settingsOpen_ = true;
-        ShowReadOnlyTextDialog(window_, english_, Text(L"LockPeek - Process details", L"LockPeek - Сведения о процессе"), detail);
+        ShowReadOnlyTextDialog(window_, english_, preferences_.theme, Text(L"LockPeek - Process details", L"LockPeek - Сведения о процессе"), detail);
         settingsOpen_ = false;
     }
     void CopyProcessPath(int row) {
@@ -1059,7 +1112,11 @@ class App {
             if (info.hProcess) CloseHandle(info.hProcess);
         } else {
             const DWORD err = GetLastError();
-            if (err != ERROR_CANCELLED) ShowStatus(Text(L"Elevation failed: ", L"Не удалось повысить права: ") + std::to_wstring(err));
+            if (err != ERROR_CANCELLED) {
+                statusKind_ = StatusKind::ElevationFailed;
+                statusError_ = err;
+                RenderStatus();
+            }
         }
     }
 
@@ -1130,17 +1187,62 @@ class App {
         UpdateButtons();
         ShowWindow(window_, SW_HIDE);
     }
+    void ApplyAppearance(Preferences next) {
+        const bool english = PreferencesEnglish(next);
+        const bool languageChanged = english_ != english;
+        english_ = english;
+        preferences_.language = next.language;
+        preferences_.theme = next.theme;
+        if (!window_) return;
+        if (languageChanged) {
+            SetWindowTextW(mode_, ElevatedMode() ? Text(L"Administrator mode", L"Режим администратора") :
+                Ordinary() ? Text(L"Standard mode", L"Обычный режим") : Text(L"Token unverified", L"Токен не проверен"));
+            SetWindowTextW(settings_, Text(L"Settings", L"Настройки"));
+            SetWindowTextW(hint_, Text(L"Find processes that have a file open", L"Найдите процессы, открывшие выбранный файл"));
+            SetWindowTextW(fileLabel_, Text(L"Selected file", L"Выбранный файл"));
+            SetWindowTextW(choose_, Text(L"Choose file", L"Выбрать файл"));
+            SetWindowTextW(section_, Text(L"Detected processes", L"Обнаруженные процессы"));
+            SetWindowTextW(retry_, Text(L"Scan again", L"Проверить снова"));
+            KillTimer(window_, kCopyFeedbackTimer);
+            SetWindowTextW(copy_, Text(L"Copy report", L"Копировать отчёт"));
+            SetWindowTextW(deleteProbeButton_, Text(L"DELETE access", L"DELETE-доступ"));
+            SetWindowTextW(elevate_, ElevatedMode() ? Text(L"Elevated", L"Повышенные права") :
+                Ordinary() ? Text(L"Run as admin", L"Повысить права") : Text(L"Unavailable", L"Недоступно"));
+            const wchar_t* headers[] = {Text(L"Process", L"Процесс"), L"PID", Text(L"Match", L"Совпадение"),
+                                       Text(L"Executable path", L"Путь к программе")};
+            for (int i = 0; i < 4; ++i) {
+                LVCOLUMNW column{};
+                column.mask = LVCF_TEXT;
+                column.pszText = const_cast<wchar_t*>(headers[i]);
+                ListView_SetColumn(list_, i, &column);
+            }
+            const int selectedRow = ListView_GetNextItem(list_, -1, LVNI_SELECTED);
+            const int focusedRow = ListView_GetNextItem(list_, -1, LVNI_FOCUSED);
+            RefreshListRows();
+            if (selectedRow >= 0) ListView_SetItemState(list_, selectedRow, LVIS_SELECTED, LVIS_SELECTED);
+            if (focusedRow >= 0) ListView_SetItemState(list_, focusedRow, LVIS_FOCUSED, LVIS_FOCUSED);
+            RenderStatus();
+            UpdateButtons();
+        }
+        RebuildPalette();
+        Resize();
+        RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+    static void PreviewAppearance(void* context, Preferences next) {
+        static_cast<App*>(context)->ApplyAppearance(next);
+    }
     void OpenSettings() {
         if (settingsOpen_) return;
         settingsOpen_ = true;
-        const bool saved = ShowSettingsDialog(instance_, window_, english_, !Ordinary());
+        const auto previous = LoadPreferences();
+        preferences_.waitNotifications = previous.waitNotifications;
+        ApplyAppearance(previous);
+        const bool saved = ShowSettingsDialog(instance_, window_, preferences_, !Ordinary(), PreviewAppearance, this);
         settingsOpen_ = false;
         if (!IsWindow(window_)) return;
-        if (saved) {
-            preferences_ = LoadPreferences();
-            RebuildPalette();
-            RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-        }
+        const auto next = saved ? LoadPreferences() : previous;
+        preferences_.waitNotifications = next.waitNotifications;
+        ApplyAppearance(next);
         // Integration actions are immediate and independent of Save/Cancel.
         bool registered = false;
         integrationError_ = QueryExplorerMenu(registered);
@@ -1149,7 +1251,7 @@ class App {
         if (settingsOpen_) return;
         // The same modal guard protects settings and read-only help.
         settingsOpen_ = true;
-        ShowAboutDialog(window_, english_);
+        ShowAboutDialog(window_, english_, preferences_.theme);
         settingsOpen_ = false;
     }
     void TrayMenu(POINT point) {
@@ -1259,6 +1361,23 @@ class App {
               "only B evidence reaches waiting state and result list");
         if (waiting_) ToggleWait();
         if (busy_) return;
+        const auto previousAppearance = preferences_;
+        const auto previousGeneration = generation_;
+        auto checkText = [](HWND control, const wchar_t* expected) {
+            wchar_t text[128]{};
+            GetWindowTextW(control, text, static_cast<int>(std::size(text)));
+            return std::wstring(text) == expected;
+        };
+        ApplyAppearance({Language::English, Theme::Dark, false});
+        check(checkText(settings_, L"Settings") && checkText(status_, L"Waiting stopped.") &&
+              dark_ == !highContrast_, "live English/dark preview updates existing UI and respects high contrast");
+        ApplyAppearance({Language::Russian, Theme::Light, false});
+        check(checkText(settings_, L"Настройки") && checkText(status_, L"Ожидание остановлено.") && !dark_,
+              "live Russian/light preview updates status without restarting");
+        check(generation_ == previousGeneration && result_.targetVolume == 2 && ListView_GetItemCount(list_) == 1 &&
+              preferences_.waitNotifications == previousAppearance.waitNotifications,
+              "appearance preview preserves scan evidence and committed notification preference");
+        ApplyAppearance(previousAppearance);
 
         regressionFailTimer_ = kWaitTimer;
         ToggleWait();
@@ -1702,6 +1821,15 @@ private:
             UpdateButtons();
             return 0;
         }
+        case WM_ACTIVATE:
+            if (LOWORD(w) != WA_INACTIVE && list_ && !settingsOpen_) {
+                const auto current = LoadPreferences();
+                if (current != preferences_) {
+                    preferences_.waitNotifications = current.waitNotifications;
+                    ApplyAppearance(current);
+                }
+            }
+            return DefWindowProcW(h, m, w, l);
         case WM_MOVE: RememberPlacement(); return 0;
         case WM_SIZE: Resize(); RememberPlacement(); return 0;
         case WM_EXITSIZEMOVE: PersistPlacement(); return 0;

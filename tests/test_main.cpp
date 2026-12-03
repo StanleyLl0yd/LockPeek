@@ -1054,6 +1054,9 @@ void AboutDialogSmoke(HWND settings, DWORD pid) {
         reinterpret_cast<LPARAM>(content), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &count) &&
         count > 100 && std::wstring(content).find(L"LockPeek " LOCKPEEK_VERSION_WIDE) == 0,
         "About/help contains current version and substantive guidance");
+    DWORD_PTR selection = 0;
+    Check(field && SendMessageTimeoutW(field, EM_GETSEL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &selection) &&
+          LOWORD(selection) == HIWORD(selection), "About/help does not initially select its entire text");
     PostMessageW(search.dialog, WM_CLOSE, 0, 0);
     for (int attempt = 0; attempt < 80 && (IsWindow(search.dialog) || !IsWindowEnabled(settings)); ++attempt) Sleep(50);
     Check(!IsWindow(search.dialog) && IsWindowEnabled(settings), "About/help closes and restores settings");
