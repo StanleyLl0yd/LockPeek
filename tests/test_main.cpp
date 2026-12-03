@@ -1474,6 +1474,55 @@ bool SoakWithinBounds(const GuiSoakSample& baseline, const GuiSoakSample& sample
          sample.privateBytes - baseline.privateBytes <= 8ULL * 1024 * 1024) &&
         !sample.childEntries;
 }
+bool LastFivePrivateIncreasing(const std::array<SIZE_T, 5>& history, size_t samples) {
+    if (samples < history.size()) return false;
+    const size_t first = samples % history.size();
+    for (size_t i = 1; i < history.size(); ++i)
+        if (history[(first + i) % history.size()] <= history[(first + i - 1) % history.size()])
+            return false;
+    return true;
+}
+void GuiSoakScreeningTests() {
+    GuiSoakSample baseline{};
+    baseline.gui = {100, 40, 30};
+    baseline.threads = 3;
+    baseline.privateBytes = 2ULL * 1024 * 1024;
+    GuiSoakSample sample = baseline;
+    sample.gui = {102, 42, 32};
+    sample.threads = 5;
+    sample.privateBytes += 8ULL * 1024 * 1024;
+    Check(SoakWithinBounds(baseline, sample), "resource screening accepts exact growth boundaries");
+    ++sample.gui.handles;
+    Check(!SoakWithinBounds(baseline, sample), "resource screening rejects excess kernel handles");
+    --sample.gui.handles;
+    ++sample.gui.gdi;
+    Check(!SoakWithinBounds(baseline, sample), "resource screening rejects excess GDI objects");
+    --sample.gui.gdi;
+    ++sample.gui.user;
+    Check(!SoakWithinBounds(baseline, sample), "resource screening rejects excess USER objects");
+    --sample.gui.user;
+    ++sample.threads;
+    Check(!SoakWithinBounds(baseline, sample), "resource screening rejects excess threads");
+    --sample.threads;
+    ++sample.privateBytes;
+    Check(!SoakWithinBounds(baseline, sample), "resource screening rejects excess private bytes");
+    --sample.privateBytes;
+    sample.childEntries = 1;
+    Check(!SoakWithinBounds(baseline, sample), "resource screening rejects remaining direct child entries");
+    sample = baseline;
+    --sample.privateBytes;
+    Check(SoakWithinBounds(baseline, sample), "resource screening accepts decreased private bytes");
+    Check(!LastFivePrivateIncreasing({1, 2, 3, 4, 5}, 4),
+        "resource trend requires five samples");
+    Check(LastFivePrivateIncreasing({1, 2, 3, 4, 5}, 5),
+        "resource trend detects strictly increasing last five samples");
+    Check(!LastFivePrivateIncreasing({1, 2, 3, 3, 5}, 5),
+        "resource trend does not treat an equal sample as strictly increasing");
+    Check(LastFivePrivateIncreasing({6, 7, 3, 4, 5}, 7),
+        "resource trend evaluates chronological order after ring wrap");
+    Check(!LastFivePrivateIncreasing({6, 2, 3, 4, 5}, 7),
+        "resource trend rejects false monotonic order after ring wrap");
+}
 void GuiResourceSoak(HWND window, const Child& child, ResourceSoak mode) {
     const bool full = mode == ResourceSoak::Sustained;
     const ULONGLONG minimumMs = full ? 1800000ULL : 30000ULL;
@@ -1540,13 +1589,8 @@ void GuiResourceSoak(HWND window, const Child& child, ResourceSoak mode) {
     Check(GetTickCount64() - start >= minimumMs && scans >= minimumScans,
           "resource soak reaches minimum measured duration and scan count");
     if (samples >= lastPrivate.size()) {
-        bool increasing = true;
-        const size_t first = samples % lastPrivate.size();
-        for (size_t i = 1; i < lastPrivate.size(); ++i)
-            increasing = increasing &&
-                lastPrivate[(first + i) % lastPrivate.size()] >
-                lastPrivate[(first + i - 1) % lastPrivate.size()];
-        Check(!increasing, "resource soak last five private-byte samples not strictly increasing");
+        Check(!LastFivePrivateIncreasing(lastPrivate, samples),
+            "resource soak last five private-byte samples not strictly increasing");
     } else if (full) {
         Check(false, "sustained resource soak has at least five measured samples");
     } else {
@@ -1683,7 +1727,8 @@ int wmain(int argc, wchar_t** argv) {
                       std::wstring_view(argv[1]) == L"--resource-soak")) {
         const auto mode = std::wstring_view(argv[1]) == L"--resource-soak" ?
             ResourceSoak::Sustained : ResourceSoak::Smoke;
-        FileInvocationSmoke(argv[2], mode);
+        GuiSoakScreeningTests();
+        if (!failures) FileInvocationSmoke(argv[2], mode);
         std::printf("RESOURCE SOAK FAILURES: %d\n", failures);
         return failures ? 10 : 0;
     }
