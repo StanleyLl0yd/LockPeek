@@ -12,6 +12,7 @@ $Hash=(Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
 $VsWhere="${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 if (!(Test-Path $VsWhere)) { throw 'vswhere is missing' }
 $Root=(& $VsWhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+if ($LASTEXITCODE -ne 0) { throw "vswhere failed: $LASTEXITCODE" }
 if (!$Root) { throw 'MSVC Build Tools not installed' }
 $VcVars=Join-Path $Root 'VC\Auxiliary\Build\vcvars64.bat'
 if (!(Test-Path $VcVars)) { throw 'Missing vcvars64.bat' }
@@ -22,8 +23,11 @@ $Provisional=$Minor -eq 51 -and $AllowProvisionalToolchain
 if ($Minor -lt 52 -and !$Provisional) { throw "Stable MSVC 14.52+ is required for release, got 19.$Minor" }
 if ($Provisional) { Write-Warning 'PROVISIONAL: compiler uses C++23 preview; this is not a release-qualified build.' }
 $Dependencies=(cmd /d /s /c "call `"$VcVars`" >nul && dumpbin /dependents `"$Exe`"") -join "`n"
+if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed: $LASTEXITCODE" }
 $Headers=(cmd /d /s /c "call `"$VcVars`" >nul && dumpbin /headers `"$Exe`"") -join "`n"
+if ($LASTEXITCODE -ne 0) { throw "dumpbin /headers failed: $LASTEXITCODE" }
 $LoadConfig=(cmd /d /s /c "call `"$VcVars`" >nul && dumpbin /loadconfig `"$Exe`"") -join "`n"
+if ($LASTEXITCODE -ne 0) { throw "dumpbin /loadconfig failed: $LASTEXITCODE" }
 $Dependencies | Out-File -Encoding utf8 (Join-Path $ReportDirectory 'dependents.txt')
 $Headers | Out-File -Encoding utf8 (Join-Path $ReportDirectory 'headers.txt')
 $LoadConfig | Out-File -Encoding utf8 (Join-Path $ReportDirectory 'loadconfig.txt')
@@ -41,7 +45,8 @@ foreach ($flag in @('Dynamic base','NX compatible','High Entropy Virtual Address
   if ($Headers -notmatch [regex]::Escape($flag)) { throw "Missing PE hardening flag: $flag" }
 }
 if ($Headers -notmatch 'machine \(x64\)') { throw 'PE architecture is not x64' }
-if ($Headers -notmatch 'Guard') { throw 'CFG metadata not seen in PE headers' }
+. (Join-Path $PSScriptRoot 'pe-hardening.ps1')
+Assert-CfgEvidence -Headers $Headers -LoadConfig $LoadConfig
 $CompilerLine=([regex]::Match($Toolchain,'Version 19\.\d+[^\r\n]*')).Value
 $Metadata=@(
   'LockPeek.exe',

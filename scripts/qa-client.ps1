@@ -17,6 +17,46 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class LockPeekClientToken
+{
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(IntPtr token, int informationClass, out uint elevation, uint length, out uint returnedLength);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    public static bool IsElevated()
+    {
+        IntPtr token;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x0008, out token))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            uint elevated, returned;
+            if (!GetTokenInformation(token, 20, out elevated, 4, out returned))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (returned != 4)
+                throw new InvalidOperationException("Unexpected token elevation size");
+            return elevated != 0;
+        }
+        finally
+        {
+            CloseHandle(token);
+        }
+    }
+}
+'@
+if ([LockPeekClientToken]::IsElevated()) {
+  throw 'Client QA must run under a non-elevated process token'
+}
 $exePath = (Resolve-Path -LiteralPath $Exe).Path
 $actualHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToUpperInvariant()
 if ($actualHash -ne $ExpectedSha256.ToUpperInvariant()) {
@@ -85,6 +125,7 @@ $report = [ordered]@{
   osBuild = $os.BuildNumber
   clientFamily = $family
   x64Hardware = $true
+  tokenElevated = $false
   powershellVersion = $PSVersionTable.PSVersion.ToString()
   executableSha256 = $actualHash
   executableBytes = (Get-Item -LiteralPath $exePath).Length

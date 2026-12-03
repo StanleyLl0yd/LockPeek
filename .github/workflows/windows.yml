@@ -16,6 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Verify exact checkout SHA
         shell: pwsh
@@ -35,6 +36,9 @@ jobs:
             [ref]$errors
           ) | Out-Null
           if ($errors) { throw ($errors | Out-String) }
+      - name: Release-verification regression fixtures
+        shell: pwsh
+        run: ./scripts/test-release-verification.ps1
       - name: Identify stable compiler and build Release x64
         id: build
         shell: pwsh
@@ -43,6 +47,7 @@ jobs:
           $VsWhere="${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           if (!(Test-Path $VsWhere)) { throw 'VS Installer vswhere.exe not found' }
           $Root=(& $VsWhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if ($LASTEXITCODE -ne 0) { throw "vswhere failed: $LASTEXITCODE" }
           if (!$Root) { throw 'C++ Build Tools not installed' }
           $VcVars=Join-Path $Root 'VC\Auxiliary\Build\vcvars64.bat'
           $Toolchain=(cmd /d /s /c "call `"$VcVars`" >nul && cl 2>&1") -join "`n"

@@ -13,6 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          persist-credentials: false
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ github.event.pull_request.head.sha }}
       - name: Verify exact PR SHA
@@ -23,6 +24,9 @@ jobs:
           if ((git rev-parse HEAD).Trim() -ne $env:EXPECTED_SHA) {
             throw "Checkout SHA differs from PR head $env:EXPECTED_SHA"
           }
+      - name: Release-verification regression fixtures
+        shell: pwsh
+        run: ./scripts/test-release-verification.ps1
       - name: Update hosted Visual Studio to current Stable channel
         shell: pwsh
         run: |
@@ -32,7 +36,9 @@ jobs:
           if (!(Test-Path -LiteralPath $vswhere) -or !(Test-Path -LiteralPath $setup)) {
             throw 'Visual Studio Installer is unavailable'
           }
-          $all = & $vswhere -all -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | Out-String | ConvertFrom-Json
+          $all = & $vswhere -all -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "vswhere failed: $LASTEXITCODE" }
+          $all = $all | ConvertFrom-Json
           Write-Host "VS instances: $($all | Select-Object installationVersion, channelId, channelUri, isPrerelease | ConvertTo-Json -Depth 4 -Compress)"
           $stable = @($all | Where-Object { ([version]$_.installationVersion).Major -eq 18 -and !$_.isPrerelease } | Sort-Object installationVersion -Descending)[0]
           if (!$stable) { throw 'Visual Studio 2026 Stable C++ installation is unavailable' }
@@ -43,7 +49,9 @@ jobs:
           if ($process.ExitCode -notin @(0, 3010)) {
             throw "Stable VS update failed: exit code $($process.ExitCode)"
           }
-          $after = & $vswhere -all -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | Out-String | ConvertFrom-Json
+          $after = & $vswhere -all -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "vswhere failed: $LASTEXITCODE" }
+          $after = $after | ConvertFrom-Json
           $stable = @($after | Where-Object { ([version]$_.installationVersion).Major -eq 18 -and !$_.isPrerelease } | Sort-Object installationVersion -Descending)[0]
           if (!$stable -or ([version]$stable.installationVersion -lt [version]'18.12')) {
             throw 'Stable Visual Studio 2026 18.12+ not installed'
