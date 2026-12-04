@@ -1705,6 +1705,33 @@ bool ReportOwnedGuiHandleTypes(HWND window, const Child& child, const char* labe
     return OwnsLiveGui(child, window) && ReportHandleTypes(child.p, label, scans) && OwnsLiveGui(child, window);
 }
 
+void ReportOwnedGuiThreadCount(HWND window, const Child& child, const char* stage,
+                               unsigned scans, DWORD observed) {
+    if (!OwnsLiveGui(child, window)) {
+        std::printf("SOAK thread-count unavailable stage=%s scans=%u identity\n", stage, scans);
+        return;
+    }
+    HPSS snapshot = nullptr;
+    const DWORD capture = PssCaptureSnapshot(child.p, PSS_CAPTURE_THREADS, 0, &snapshot);
+    if (capture != ERROR_SUCCESS) {
+        std::printf("SOAK thread-count unavailable stage=%s scans=%u capture_error=%lu\n",
+                    stage, scans, capture);
+        return;
+    }
+    PSS_THREAD_INFORMATION info{};
+    const DWORD query = PssQuerySnapshot(snapshot, PSS_QUERY_THREAD_INFORMATION, &info, sizeof(info));
+    const DWORD released = PssFreeSnapshot(GetCurrentProcess(), snapshot);
+    if (query != ERROR_SUCCESS || released != ERROR_SUCCESS || !info.ThreadsCaptured ||
+        info.ContextLength || !OwnsLiveGui(child, window)) {
+        std::printf("SOAK thread-count unavailable stage=%s scans=%u query_error=%lu free_error=%lu\n",
+                    stage, scans, query, released);
+        return;
+    }
+    std::printf("SOAK thread-count stage=%s scans=%u toolhelp=%lu pss=%lu\n",
+                stage, scans, observed, info.ThreadsCaptured);
+    std::fflush(stdout);
+}
+
 bool AttributionScmQuery() {
     const SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
     if (!scm) return false;
@@ -1938,18 +1965,18 @@ void GuiResourceSoak(HWND window, const Child& child, ResourceSoak mode) {
             Check(ReportOwnedGuiHandleTypes(window, child, "sample", scans),
                   "resource soak sample owned handle-type diagnostics");
             if (!bounded) {
-                if (full) {
-                    for (DWORD delay : {10000UL, 50000UL}) {
-                        Sleep(delay);
-                        GuiSoakSample followup{};
-                        if (!SampleGuiSoak(window, child, followup)) {
-                            std::puts("SOAK failure follow-up sample unavailable");
-                            break;
-                        }
-                        PrintGuiSoakSample("failure-followup", scans, GetTickCount64() - start, followup);
-                        Check(ReportOwnedGuiHandleTypes(window, child, "failure-followup", scans),
-                              "resource soak follow-up owned handle-type diagnostics");
+                ReportOwnedGuiThreadCount(window, child, "failure", scans, sample.threads);
+                for (DWORD delay : {10000UL, 50000UL}) {
+                    Sleep(delay);
+                    GuiSoakSample followup{};
+                    if (!SampleGuiSoak(window, child, followup)) {
+                        std::puts("SOAK failure follow-up sample unavailable");
+                        break;
                     }
+                    PrintGuiSoakSample("failure-followup", scans, GetTickCount64() - start, followup);
+                    Check(ReportOwnedGuiHandleTypes(window, child, "failure-followup", scans),
+                          "resource soak follow-up owned handle-type diagnostics");
+                    ReportOwnedGuiThreadCount(window, child, "failure-followup", scans, followup.threads);
                 }
                 return;
             }
