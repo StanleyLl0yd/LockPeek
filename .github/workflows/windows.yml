@@ -139,6 +139,54 @@ jobs:
             "Test runner SHA256: $((Get-FileHash -LiteralPath $runner -Algorithm SHA256).Hash)",
             'QA ONLY: disposable profile/VM; not a release asset'
           ) | Set-Content -LiteralPath '.artifacts/qa-runner.txt' -Encoding utf8
+      - name: Hosted resource failure-only diagnostic fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $exe=(Resolve-Path './x64/Release/LockPeek.exe').Path
+          $runner=(Resolve-Path './x64/Release/LockPeekTests.exe').Path
+          $log='.artifacts/resource-soak-failure-fixture.txt'
+          & $runner --resource-soak-failure-fixture "$exe" 2>&1 | Tee-Object -FilePath $log
+          $code=$LASTEXITCODE
+          $markers=@(Select-String -LiteralPath $log -Pattern '^RESOURCE SOAK FAILURE FIXTURE: EXPECTED_FAILURE failures=1
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1) { throw 'Windows PowerShell 5.1 required' }
+          foreach ($script in @('qa-client.ps1','verify-release.ps1','owned-process.ps1','msvc-toolchain.ps1','pe-hardening.ps1','test-release-verification.ps1','test-owned-process.ps1')) {
+            $tokens=$null
+            $errors=$null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts/$script").Path, [ref]$tokens, [ref]$errors)
+            if ($errors) { throw ($errors | Out-String) }
+          }
+          Write-Host "Windows PowerShell $($PSVersionTable.PSVersion) script parsing PASS"
+          ./scripts/test-release-verification.ps1
+          ./scripts/test-owned-process.ps1 -Exe (Resolve-Path './x64/Release/LockPeek.exe').Path
+      - name: Publish unsigned build and diagnostics (not a GitHub Release)
+        if: ${{ always() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: LockPeek-Windows-x64-unsigned
+          path: |
+            x64/Release/LockPeek.exe
+            .artifacts/**
+          if-no-files-found: error
+          retention-days: 14
+          include-hidden-files: true
+      - name: Upload separate disposable-VM QA test runner (not a release asset)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: LockPeek-M5-QA-test-runner
+          path: |
+            x64/Release/LockPeekTests.exe
+            .artifacts/qa-runner.txt
+          if-no-files-found: error
+          retention-days: 14
+          include-hidden-files: true
+)
+          if ($code -ne 10 -or $markers.Count -ne 1) { throw "Resource failure fixture unqualified: $code" }
+          $global:LASTEXITCODE=0
       - name: Windows PowerShell 5.1 owned-process and verification regressions (hosted)
         shell: powershell
         run: |
