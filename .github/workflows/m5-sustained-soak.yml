@@ -3,6 +3,10 @@ on:
   pull_request:
     paths:
       - '.github/workflows/m5-sustained-soak.yml'
+  workflow_run:
+    workflows: ['Windows native CI']
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       source_run_id:
@@ -18,7 +22,13 @@ permissions:
   actions: read
 jobs:
   sustained-hosted-soak:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_commit.message, '[m5-soak] '))
     runs-on: windows-latest
     timeout-minutes: 55
     steps:
@@ -27,8 +37,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PULL_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id || inputs.source_run_id }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha || inputs.source_sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           Set-StrictMode -Version Latest
@@ -77,6 +87,10 @@ jobs:
               $source.event -cne 'push' -or $source.head_branch -cne 'main' -or
               $source.status -cne 'completed' -or $source.conclusion -cne 'success') {
             throw 'Source run is not the expected successful same-repository Windows native CI main push'
+          }
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_run' -and
+              !([string]$source.head_commit.message).StartsWith('[m5-soak] ', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Automatic soak requires an explicit main commit subject prefix'
           }
           $comparison = Read-GitHubJson -Arguments @('api', "repos/$repo/compare/$sourceSha...main")
           if ($comparison.status -notin @('ahead','identical')) { throw 'Source is not an ancestor of current main' }
