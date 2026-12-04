@@ -1,14 +1,14 @@
 # LockPeek roadmap
 
-Status: 2026-12-03. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. No forced termination/handle closure in existing releases; M4-C is the explicitly authorized, opt-in design exception subject to safety gates. File ownership evidence is not proof of a deletion lock.
+Status: 2026-12-04. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. No forced termination/handle closure in existing releases; M4-C is the explicitly authorized, opt-in design exception subject to safety gates. File ownership evidence is not proof of a deletion lock.
 
 | Milestone | Target | Status |
 | --- | --- | --- |
 | M1 | 0.1.0–0.1.7 | Core scanner, privilege handling and performance: accepted on owner workload |
 | M2 | 0.1.8–0.1.11 | Native UI, tray, Explorer integration: core client acceptance passed; remaining client matrix in #2 |
 | M3 | 0.2.x | Development published through 0.2.3; client acceptance pending in #2 |
-| M4 | 0.3.x | A/B published through 0.3.1; 0.3.3 integrates M5 remediation and client UI/report fixes; ordinary release publication pending; client acceptance pending; M4-C design only, production NO-GO (#22, #28, #32) |
-| M5 | 0.9.x | Static code/security passes and remediation integrated; runtime evidence and final acceptance pending (#31) |
+| M4 | 0.3.x | A/B published through 0.3.1; 0.3.3 integrates M5 remediation and client UI/report fixes; v0.3.3 ordinary release published and publicly byte-verified; client acceptance pending; M4-C design only, production NO-GO (#22, #28, #32) |
+| M5 | 0.9.x | Static code/security passes and initial remediation integrated; SCM isolation integrated after two successful hosted sustained screens; integrated exact-binary and client qualification plus final acceptance remain gated (#31) |
 | M6 | 1.0.0 | Blocked on mandatory M4/M5 disposition and acceptance; license and signing decision pending |
 
 ## M3 — Everyday usability
@@ -39,9 +39,11 @@ Tracked in [#31](https://github.com/StanleyLl0yd/LockPeek/issues/31). Separate s
 
 - [x] Full static passes, findings ledger and protected remediation integration.
 - [x] Short hosted native/GUI regression, including measured kernel/GDI/USER counts.
-- [x] Independent published-asset byte re-download and verification for v0.3.1 (#36, run 47069057241); distinct from the newer M5 remediation tree.
+- [x] Independent published-asset byte re-download and verification for v0.3.1 (#36, run 47069057241) and ordinary Latest v0.3.3 (run 47132496975); distinct from later SCM-isolation candidate binaries.
+- [x] Controlled attribution and SCM isolation integrated (#43/#45). Both original and restacked candidate full hosted screens passed (47282304828 and 47290191480; 813 scans each, 184→183 and 185→184 handles; zero failures; positive live-service tests in both required builds). Historical failures remain FAIL; no thresholds relaxed.
+- [ ] Independent sustained screening on the integrated exact-main binaries and final content verification of every tracked path.
 - [ ] Sustained resource, worker lifecycle and ordinary-token clean Windows 10/11 compatibility evidence on the qualified final candidate; see [test plan](docs/TESTING.md).
-- [ ] Final code and security acceptance (0/2 at this checkpoint), actual client QA and final milestone disposition. Owner authorized ordinary numeric releases for iterative client testing despite the unresolved hosted sustained resource screening failures; publication does not close acceptance gates. Static coverage and hosted Windows Server results do not establish client compatibility or long-duration leak freedom. No external certification implied.
+- [ ] Final code and security acceptance (0/2 at this checkpoint), actual client QA and final milestone disposition. Owner authorized ordinary numeric releases for iterative client testing despite prior hosted sustained resource screening failures; publication does not close acceptance gates. Static coverage and hosted Windows Server results do not establish client compatibility or long-duration leak freedom. No external certification implied.
 
 ## Gates
 
