@@ -119,7 +119,64 @@ void CheckHolderExit(const Child& child) {
         GetExitCodeProcess(child.p, &code) && code == 0,
         "owned file holder exits cooperatively with success");
 }
+void ServiceWireTests() {
+    using namespace lockpeek;
+    const std::array<ServiceIdentity, 2> request{{{42, 0x123456789abcdef0ULL}, {43, 7}}};
+    const auto encoded = EncodeServiceRequest(request);
+    std::vector<ServiceIdentity> decoded;
+    Check(DecodeServiceRequest(encoded, decoded) &&
+          decoded.size() == request.size() && decoded[0] == request[0] && decoded[1] == request[1],
+          "SCM request round trips exact process identities");
+    Check(!DecodeServiceRequest(L"", decoded) && decoded.empty(), "reject empty SCM request");
+    Check(!DecodeServiceRequest(encoded + L"0", decoded), "reject malformed SCM request length");
+    Check(!DecodeServiceRequest(encoded.substr(0, 24) + encoded.substr(0, 24), decoded),
+          "reject repeated SCM request PID");
+    Check(!DecodeServiceRequest(std::wstring(24, L'0'), decoded), "reject zero SCM identity");
+    auto malformed = encoded;
+    malformed[0] = L'g';
+    Check(!DecodeServiceRequest(malformed, decoded), "reject invalid SCM request hex");
+    Check(!DecodeServiceRequest(std::wstring(24 * (kMaxHits + 1), L'1'), decoded),
+          "reject oversized SCM request");
+    WireServiceResult wire{};
+    wire.size = sizeof(wire);
+    wire.count = static_cast<uint32_t>(request.size());
+    wire.entries[0] = {request[0].pid, kServiceUnavailable, request[0].creation};
+    wire.entries[1] = {request[1].pid, 0, request[1].creation};
+    Check(ValidServiceWire(wire, request), "accept unavailable and empty optional SCM records");
+    const std::wstring names = L"Служба A, Service B";
+    wire.entries[0].length = static_cast<uint32_t>(names.size());
+    wire.used = wire.entries[0].length;
+    std::memcpy(wire.text, names.data(), names.size() * sizeof(wchar_t));
+    Check(ValidServiceWire(wire, request), "accept bounded Unicode multiple service names");
+    ++wire.entries[0].creation;
+    Check(!ValidServiceWire(wire, request), "reject mismatched SCM creation identity");
+    --wire.entries[0].creation;
+    wire.entries[1].pid = wire.entries[0].pid;
+    Check(!ValidServiceWire(wire, request), "reject mismatched SCM PID");
+    wire.entries[1].pid = request[1].pid;
+    ++wire.used;
+    Check(!ValidServiceWire(wire, request), "reject trailing unaccounted SCM text");
+    --wire.used;
+    wire.text[0] = L'\n';
+    Check(!ValidServiceWire(wire, request), "reject SCM report control characters");
+    wire.text[0] = static_cast<wchar_t>(0xd800);
+    Check(!ValidServiceWire(wire, request), "reject unpaired UTF-16 surrogate");
+    wire.text[0] = L'A';
+    wire.entries[0].length = kServiceTextCapacity + 1;
+    Check(!ValidServiceWire(wire, request), "reject SCM text overflow");
+    wire.entries[0].length = kServiceTextCapacity;
+    wire.used = kServiceTextCapacity;
+    for (auto& c : wire.text) c = L'A';
+    Check(ValidServiceWire(wire, request), "accept exactly full bounded SCM text");
+    ++wire.count;
+    Check(!ValidServiceWire(wire, request), "reject SCM reply count mismatch");
+    --wire.count;
+    --wire.size;
+    Check(!ValidServiceWire(wire, request), "reject SCM reply size mismatch");
+}
+
 void UnitTests() {
+    ServiceWireTests();
     {
         const lockpeek::IntegrationLock owner;
         Check(owner.error() == ERROR_SUCCESS, "acquire current-user integration mutex");
@@ -806,7 +863,103 @@ void ScanWireFaultTests(const std::wstring& path) {
     Check(SetEnvironmentVariableW(fault, nullptr) != FALSE, "clear scan wire fixture mode");
 }
 
+void ServiceWorkerTests() {
+    using namespace lockpeek;
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+        Check(false, "obtain owned process creation identity for SCM tests");
+        return;
+    }
+    ULARGE_INTEGER identity{};
+    identity.LowPart = created.dwLowDateTime;
+    identity.HighPart = created.dwHighDateTime;
+    const auto makeResult = [&]() {
+        ScanResult result{};
+        result.targetIdentityAvailable = true;
+        result.hits.push_back({GetCurrentProcessId(), identity.QuadPart, Match::FileId, {}});
+        return result;
+    };
+    constexpr wchar_t fault[] = L"LOCKPEEK_TEST_SERVICE_FAULT";
+    SetEnvironmentVariableW(fault, nullptr);
+    auto normal = makeResult();
+    PopulateProcessNames(normal);
+    Check(normal.hits.size() == 1 && !normal.hits[0].image.empty() &&
+          normal.hits[0].service.empty() && !normal.hits[0].serviceMetadataUnavailable &&
+          !normal.partial, "real isolated SCM query preserves owned non-service file hit");
+    auto stale = makeResult();
+    --stale.hits[0].creation;
+    PopulateProcessNames(stale);
+    Check(stale.partial && stale.hits.empty(), "never attribute service metadata to a recycled process identity");
+    for (const auto* mode : {L"short", L"oversized", L"wrong-identity", L"hang"}) {
+        if (!SetEnvironmentVariableW(fault, mode)) {
+            Check(false, "set SCM worker fault fixture");
+            break;
+        }
+        auto result = makeResult();
+        PopulateProcessNames(result);
+        Check(result.hits.size() == 1 && !result.hits[0].image.empty() &&
+              result.hits[0].service.empty() && result.hits[0].serviceMetadataUnavailable &&
+              !result.partial && !result.timeout && !result.win32Error,
+              "failed optional SCM worker never erases verified hit or claims a scan failure");
+    }
+    if (SetEnvironmentVariableW(fault, L"hang")) {
+        auto result = makeResult();
+        volatile LONG canceled = 0;
+        std::thread cancel([&] { Sleep(500); InterlockedExchange(&canceled, 1); });
+        PopulateProcessNames(result, &canceled);
+        cancel.join();
+        Check(result.canceled && result.partial && result.hits.size() == 1 &&
+              result.hits[0].serviceMetadataUnavailable && result.hits[0].service.empty(),
+              "cancel active SCM worker without attributing service names");
+    } else Check(false, "set SCM cancellation fixture");
+    Check(SetEnvironmentVariableW(fault, nullptr) != FALSE, "clear SCM worker fault fixture");
+}
+
+void ServicePositiveMetadataTest() {
+    using namespace lockpeek;
+    struct ScmHandle {
+        SC_HANDLE handle = nullptr;
+        ~ScmHandle() { if (handle) CloseServiceHandle(handle); }
+    } scm{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+    if (!scm.handle) { std::puts("SKIP: no SCM connection for positive live service metadata"); return; }
+    for (const auto* key : {L"EventLog", L"Schedule", L"RpcSs", L"Winmgmt"}) {
+        ScmHandle service{OpenServiceW(scm.handle, key, SERVICE_QUERY_STATUS)};
+        if (!service.handle) continue;
+        SERVICE_STATUS_PROCESS status{};
+        DWORD bytes = 0;
+        if (!QueryServiceStatusEx(service.handle, SC_STATUS_PROCESS_INFO,
+            reinterpret_cast<LPBYTE>(&status), sizeof(status), &bytes) ||
+            status.dwCurrentState != SERVICE_RUNNING || !status.dwProcessId) continue;
+        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, status.dwProcessId));
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (!process.good() || WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT ||
+            !GetProcessTimes(process.get(), &created, &exited, &kernel, &user)) continue;
+        wchar_t display[257]{};
+        DWORD length = static_cast<DWORD>(std::size(display));
+        if (!GetServiceDisplayNameW(scm.handle, key, display, &length) || !display[0]) continue;
+        ULARGE_INTEGER identity{};
+        identity.LowPart = created.dwLowDateTime;
+        identity.HighPart = created.dwHighDateTime;
+        ScanResult result{};
+        result.hits.push_back({status.dwProcessId, identity.QuadPart, Match::Path, {}});
+        PopulateProcessNames(result);
+        SERVICE_STATUS_PROCESS after{};
+        if (!QueryServiceStatusEx(service.handle, SC_STATUS_PROCESS_INFO,
+            reinterpret_cast<LPBYTE>(&after), sizeof(after), &bytes) ||
+            after.dwCurrentState != SERVICE_RUNNING || after.dwProcessId != status.dwProcessId ||
+            WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) continue;
+        Check(result.hits.size() == 1 && !result.hits[0].image.empty() &&
+              !result.hits[0].serviceMetadataUnavailable &&
+              result.hits[0].service.find(display) != std::wstring::npos,
+              "real read-only SCM worker attributes a live service display name");
+        return;
+    }
+    std::puts("SKIP: no stable queryable live service for positive SCM metadata");
+}
+
 void IntegrationTests() {
+    ServiceWorkerTests();
+    ServicePositiveMetadataTest();
     wchar_t directory[MAX_PATH + 1]{};
     if (!GetTempPathW(MAX_PATH, directory)) { Check(false, "get temporary directory"); return; }
     wchar_t temporary[MAX_PATH + 1]{};
@@ -1579,6 +1732,7 @@ int ResourceAttribution(std::wstring_view mode) {
     if (!scm && !scan && mode != L"thread") return 2;
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_DELETE_PROBE_FAULT", nullptr);
+    SetEnvironmentVariableW(L"LOCKPEEK_TEST_SERVICE_FAULT", nullptr);
     struct OwnedFile {
         std::wstring path;
         ~OwnedFile() { if (!path.empty()) DeleteFileW(path.c_str()); }
@@ -1601,7 +1755,7 @@ int ResourceAttribution(std::wstring_view mode) {
         if (result.win32Error || result.ntstatus || result.timeout || result.canceled ||
             !result.targetIdentityAvailable) return false;
         for (const auto& hit : result.hits)
-            if (hit.pid == ownPid && hit.match == lockpeek::Match::FileId) return true;
+            if (hit.pid == ownPid && hit.match == lockpeek::Match::FileId) return !hit.serviceMetadataUnavailable;
         return false;
     };
     auto once = [&]() {
@@ -1965,6 +2119,30 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("GUI LAYOUT SMOKE FAILURES: %d\n", failures);
         return failures ? 9 : 0;
     }
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--service-worker") {
+        wchar_t fault[32]{};
+        const DWORD length = GetEnvironmentVariableW(L"LOCKPEEK_TEST_SERVICE_FAULT", fault,
+                                                     static_cast<DWORD>(std::size(fault)));
+        if (length && length < std::size(fault)) {
+            const std::wstring_view mode(fault);
+            if (mode == L"hang") { Sleep(60000); return 5; }
+            if (mode == L"short" || mode == L"oversized" || mode == L"wrong-identity") {
+                lockpeek::WireServiceResult wire{};
+                wire.size = sizeof(wire);
+                wire.count = 1;
+                wire.entries[0] = {1, 0, 1};
+                std::array<std::byte, sizeof(wire) + 1> bytes{};
+                std::memcpy(bytes.data(), &wire, sizeof(wire));
+                DWORD size = static_cast<DWORD>(sizeof(wire));
+                if (mode == L"short") --size;
+                if (mode == L"oversized") ++size;
+                DWORD written = 0;
+                return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), bytes.data(), size, &written, nullptr) &&
+                       written == size ? 0 : 6;
+            }
+        }
+        return lockpeek::RunServiceWorker(argv[2]);
+    }
     if (argc == 4 && std::wstring(argv[1]) == L"--delete-probe-worker") {
         wchar_t fault[32]{};
         const DWORD length = GetEnvironmentVariableW(L"LOCKPEEK_TEST_DELETE_PROBE_FAULT", fault,
@@ -2008,6 +2186,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_DELETE_PROBE_FAULT", nullptr);
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);
+    SetEnvironmentVariableW(L"LOCKPEEK_TEST_SERVICE_FAULT", nullptr);
     UnitTests();
     IntegrationLockProcessTests();
     IntegrationTests();

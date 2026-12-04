@@ -4,6 +4,8 @@ on:
     paths:
       - '.github/workflows/m5-resource-attribution.yml'
       - 'tests/test_main.cpp'
+      - 'src/scanner.cpp'
+      - 'src/scanner.h'
 permissions:
   contents: read
   actions: read
@@ -13,9 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cohort: [thread, scm, scan, scm-reused]
+        cohort: ${{ fromJSON(startsWith(github.event.pull_request.head.ref, 'fix/m5-') && '["thread","scm","scan","scm-reused","gui-soak"]' || '["thread","scm","scan","scm-reused"]') }}
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: ${{ matrix.cohort == 'gui-soak' && 60 || 35 }}
     steps:
       - name: Verify source-run provenance and download matching QA binaries
         shell: pwsh
@@ -23,6 +25,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
           SOURCE_BRANCH: ${{ github.event.pull_request.head.ref }}
+          COHORT: ${{ matrix.cohort }}
         run: |
           $ErrorActionPreference = 'Stop'
           Set-StrictMode -Version Latest
@@ -116,21 +119,28 @@ jobs:
           $os = Get-CimInstance -ClassName Win32_OperatingSystem
           $provenance += @("Application SHA256: $appHash", "Test runner SHA256: $runnerHash",
             "Stable MSVC toolset: $toolset", "OS: $($os.Caption) $($os.Version), build $($os.BuildNumber)",
-            'Controlled attribution evidence only; not GUI or client acceptance')
+            $(if ($env:COHORT -ceq 'gui-soak') {
+              'Hosted sustained GUI screening only; not client acceptance'
+            } else { 'Controlled attribution evidence only; not GUI or client acceptance' }))
           $provenance | Tee-Object -FilePath (Join-Path $reportDir 'provenance.txt')
           Write-Host 'PASS: verified exact source run and both downloaded executable hashes'
           "SOAK_APP=$exe" >> $env:GITHUB_ENV
           "SOAK_RUNNER=$runner" >> $env:GITHUB_ENV
       - name: Run independent controlled cohort
         shell: pwsh
-        timeout-minutes: 20
+        timeout-minutes: ${{ matrix.cohort == 'gui-soak' && 40 || 20 }}
         env:
           COHORT: ${{ matrix.cohort }}
         run: |
           $ErrorActionPreference = 'Stop'
-          & $env:SOAK_RUNNER --resource-attribution "$env:COHORT" 2>&1 |
-            Tee-Object -FilePath (Join-Path $env:SOAK_REPORT 'resource-attribution.txt')
-          if ($LASTEXITCODE -ne 0) { throw "Resource attribution failed: $LASTEXITCODE" }
+          if ($env:COHORT -ceq 'gui-soak') {
+            & $env:SOAK_RUNNER --resource-soak "$env:SOAK_APP" 2>&1 |
+              Tee-Object -FilePath (Join-Path $env:SOAK_REPORT 'resource-soak.txt')
+          } else {
+            & $env:SOAK_RUNNER --resource-attribution "$env:COHORT" 2>&1 |
+              Tee-Object -FilePath (Join-Path $env:SOAK_REPORT 'resource-attribution.txt')
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Resource screening failed: $LASTEXITCODE" }
       - name: Upload diagnostic evidence only
         if: always() && env.SOAK_REPORT != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

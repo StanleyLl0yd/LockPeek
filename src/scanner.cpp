@@ -982,7 +982,170 @@ int RunScanWorker(const std::wstring& filename) {
     return WriteAll(stdoutHandle, &out, sizeof(out)) ? 0 : 4;
 }
 
-void PopulateProcessNames(ScanResult& result) {
+namespace {
+void PopulateIsolatedServices(ScanResult& result, const volatile LONG* cancel);
+bool SafeServiceText(std::wstring_view text) noexcept {
+    for (size_t i = 0; i < text.size(); ++i) {
+        const auto c = static_cast<uint16_t>(text[i]);
+        if (c < 32 || (c >= 127 && c <= 159) || c == 0x2028 || c == 0x2029) return false;
+        if (c >= 0xd800 && c <= 0xdbff) {
+            if (++i == text.size()) return false;
+            const auto low = static_cast<uint16_t>(text[i]);
+            if (low < 0xdc00 || low > 0xdfff) return false;
+        } else if (c >= 0xdc00 && c <= 0xdfff) return false;
+    }
+    return true;
+}
+bool LiveServiceProcess(HANDLE process, uint64_t creation) noexcept {
+    return process && process != INVALID_HANDLE_VALUE && creation &&
+           CreationTime(process) == creation && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+}
+std::wstring_view ServiceDisplayName(const std::vector<std::byte>& storage, const wchar_t* name) noexcept {
+    const auto first = reinterpret_cast<uintptr_t>(storage.data());
+    const auto address = reinterpret_cast<uintptr_t>(name);
+    if (address < first || address - first >= storage.size() || address % alignof(wchar_t)) return {};
+    const auto available = (storage.size() - (address - first)) / sizeof(wchar_t);
+    const auto limit = std::min<size_t>(available, 257);
+    size_t length = 0;
+    while (length < limit && name[length]) ++length;
+    if (!length || length == limit) return {};
+    const std::wstring_view value(name, length);
+    return SafeServiceText(value) ? value : std::wstring_view{};
+}
+} // namespace
+
+std::wstring EncodeServiceRequest(std::span<const ServiceIdentity> request) {
+    constexpr wchar_t hex[] = L"0123456789abcdef";
+    if (request.empty() || request.size() > kMaxHits) return {};
+    std::wstring encoded;
+    encoded.reserve(request.size() * 24);
+    for (size_t i = 0; i < request.size(); ++i) {
+        const auto& id = request[i];
+        if (!id.pid || !id.creation) return {};
+        for (size_t j = 0; j < i; ++j) if (request[j].pid == id.pid) return {};
+        for (int shift = 28; shift >= 0; shift -= 4) encoded.push_back(hex[(id.pid >> shift) & 15u]);
+        for (int shift = 60; shift >= 0; shift -= 4) encoded.push_back(hex[(id.creation >> shift) & 15u]);
+    }
+    return encoded;
+}
+bool DecodeServiceRequest(std::wstring_view encoded, std::vector<ServiceIdentity>& request) {
+    request.clear();
+    if (encoded.empty() || encoded.size() % 24 || encoded.size() / 24 > kMaxHits) return false;
+    std::vector<ServiceIdentity> parsed;
+    parsed.reserve(encoded.size() / 24);
+    for (size_t offset = 0; offset < encoded.size(); offset += 24) {
+        ServiceIdentity id{};
+        for (size_t i = 0; i < 24; ++i) {
+            const wchar_t c = encoded[offset + i];
+            if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
+            const auto digit = static_cast<uint32_t>(c <= L'9' ? c - L'0' : c - L'a' + 10);
+            if (i < 8) id.pid = (id.pid << 4) | digit;
+            else id.creation = (id.creation << 4) | digit;
+        }
+        if (!id.pid || !id.creation ||
+            std::any_of(parsed.begin(), parsed.end(), [&](const ServiceIdentity& other) { return other.pid == id.pid; }))
+            return false;
+        parsed.push_back(id);
+    }
+    request = std::move(parsed);
+    return true;
+}
+bool ValidServiceWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request) noexcept {
+    if (wire.magic != kServiceMagic || wire.size != sizeof(wire) || request.empty() ||
+        request.size() > kMaxHits || wire.count != request.size() || wire.used > kServiceTextCapacity) return false;
+    uint32_t consumed = 0;
+    for (size_t i = 0; i < request.size(); ++i) {
+        const auto& entry = wire.entries[i];
+        if (!entry.pid || !entry.creation || entry.pid != request[i].pid || entry.creation != request[i].creation)
+            return false;
+        for (size_t j = 0; j < i; ++j) if (wire.entries[j].pid == entry.pid) return false;
+        if (entry.length == kServiceUnavailable) continue;
+        if (entry.length > wire.used - consumed ||
+            !SafeServiceText(std::wstring_view(wire.text + consumed, entry.length))) return false;
+        consumed += entry.length;
+    }
+    return consumed == wire.used;
+}
+
+int RunServiceWorker(std::wstring_view encoded) {
+    try {
+        std::vector<ServiceIdentity> request;
+        if (!DecodeServiceRequest(encoded, request)) return 2;
+        WireServiceResult wire{};
+        wire.size = sizeof(wire);
+        wire.count = static_cast<uint32_t>(request.size());
+        std::vector<Handle> processes(request.size());
+        std::vector<std::wstring> names(request.size());
+        std::vector<bool> unavailable(request.size(), true);
+        bool anyLive = false;
+        for (size_t i = 0; i < request.size(); ++i) {
+            const auto& id = request[i];
+            wire.entries[i].pid = id.pid;
+            wire.entries[i].creation = id.creation;
+            Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, id.pid));
+            if (!LiveServiceProcess(process.get(), id.creation)) continue;
+            processes[i] = std::move(process);
+            anyLive = true;
+        }
+        if (anyLive) {
+            const SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
+            if (scm) {
+                ServiceHandle closeScm(scm);
+                DWORD bytes = 0, count = 0, resume = 0;
+                if (!EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL,
+                                           nullptr, 0, &bytes, &count, &resume, nullptr) &&
+                    GetLastError() == ERROR_MORE_DATA && bytes && bytes <= 4u * 1024u * 1024u) {
+                    std::vector<std::byte> storage(bytes);
+                    count = resume = 0;
+                    if (EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL,
+                                              reinterpret_cast<LPBYTE>(storage.data()), bytes, &bytes,
+                                              &count, &resume, nullptr) &&
+                        count <= storage.size() / sizeof(ENUM_SERVICE_STATUS_PROCESSW)) {
+                        for (size_t i = 0; i < request.size(); ++i)
+                            unavailable[i] = !processes[i].valid();
+                        const auto* entries = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(storage.data());
+                        for (DWORD i = 0; i < count; ++i) {
+                            const auto& status = entries[i].ServiceStatusProcess;
+                            if (!status.dwProcessId || (status.dwCurrentState != SERVICE_RUNNING &&
+                                status.dwCurrentState != SERVICE_PAUSE_PENDING &&
+                                status.dwCurrentState != SERVICE_PAUSED &&
+                                status.dwCurrentState != SERVICE_CONTINUE_PENDING)) continue;
+                            for (size_t j = 0; j < request.size(); ++j) {
+                                if (unavailable[j] || request[j].pid != status.dwProcessId) continue;
+                                const auto name = ServiceDisplayName(storage, entries[i].lpDisplayName);
+                                auto& value = names[j];
+                                const size_t separator = value.empty() ? 0u : 2u;
+                                if (!LiveServiceProcess(processes[j].get(), request[j].creation) ||
+                                    name.empty() || value.size() + separator + name.size() > kServiceTextCapacity) {
+                                    unavailable[j] = true;
+                                    value.clear();
+                                    continue;
+                                }
+                                if (separator) value += L", ";
+                                value += name;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < request.size(); ++i) {
+            const auto& name = names[i];
+            if (unavailable[i] || !LiveServiceProcess(processes[i].get(), request[i].creation) ||
+                name.size() > kServiceTextCapacity - wire.used) continue;
+            wire.entries[i].length = static_cast<uint32_t>(name.size());
+            std::copy(name.begin(), name.end(), wire.text + wire.used);
+            wire.used += wire.entries[i].length;
+        }
+        const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!output || output == INVALID_HANDLE_VALUE) return 3;
+        return WriteAll(output, &wire, sizeof(wire)) ? 0 : 4;
+    } catch (...) {
+        return 5;
+    }
+}
+
+void PopulateProcessNames(ScanResult& result, const volatile LONG* cancel) {
     // Names are optional; never attribute a recycled or unverifiable PID.
     for (auto& entry : result.inaccessibleProcesses) {
         if (!entry.creation) continue;
@@ -1023,55 +1186,7 @@ void PopulateProcessNames(ScanResult& result) {
     }
     std::erase_if(result.hits, [](const Hit& hit) { return hit.pid == 0; });
     if (result.hits.empty()) return;
-    // Keep references to verified, live processes across the SCM query.
-    // Missing SYNCHRONIZE rights suppress only optional service metadata.
-    std::vector<Handle> serviceProcesses(result.hits.size());
-    bool anyLive = false;
-    for (size_t i = 0; i < result.hits.size(); ++i) {
-        const auto& hit = result.hits[i];
-        if (!hit.creation || hit.image.empty()) continue;
-        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, hit.pid));
-        if (!process.valid() || CreationTime(process.get()) != hit.creation ||
-            WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) continue;
-        serviceProcesses[i] = std::move(process);
-        anyLive = true;
-    }
-    if (!anyLive) return;
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
-    if (!scm) return; // metadata is optional, not a scan error
-    ServiceHandle closeScm(scm);
-    DWORD bytes = 0, count = 0, resume = 0;
-    EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32,
-                          SERVICE_STATE_ALL, nullptr, 0, &bytes, &count, &resume, nullptr);
-    if (GetLastError() == ERROR_MORE_DATA && bytes && bytes <= 4u * 1024u * 1024u) {
-        std::vector<std::byte> storage(bytes);
-        count = 0;
-        resume = 0;
-        if (EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32,
-                                  SERVICE_STATE_ALL, reinterpret_cast<LPBYTE>(storage.data()),
-                                  bytes, &bytes, &count, &resume, nullptr)) {
-            auto* entries = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(storage.data());
-            for (DWORD i = 0; i < count; ++i) {
-                const auto& status = entries[i].ServiceStatusProcess;
-                const DWORD pid = status.dwProcessId;
-                // QueryServiceStatusEx documents that PID is not necessarily
-                // valid in start/stop pending states, and never in stopped.
-                if (!pid || (status.dwCurrentState != SERVICE_RUNNING &&
-                    status.dwCurrentState != SERVICE_PAUSE_PENDING &&
-                    status.dwCurrentState != SERVICE_PAUSED &&
-                    status.dwCurrentState != SERVICE_CONTINUE_PENDING)) continue;
-                for (size_t j = 0; j < result.hits.size(); ++j) {
-                    auto& hit = result.hits[j];
-                    const auto& process = serviceProcesses[j];
-                    if (hit.pid == pid && process.valid() &&
-                        WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT && entries[i].lpDisplayName) {
-                        if (!hit.service.empty()) hit.service += L", ";
-                        hit.service += entries[i].lpDisplayName;
-                    }
-                }
-            }
-        }
-    }
+    PopulateIsolatedServices(result, cancel);
 }
 
 namespace {
@@ -1184,6 +1299,52 @@ ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG
     }
     return result;
 }
+
+void PopulateIsolatedServices(ScanResult& result, const volatile LONG* cancel) {
+    std::vector<ServiceIdentity> request;
+    std::vector<size_t> indices;
+    std::vector<Handle> processes;
+    for (size_t i = 0; i < result.hits.size(); ++i) {
+        auto& hit = result.hits[i];
+        hit.service.clear();
+        hit.serviceMetadataUnavailable = true;
+        if (!RecordedImageAvailable(hit)) continue;
+        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, hit.pid));
+        if (!LiveServiceProcess(process.get(), hit.creation)) continue;
+        request.push_back({hit.pid, hit.creation});
+        indices.push_back(i);
+        processes.push_back(std::move(process));
+    }
+    if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
+        result.canceled = true;
+        result.partial = true;
+        return;
+    }
+    if (request.empty()) return;
+    const auto encoded = EncodeServiceRequest(request);
+    if (encoded.empty()) return;
+    WireServiceResult wire{};
+    const auto transport = RunWorkerTransport(L" --service-worker " + QuoteArgument(encoded), cancel, wire,
+                                              kServiceDeadlineMs);
+    if (transport.canceled ||
+        (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0))) {
+        result.canceled = true;
+        result.partial = true;
+        return;
+    }
+    if (transport.timeout || transport.win32Error || !ValidServiceWire(wire, request)) return;
+    uint32_t offset = 0;
+    for (size_t i = 0; i < request.size(); ++i) {
+        const auto length = wire.entries[i].length;
+        if (length == kServiceUnavailable) continue;
+        auto& hit = result.hits[indices[i]];
+        if (LiveServiceProcess(processes[i].get(), hit.creation)) {
+            hit.service.assign(wire.text + offset, length);
+            hit.serviceMetadataUnavailable = false;
+        }
+        offset += length;
+    }
+}
 } // namespace
 
 DeleteProbeResult RunIsolatedDeleteProbe(const std::wstring& filename, const TargetIdentity& expected,
@@ -1241,7 +1402,7 @@ ScanResult RunIsolatedScan(const std::wstring& filename, const volatile LONG* ca
         result.hits.push_back({h.pid, h.creation, static_cast<Match>(h.match), {}});
     }
     try {
-        PopulateProcessNames(result);
+        PopulateProcessNames(result, cancel);
     } catch (const std::bad_alloc&) {
         result.partial = true; // optional metadata may be incomplete
     }

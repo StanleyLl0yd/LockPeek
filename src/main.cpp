@@ -30,6 +30,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     } else if (argc == 3) {
         const std::wstring arg = argv[1];
         if (arg == L"--scan-worker") { mode = Mode::Worker; path = argv[2]; }
+        else if (arg == L"--service-worker") {
+            const std::wstring encoded = argv[2];
+            LocalFree(argv);
+            return lockpeek::RunServiceWorker(encoded);
+        }
         else if (arg == L"--file" && argv[2][0]) { mode = Mode::Window; path = argv[2]; }
     }
     if (argc == 4 && std::wstring(argv[1]) == L"--delete-probe-worker") {
