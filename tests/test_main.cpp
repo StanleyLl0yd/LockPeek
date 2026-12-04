@@ -29,6 +29,8 @@
 #include <string>
 #include <vector>
 
+int M4CReadOnlyEvidenceTests();
+
 namespace {
 int failures = 0;
 void Check(bool ok, const char* what) {
@@ -2188,6 +2190,7 @@ int wmain(int argc, wchar_t** argv) {
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SERVICE_FAULT", nullptr);
     UnitTests();
+    failures += M4CReadOnlyEvidenceTests();
     IntegrationLockProcessTests();
     IntegrationTests();
     std::printf("TOTAL FAILURES: %d\n", failures);
