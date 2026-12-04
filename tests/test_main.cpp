@@ -1610,7 +1610,7 @@ void GuiResourceGrowthSmoke(HWND window, const Child& child) {
     }
     Check(bounded, "owned GUI kernel/GDI/USER resource growth stays within two objects");
 }
-enum class ResourceSoak { None, Smoke, Sustained };
+enum class ResourceSoak { None, Smoke, Sustained, FailureFixture };
 struct GuiSoakSample {
     GuiResources gui{};
     SIZE_T privateBytes = 0, workingSet = 0;
@@ -1708,6 +1708,34 @@ bool ReportHandleTypes(HANDLE process, const char* label, unsigned scans) {
 }
 bool ReportOwnedGuiHandleTypes(HWND window, const Child& child, const char* label, unsigned scans) {
     return OwnsLiveGui(child, window) && ReportHandleTypes(child.p, label, scans) && OwnsLiveGui(child, window);
+}
+
+bool ReportOwnedGuiThreadCount(HWND window, const Child& child, const char* stage,
+                               unsigned scans, DWORD observed) {
+    if (!OwnsLiveGui(child, window)) {
+        std::printf("SOAK thread-count unavailable stage=%s scans=%u identity\n", stage, scans);
+        return false;
+    }
+    HPSS snapshot = nullptr;
+    const DWORD capture = PssCaptureSnapshot(child.p, PSS_CAPTURE_THREADS, 0, &snapshot);
+    if (capture != ERROR_SUCCESS) {
+        std::printf("SOAK thread-count unavailable stage=%s scans=%u capture_error=%lu\n",
+                    stage, scans, capture);
+        return false;
+    }
+    PSS_THREAD_INFORMATION info{};
+    const DWORD query = PssQuerySnapshot(snapshot, PSS_QUERY_THREAD_INFORMATION, &info, sizeof(info));
+    const DWORD released = PssFreeSnapshot(GetCurrentProcess(), snapshot);
+    if (query != ERROR_SUCCESS || released != ERROR_SUCCESS || !info.ThreadsCaptured ||
+        info.ContextLength || !OwnsLiveGui(child, window)) {
+        std::printf("SOAK thread-count unavailable stage=%s scans=%u query_error=%lu free_error=%lu\n",
+                    stage, scans, query, released);
+        return false;
+    }
+    std::printf("SOAK thread-count stage=%s scans=%u toolhelp=%lu pss=%lu\n",
+                stage, scans, observed, info.ThreadsCaptured);
+    std::fflush(stdout);
+    return true;
 }
 
 bool AttributionScmQuery() {
@@ -1882,7 +1910,8 @@ void GuiSoakScreeningTests() {
     Check(!LastFivePrivateIncreasing({6, 2, 3, 4, 5}, 7),
         "resource trend rejects false monotonic order after ring wrap");
 }
-void GuiResourceSoak(HWND window, const Child& child, ResourceSoak mode) {
+void GuiResourceSoak(HWND window, const Child& child, ResourceSoak mode,
+                     bool* fixtureObserved) {
     const bool full = mode == ResourceSoak::Sustained;
     const ULONGLONG minimumMs = full ? 1800000ULL : 30000ULL;
     const ULONGLONG maximumMs = minimumMs + (full ? 600000ULL : 120000ULL);
@@ -1897,7 +1926,8 @@ void GuiResourceSoak(HWND window, const Child& child, ResourceSoak mode) {
     Check(known, "resource soak identifies owned GUI token");
     if (!known) return;
     std::printf("SOAK mode=%s elevated=%lu minimum_ms=%llu minimum_scans=%u\n",
-        full ? "sustained" : "smoke", elevation.TokenIsElevated,
+        full ? "sustained" : (mode == ResourceSoak::FailureFixture ? "failure-fixture" : "smoke"),
+        elevation.TokenIsElevated,
         static_cast<unsigned long long>(minimumMs), minimumScans);
     for (unsigned i = 0; i < 10; ++i) {
         if (!RecheckOwnedFile(window, child)) {
@@ -1938,24 +1968,36 @@ void GuiResourceSoak(HWND window, const Child& child, ResourceSoak mode) {
             if (!sampled) return;
             lastSample = GetTickCount64();
             PrintGuiSoakSample("sample", scans, lastSample - start, sample);
-            const bool bounded = SoakWithinBounds(baseline, sample);
+            const bool naturalBounded = SoakWithinBounds(baseline, sample);
+            bool injected = false;
+            if (mode == ResourceSoak::FailureFixture && naturalBounded && baseline.threads <= MAXDWORD - 3) {
+                auto synthetic = sample;
+                synthetic.threads = baseline.threads + 3;
+                injected = !SoakWithinBounds(baseline, synthetic);
+                if (injected) std::puts("SOAK fixture synthetic thread-bound failure (not a measured count)");
+            }
+            const bool bounded = naturalBounded && !injected;
             Check(bounded, "resource soak handles/GDI/USER/threads/private bytes within screening limits");
             Check(ReportOwnedGuiHandleTypes(window, child, "sample", scans),
                   "resource soak sample owned handle-type diagnostics");
             if (!bounded) {
-                if (full) {
-                    for (DWORD delay : {10000UL, 50000UL}) {
-                        Sleep(delay);
-                        GuiSoakSample followup{};
-                        if (!SampleGuiSoak(window, child, followup)) {
-                            std::puts("SOAK failure follow-up sample unavailable");
-                            break;
-                        }
-                        PrintGuiSoakSample("failure-followup", scans, GetTickCount64() - start, followup);
-                        Check(ReportOwnedGuiHandleTypes(window, child, "failure-followup", scans),
-                              "resource soak follow-up owned handle-type diagnostics");
+                bool observed = ReportOwnedGuiThreadCount(window, child, "failure", scans, sample.threads);
+                unsigned followups = 0;
+                for (DWORD delay : {10000UL, 50000UL}) {
+                    Sleep(delay);
+                    GuiSoakSample followup{};
+                    if (!SampleGuiSoak(window, child, followup)) {
+                        std::puts("SOAK failure follow-up sample unavailable");
+                        break;
                     }
+                    PrintGuiSoakSample("failure-followup", scans, GetTickCount64() - start, followup);
+                    Check(ReportOwnedGuiHandleTypes(window, child, "failure-followup", scans),
+                          "resource soak follow-up owned handle-type diagnostics");
+                    const bool countReported = ReportOwnedGuiThreadCount(window, child, "failure-followup", scans, followup.threads);
+                    observed = observed && countReported;
+                    ++followups;
                 }
+                if (fixtureObserved && injected && observed && followups == 2) *fixtureObserved = true;
                 return;
             }
             lastPrivate[samples % lastPrivate.size()] = sample.privateBytes;
@@ -2014,7 +2056,8 @@ void TrayLifecycleSmoke(const std::wstring& exe) {
     } else std::puts("SKIP: ordinary-user resident singleton requires an ordinary token");
     StopOwnedApp(tray, window, hidden ? WM_ENDSESSION : WM_CLOSE, hidden ? TRUE : 0);
 }
-void FileInvocationSmoke(const std::wstring& exe, ResourceSoak mode = ResourceSoak::None) {
+void FileInvocationSmoke(const std::wstring& exe, ResourceSoak mode = ResourceSoak::None,
+                         bool* fixtureObserved = nullptr) {
     HWND window = nullptr;
     wchar_t directory[MAX_PATH]{}, temp[MAX_PATH]{};
     if (!GetTempPathW(MAX_PATH, directory) || !GetTempFileNameW(directory, L"lpk", 0, temp)) {
@@ -2059,7 +2102,7 @@ void FileInvocationSmoke(const std::wstring& exe, ResourceSoak mode = ResourceSo
                 ProcessDetailsSmoke(window, file.pid, mode == ResourceSoak::None);
                 if (mode == ResourceSoak::None) GuiResourceGrowthSmoke(window, file);
                 else if (failures == previousFailures) {
-                    GuiResourceSoak(window, file, mode);
+                    GuiResourceSoak(window, file, mode, fixtureObserved);
                     if (failures == previousFailures) {
                         const bool live = OwnsLiveGui(file, window);
                         Check(live, "resource soak GUI remains alive for final fixture identity check");
@@ -2101,6 +2144,15 @@ int wmain(int argc, wchar_t** argv) {
               "native completion regression window created and cleaned up");
         std::printf("TRAY LIFECYCLE SMOKE FAILURES: %d\n", failures);
         return failures ? 10 : 0;
+    }
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--resource-soak-failure-fixture") {
+        bool observed = false;
+        GuiSoakScreeningTests();
+        if (!failures) FileInvocationSmoke(argv[2], ResourceSoak::FailureFixture, &observed);
+        const bool expectedFailure = observed && failures == 1;
+        std::printf("RESOURCE SOAK FAILURE FIXTURE: %s failures=%d\n",
+                    expectedFailure ? "EXPECTED_FAILURE" : "UNQUALIFIED", failures);
+        return expectedFailure ? 10 : 13;
     }
     if (argc == 3 && (std::wstring_view(argv[1]) == L"--resource-soak-smoke" ||
                       std::wstring_view(argv[1]) == L"--resource-soak")) {

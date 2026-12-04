@@ -139,6 +139,19 @@ jobs:
             "Test runner SHA256: $((Get-FileHash -LiteralPath $runner -Algorithm SHA256).Hash)",
             'QA ONLY: disposable profile/VM; not a release asset'
           ) | Set-Content -LiteralPath '.artifacts/qa-runner.txt' -Encoding utf8
+      - name: Hosted resource failure-only diagnostic fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $exe=(Resolve-Path './x64/Release/LockPeek.exe').Path
+          $runner=(Resolve-Path './x64/Release/LockPeekTests.exe').Path
+          $log='.artifacts/resource-soak-failure-fixture.txt'
+          & $runner --resource-soak-failure-fixture "$exe" 2>&1 | Tee-Object -FilePath $log
+          $code=$LASTEXITCODE
+          $markers=@(Select-String -LiteralPath $log -Pattern '^RESOURCE SOAK FAILURE FIXTURE: EXPECTED_FAILURE failures=1$')
+          if ($code -ne 10 -or $markers.Count -ne 1) { throw "Resource failure fixture unqualified: $code" }
+          $global:LASTEXITCODE=0
       - name: Windows PowerShell 5.1 owned-process and verification regressions (hosted)
         shell: powershell
         run: |
