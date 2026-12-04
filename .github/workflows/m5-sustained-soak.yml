@@ -1,0 +1,151 @@
+name: M5 sustained hosted resource soak
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/m5-sustained-soak.yml'
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Successful Windows native CI main-push run ID
+        required: true
+        type: string
+      source_sha:
+        description: Exact source commit SHA for that run
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sustained-hosted-soak:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 55
+    steps:
+      - name: Verify source-run provenance and download matching QA binaries
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          function Read-GitHubJson([string[]]$Arguments) {
+            $lines = & gh @Arguments
+            if ($LASTEXITCODE -ne 0) { throw "GitHub API command failed: $LASTEXITCODE" }
+            ($lines -join "`n") | ConvertFrom-Json
+          }
+          function Find-OneFile([string]$Root, [string]$Name) {
+            $files = @(Get-ChildItem -LiteralPath $Root -File -Recurse -Force -Filter $Name |
+              Where-Object { $_.Name -ceq $Name })
+            if ($files.Count -ne 1) { throw "Expected exactly one $Name in $Root" }
+            $files[0].FullName
+          }
+          function Read-Field([string]$Text, [string]$Name, [string]$Pattern) {
+            $matches = [regex]::Matches($Text, '(?m)^' + [regex]::Escape($Name) + ': (' + $Pattern + ')\r?$')
+            if ($matches.Count -ne 1) { throw "Missing or duplicate valid field: $Name" }
+            $matches[0].Groups[1].Value
+          }
+          $repo = $env:GITHUB_REPOSITORY
+          $sourceSha = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { $env:PULL_BASE_SHA } else { $env:SOURCE_SHA }
+          if ($sourceSha -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid source commit SHA' }
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $sourceId = $null
+            for ($attempt = 0; $attempt -lt 24; $attempt++) {
+              $runs = Read-GitHubJson -Arguments @('api', '--method', 'GET',
+                "repos/$repo/actions/workflows/windows.yml/runs",
+                '-f', "head_sha=$sourceSha", '-f', 'event=push', '-f', 'status=success',
+                '-f', 'per_page=20')
+              $qualified = @($runs.workflow_runs | Where-Object {
+                $_.head_sha -ceq $sourceSha -and $_.head_branch -ceq 'main' -and
+                $_.status -ceq 'completed' -and $_.conclusion -ceq 'success'
+              })
+              if ($qualified.Count) { $sourceId = [string]$qualified[0].id; break }
+              Start-Sleep -Seconds 10
+            }
+            if (!$sourceId) { throw 'No successful exact-base Windows native CI push run found' }
+          } else {
+            $sourceId = $env:SOURCE_RUN_ID
+          }
+          if ($sourceId -notmatch '^[1-9][0-9]{0,19}$') { throw 'Invalid source run ID' }
+          $source = Read-GitHubJson -Arguments @('api', "repos/$repo/actions/runs/$sourceId")
+          if ([string]$source.id -ne $sourceId -or $source.head_sha -cne $sourceSha -or
+              $source.repository.full_name -cne $repo -or $source.head_repository.full_name -cne $repo -or
+              $source.path -cne '.github/workflows/windows.yml' -or
+              $source.event -cne 'push' -or $source.head_branch -cne 'main' -or
+              $source.status -cne 'completed' -or $source.conclusion -cne 'success') {
+            throw 'Source run is not the expected successful same-repository Windows native CI main push'
+          }
+          $comparison = Read-GitHubJson -Arguments @('api', "repos/$repo/compare/$sourceSha...main")
+          if ($comparison.status -notin @('ahead','identical')) { throw 'Source is not an ancestor of current main' }
+          $artifacts = Read-GitHubJson -Arguments @('api', "repos/$repo/actions/runs/$sourceId/artifacts?per_page=100")
+          $root = Join-Path $env:RUNNER_TEMP ("lockpeek-m5-" + $env:GITHUB_RUN_ID + "-" + $env:GITHUB_RUN_ATTEMPT)
+          if (Test-Path -LiteralPath $root) { throw 'Unexpected pre-existing work directory' }
+          $reportDir = Join-Path $root 'report'
+          New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
+          $provenance = @("Source run: $sourceId", "Source commit: $sourceSha")
+          $provenance | Set-Content -LiteralPath (Join-Path $reportDir 'provenance.txt') -Encoding utf8
+          "SOAK_REPORT=$reportDir" >> $env:GITHUB_ENV
+          $names = @('LockPeek-Windows-x64-unsigned','LockPeek-M5-QA-test-runner')
+          $locations = @()
+          foreach ($name in $names) {
+            $asset = @($artifacts.artifacts | Where-Object { $_.name -ceq $name })
+            if ($asset.Count -ne 1 -or $asset[0].expired -or
+                $asset[0].digest -cnotmatch '^sha256:[a-f0-9]{64}$') {
+              throw "Missing, expired, ambiguous or unhashed artifact: $name"
+            }
+            $provenance += "Artifact: $name ID=$($asset[0].id) API archive digest=$($asset[0].digest)"
+            $dest = Join-Path $root $name
+            New-Item -ItemType Directory -Path $dest | Out-Null
+            & gh run download $sourceId --repo $repo --name $name --dir $dest
+            if ($LASTEXITCODE -ne 0) { throw "Artifact download failed: $name" }
+            $locations += $dest
+          }
+          $exe = Find-OneFile $locations[0] 'LockPeek.exe'
+          $runner = Find-OneFile $locations[1] 'LockPeekTests.exe'
+          $build = Get-Content -LiteralPath (Find-OneFile $locations[0] 'build-info.txt') -Raw
+          $appManifest = Get-Content -LiteralPath (Find-OneFile $locations[0] 'qa-runner.txt') -Raw
+          $qaManifest = Get-Content -LiteralPath (Find-OneFile $locations[1] 'qa-runner.txt') -Raw
+          if ($appManifest -cne $qaManifest) { throw 'Application and QA manifests differ' }
+          if ((Read-Field $qaManifest 'Source commit' '[a-f0-9]{40}') -cne $sourceSha) {
+            throw 'QA manifest source mismatch'
+          }
+          $toolset = Read-Field $build 'MSVC toolset' '14\.[0-9]+\.[0-9]+'
+          if ([int]($toolset.Split('.')[1]) -lt 52 -or
+              (Read-Field $build 'Language' 'C\+\+23 \(/std:c\+\+23\)') -cne 'C++23 (/std:c++23)' -or
+              (Read-Field $build 'Architecture' 'x64') -cne 'x64') {
+            throw 'Source artifact is not stable MSVC 14.52+ C++23 x64'
+          }
+          $appHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          $runnerHash = (Get-FileHash -LiteralPath $runner -Algorithm SHA256).Hash
+          if ($appHash -ne (Read-Field $build 'SHA256' '[a-fA-F0-9]{64}') -or
+              $appHash -ne (Read-Field $qaManifest 'Application SHA256' '[a-fA-F0-9]{64}') -or
+              $runnerHash -ne (Read-Field $qaManifest 'Test runner SHA256' '[a-fA-F0-9]{64}')) {
+            throw 'Downloaded executable SHA-256 mismatch'
+          }
+          $os = Get-CimInstance -ClassName Win32_OperatingSystem
+          $provenance += @("Application SHA256: $appHash", "Test runner SHA256: $runnerHash",
+            "Stable MSVC toolset: $toolset", "OS: $($os.Caption) $($os.Version), build $($os.BuildNumber)",
+            'Hosted repeated-scan evidence only; not clean client QA')
+          $provenance | Tee-Object -FilePath (Join-Path $reportDir 'provenance.txt')
+          Write-Host 'PASS: verified exact source run and both downloaded executable hashes'
+          "SOAK_APP=$exe" >> $env:GITHUB_ENV
+          "SOAK_RUNNER=$runner" >> $env:GITHUB_ENV
+      - name: Run full owned GUI repeated-scan resource soak
+        shell: pwsh
+        timeout-minutes: 45
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:SOAK_RUNNER --resource-soak "$env:SOAK_APP" 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:SOAK_REPORT 'resource-soak.txt')
+          if ($LASTEXITCODE -ne 0) { throw "Sustained hosted resource soak failed: $LASTEXITCODE" }
+      - name: Upload hosted soak evidence only
+        if: always() && env.SOAK_REPORT != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: LockPeek-M5-sustained-hosted-evidence
+          path: ${{ env.SOAK_REPORT }}
+          if-no-files-found: error
+          retention-days: 14
