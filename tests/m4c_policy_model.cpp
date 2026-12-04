@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
@@ -170,6 +171,14 @@ struct OwnedReference {
     OwnedReference& operator=(const OwnedReference&) = delete;
 };
 
+struct SystemModule {
+    HMODULE value = LoadLibraryExW(L"Kernelbase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    SystemModule() = default;
+    ~SystemModule() { if (value) FreeLibrary(value); }
+    SystemModule(const SystemModule&) = delete;
+    SystemModule& operator=(const SystemModule&) = delete;
+};
+
 template<class T>
 bool QuerySelfToken(HANDLE token, TOKEN_INFORMATION_CLASS kind, T& data) noexcept {
     DWORD returned = 0;
@@ -188,16 +197,25 @@ int M4CReadOnlyEvidenceTests() {
         std::printf("%s: M4-C owned read-only fixture: %s\n", ok ? "PASS" : "FAIL", message);
         if (!ok) ++failures;
     };
+    const SystemModule module;
+    const auto compare = module.value
+        ? std::bit_cast<decltype(&CompareObjectHandles)>(GetProcAddress(module.value, "CompareObjectHandles"))
+        : nullptr;
+    check(compare != nullptr, "documented system object comparison export available");
     const OwnedReference self(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId()));
     const OwnedReference eventA(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     const OwnedReference eventB(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     check(self.value && eventA.value && eventB.value, "create local references");
     if (self.value && eventA.value && eventB.value) {
-        check(CompareObjectHandles(GetCurrentProcess(), self.value) != FALSE,
-              "retained process reference matches self");
-        check(CompareObjectHandles(eventA.value, eventA.value) != FALSE &&
-              CompareObjectHandles(eventA.value, eventB.value) == FALSE,
-              "same event and distinct live events compare correctly");
+        if (compare) {
+            check(compare(GetCurrentProcess(), self.value) != FALSE,
+                  "retained process reference matches self");
+            check(compare(eventA.value, eventA.value) != FALSE &&
+                  compare(eventB.value, eventB.value) != FALSE &&
+                  compare(eventA.value, eventB.value) == FALSE &&
+                  compare(eventB.value, eventA.value) == FALSE,
+                  "same event and distinct live events compare correctly");
+        }
         BOOL critical = TRUE;
         check(IsProcessCritical(self.value, &critical) && !critical,
               "self critical-status query succeeds and reports noncritical");
