@@ -1,11 +1,13 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "../src/scanner.h"
 #include <windows.h>
 #include <array>
 #include <bit>
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace {
 enum class Action : uint8_t { Process, FileHandle };
@@ -166,7 +168,8 @@ constexpr bool DialogMatrix() noexcept {
 struct OwnedReference {
     HANDLE value = nullptr;
     explicit OwnedReference(HANDLE h = nullptr) noexcept : value(h) {}
-    ~OwnedReference() { if (value) CloseHandle(value); }
+    bool good() const noexcept { return value && value != INVALID_HANDLE_VALUE; }
+    ~OwnedReference() { if (good()) CloseHandle(value); }
     OwnedReference(const OwnedReference&) = delete;
     OwnedReference& operator=(const OwnedReference&) = delete;
 };
@@ -245,5 +248,67 @@ int M4CReadOnlyEvidenceTests() {
               "self token session matches current process session");
     }
     check(RefusalMatrix() && DialogMatrix(), "synthetic refusal and dialog matrices");
+    return failures;
+}
+
+int M4COwnedHolderEvidenceTests(const std::wstring& path, HANDLE process, DWORD pid,
+                                const lockpeek::ScanResult& scan) {
+    int failures = 0;
+    const auto check = [&](bool ok, const char* message) {
+        std::printf("%s: M4-C owned holder fixture: %s\n", ok ? "PASS" : "FAIL", message);
+        if (!ok) ++failures;
+    };
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    ULARGE_INTEGER created{};
+    const bool live = pid && GetProcessId(process) == pid &&
+        WaitForSingleObject(process, 0) == WAIT_TIMEOUT &&
+        GetProcessTimes(process, &creation, &exit, &kernel, &user);
+    created.LowPart = creation.dwLowDateTime;
+    created.HighPart = creation.dwHighDateTime;
+    check(live && created.QuadPart != 0, "retained owned child has live creation identity");
+    bool correlated = false;
+    for (const auto& hit : scan.hits) {
+        if (hit.pid == pid && hit.creation == created.QuadPart && hit.match == lockpeek::Match::FileId)
+            correlated = true;
+    }
+    check(live && !scan.win32Error && !scan.ntstatus && !scan.timeout && !scan.canceled &&
+        correlated, "observed File ID hit correlates with retained owned child");
+    const auto open = [&] {
+        return CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    };
+    const OwnedReference first(open()), second(open());
+    FILE_ID_INFO firstId{}, secondId{};
+    const auto readIdentity = [](const OwnedReference& file, FILE_ID_INFO& id) {
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        return file.good() && GetFileType(file.value) == FILE_TYPE_DISK &&
+            GetFileInformationByHandleEx(file.value, FileAttributeTagInfo, &attributes, sizeof(attributes)) &&
+            !(attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+            GetFileInformationByHandleEx(file.value, FileIdInfo, &id, sizeof(id));
+    };
+    const bool ids = readIdentity(first, firstId) && readIdentity(second, secondId);
+    check(ids && firstId.VolumeSerialNumber == secondId.VolumeSerialNumber &&
+        std::memcmp(firstId.FileId.Identifier, secondId.FileId.Identifier, 16) == 0,
+        "independent attribute-only opens identify the same regular fixture file");
+    check(ids && scan.targetIdentityAvailable && scan.targetVolume == firstId.VolumeSerialNumber &&
+        std::memcmp(scan.targetFileId.data(), firstId.FileId.Identifier, 16) == 0,
+        "fresh independent file identity agrees with the observed scan record");
+    const SystemModule module;
+    const auto compare = module.value
+        ? std::bit_cast<decltype(&CompareObjectHandles)>(GetProcAddress(module.value, "CompareObjectHandles"))
+        : nullptr;
+    HANDLE raw = nullptr;
+    const bool duplicated = first.good() && DuplicateHandle(GetCurrentProcess(), first.value,
+        GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    const OwnedReference duplicate(raw);
+    check(compare && duplicated && duplicate.good() && second.good() &&
+        compare(first.value, duplicate.value) != FALSE &&
+        compare(first.value, second.value) == FALSE,
+        "same file ID is distinct from kernel file-object identity");
+    check(live && WaitForSingleObject(process, 0) == WAIT_TIMEOUT,
+        "retained owned child remains live after read-only correlation");
+    std::printf("M4-C holder observation only: partial=%d truncated=%d; no authorization\n",
+        scan.partial ? 1 : 0, scan.truncated ? 1 : 0);
     return failures;
 }

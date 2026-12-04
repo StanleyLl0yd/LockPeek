@@ -30,6 +30,8 @@
 #include <vector>
 
 int M4CReadOnlyEvidenceTests();
+int M4COwnedHolderEvidenceTests(const std::wstring& path, HANDLE process, DWORD pid,
+                                const lockpeek::ScanResult& scan);
 
 namespace {
 int failures = 0;
@@ -1033,6 +1035,7 @@ void IntegrationTests() {
                   (single.debugPrivilegeError == 0 && single.workersUsed == lockpeek::kElevatedScanWorkers),
                   "verified SeDebugPrivilege uses elevated parallel scan");
             Check(single.targetIdentityAvailable, "test target identity captured across IPC");
+            failures += M4COwnedHolderEvidenceTests(path, a.p, a.pid, single);
             const auto probe = lockpeek::RunIsolatedDeleteProbe(path, {single.targetVolume, single.targetFileId}, nullptr);
             Check(probe.status == lockpeek::DeleteProbeStatus::SharingViolation &&
                   probe.error == ERROR_SHARING_VIOLATION, "explicit DELETE access observes non-sharing holder");
