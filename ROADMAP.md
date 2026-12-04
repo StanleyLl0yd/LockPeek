@@ -1,13 +1,13 @@
 # LockPeek roadmap
 
-Status: 2026-12-04. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. No forced termination/handle closure in existing releases; M4-C is the explicitly authorized, opt-in design exception subject to safety gates. File ownership evidence is not proof of a deletion lock.
+Status: 2026-12-04. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. No forced termination/handle closure in existing releases; M4-C is the explicitly authorized, opt-in research and staged implementation exception subject to separate production safety gates. File ownership evidence is not proof of a deletion lock.
 
 | Milestone | Target | Status |
 | --- | --- | --- |
 | M1 | 0.1.0–0.1.7 | Core scanner, privilege handling and performance: accepted on owner workload |
 | M2 | 0.1.8–0.1.11 | Native UI, tray, Explorer integration: core client acceptance passed; remaining client matrix in #2 |
 | M3 | 0.2.x | Development published through 0.2.3; client acceptance pending in #2 |
-| M4 | 0.3.x | A/B published through 0.3.1; 0.3.3 integrates M5 remediation and client UI/report fixes; v0.3.3 ordinary release published and publicly byte-verified; client acceptance pending; M4-C design only, production NO-GO (#22, #28, #32) |
+| M4 | 0.3.x | A/B published through 0.3.1; 0.3.3 integrates M5 remediation and client UI/report fixes; v0.3.3 ordinary release published and publicly byte-verified; client acceptance pending; M4-C staged implementation authorized, test-only C0/C1 preparation qualified in draft #46, production NO-GO (#22, #28, #32) |
 | M5 | 0.9.x | Static code/security passes and initial remediation integrated; SCM isolation integrated after two successful hosted sustained screens; integrated exact-binary and client qualification plus final acceptance remain gated (#31) |
 | M6 | 1.0.0 | Blocked on mandatory M4/M5 disposition and acceptance; license and signing decision pending |
 
@@ -24,14 +24,14 @@ Tracked in [#22](https://github.com/StanleyLl0yd/LockPeek/issues/22).
 
 - [x] M4-A (0.3.0 published; client acceptance pending in #2): diagnostic reason reporting, process details, copy path, ordinary-user Explorer location selection and report usability.
 - [ ] M4-B (0.3.1 published, #28): separate explicit non-mutating DELETE-access diagnostic; isolated worker, pinned identity and separate path-level failure observations. Engineering qualification and publication complete; actual client acceptance remains pending.
-- [ ] M4-C (#32): evaluate optional manual process termination and individual file-handle closure. Owner authorization covers design; production remains NO-GO until separate review and explicit implementation/release gates. Mandatory safety requirements:
+- [ ] M4-C (#32): evaluate optional manual process termination and individual file-handle closure. Owner authorized staged implementation on 2026-12-04; independent C0 review and real C1 evidence remain open. D3 process termination and D4 handle closure are separately NO-GO for production until their applicable review, profile, implementation and release gates pass. Mandatory safety requirements:
   - Off by default; separate explicit opt-in in Settings and confirmation for every action with data-loss and instability warnings.
   - Revalidate process and selected file/handle identity immediately before acting; refuse stale or ambiguous targets. Document residual races; do not ship handle closure if the safety gate cannot be met.
   - Refuse critical, protected, system and security-service targets. Respect Windows access restrictions; no bypass of protection or privilege boundaries.
   - No automatic destructive actions or bulk closure/termination. Re-scan and report actual outcome, retaining uncertainty.
   - Dedicated negative tests, isolated disposable-process tests, security review and explicit client acceptance before publication.
 
-M4-C remains a design-stage capability, not an implemented feature.
+M4-C is not an implemented production feature. Draft #46 head `ee9d4acb3114fb88799716f26ee227f72a0fc373` contains only a test specification and owned read-only fixtures. Exact-head Windows (47310467577) and stable C++23 (47310467594) succeeded; all 11 fixture checks passed in each. Attribution is separate and no full C0/C1/C2 gate is closed. No approved target profile or D4 lifetime guarantee exists.
 
 ## M5 — Repository assurance and runtime verification (0.9.x)
 
@@ -41,7 +41,10 @@ Tracked in [#31](https://github.com/StanleyLl0yd/LockPeek/issues/31). Separate s
 - [x] Short hosted native/GUI regression, including measured kernel/GDI/USER counts.
 - [x] Independent published-asset byte re-download and verification for v0.3.1 (#36, run 47069057241) and ordinary Latest v0.3.3 (run 47132496975); distinct from later SCM-isolation candidate binaries.
 - [x] Controlled attribution and SCM isolation integrated (#43/#45). Both original and restacked candidate full hosted screens passed (47282304828 and 47290191480; 813 scans each, 184→183 and 185→184 handles; zero failures; positive live-service tests in both required builds). Historical failures remain FAIL; no thresholds relaxed.
-- [ ] Independent sustained screening on the integrated exact-main binaries and final content verification of every tracked path.
+- [x] Independent sustained hosted screening of integrated remediation source `a7361c992e3aa726e793d23f638463d8714a305e` (source CI 47297361268, sustained run 47297449404): 813 scans, 185→184 handles, 4→1 threads, zero failures. This is the third successful sustained screen, not a result for a different executable hash.
+- [x] Final static content verification of all 44 paths at `d063182b5c25f8db4624d6ceae026162d71dd4ba`; exact-main Windows native CI 47302888098 passed. Independent acceptance remains 0/2.
+- [ ] Exact-final-binary sustained qualification: the later main tree added only the sustained workflow/documentation, but its rebuilt application SHA-256 differs from the independently sustained source. Requalify the actual final candidate using matching application and QA runner hashes. Do not equate source compatibility with byte identity.
+- [ ] Investigate historical thread-screen FAIL 47299914128 (4→7, limit 6; handles flat 184). Later #46/#47 smoke passed, 4→4→2 threads, but cause is unresolved. Draft #47 adds failure-preserving idle measurements and optional PSS thread counts; normal PASS does not exercise that branch. Keep thresholds and all historical failures.
 - [ ] Sustained resource, worker lifecycle and ordinary-token clean Windows 10/11 compatibility evidence on the qualified final candidate; see [test plan](docs/TESTING.md).
 - [ ] Final code and security acceptance (0/2 at this checkpoint), actual client QA and final milestone disposition. Owner authorized ordinary numeric releases for iterative client testing despite prior hosted sustained resource screening failures; publication does not close acceptance gates. Static coverage and hosted Windows Server results do not establish client compatibility or long-duration leak freedom. No external certification implied.
 
