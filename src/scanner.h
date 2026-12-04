@@ -6,6 +6,8 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <span>
 #include <vector>
 
 namespace lockpeek {
@@ -28,6 +30,7 @@ struct Hit {
     Match match = Match::Path;
     std::wstring image;
     std::wstring service; // available Windows service display name(s)
+    bool serviceMetadataUnavailable = false;
 };
 struct InaccessibleProcess {
     uint32_t pid = 0;
@@ -162,5 +165,34 @@ std::wstring QuoteArgument(const std::wstring& s);
 ScanResult ScanHandles(const std::wstring& filename); // INTERNAL SUBPROCESS ONLY
 int RunScanWorker(const std::wstring& filename);
 ScanResult RunIsolatedScan(const std::wstring& file, const volatile LONG* cancellation);
-void PopulateProcessNames(ScanResult& result);
+// Separate optional SCM metadata reply; the mandatory scan record is unchanged.
+constexpr DWORD kServiceDeadlineMs = 4000;
+constexpr uint32_t kServiceMagic = 0x3153504C; // LPS1
+constexpr uint32_t kServiceUnavailable = 0xffffffffu;
+constexpr uint32_t kServiceTextCapacity = 3000;
+struct ServiceIdentity {
+    uint32_t pid = 0;
+    uint64_t creation = 0;
+    bool operator==(const ServiceIdentity&) const = default;
+};
+struct WireServiceEntry {
+    uint32_t pid = 0;
+    uint32_t length = kServiceUnavailable;
+    uint64_t creation = 0;
+};
+struct WireServiceResult {
+    uint32_t magic = kServiceMagic;
+    uint32_t size = 0;
+    uint32_t count = 0;
+    uint32_t used = 0;
+    WireServiceEntry entries[kMaxHits]{};
+    wchar_t text[kServiceTextCapacity]{};
+};
+static_assert(sizeof(wchar_t) == 2 && sizeof(WireServiceEntry) == 16);
+static_assert(sizeof(WireServiceResult) == 8064 && sizeof(WireServiceResult) + 1 <= 8192);
+std::wstring EncodeServiceRequest(std::span<const ServiceIdentity> request);
+bool DecodeServiceRequest(std::wstring_view encoded, std::vector<ServiceIdentity>& request);
+bool ValidServiceWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request) noexcept;
+int RunServiceWorker(std::wstring_view encoded);
+void PopulateProcessNames(ScanResult& result, const volatile LONG* cancellation = nullptr);
 } // namespace lockpeek

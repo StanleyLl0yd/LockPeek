@@ -130,6 +130,9 @@ inline std::wstring ProcessDetails(const Hit& hit, bool english) {
     if (RecordedImageAvailable(hit) && !hit.service.empty()) {
         detail += text(L"Reported service name(s): ", L"Полученные имена служб: ");
         detail += hit.service + L"\r\n";
+    } else if (RecordedImageAvailable(hit) && hit.serviceMetadataUnavailable) {
+        detail += text(L"Service names: unavailable (optional metadata)\r\n",
+                       L"Имена служб: недоступны (дополнительные сведения)\r\n");
     }
     detail += text(L"\r\nThe process may have exited or changed since inspection. An open handle does not prove a deletion lock.",
                    L"\r\nПосле проверки процесс мог завершиться или измениться. Открытый дескриптор не доказывает блокировку удаления.");

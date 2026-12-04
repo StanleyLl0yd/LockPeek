@@ -886,7 +886,9 @@ class App {
             report += L"PID " + std::to_wstring(hit.pid) + L" | " + image + L" | " +
                       (hit.match == Match::FileId ? L"File ID" :
                        Text(L"Path (heuristic)", L"Путь (эвристика)")) +
-                      (hit.service.empty() ? L"" :
+                      (hit.service.empty() ?
+                       (RecordedImageAvailable(hit) && hit.serviceMetadataUnavailable ?
+                        Text(L" | Service metadata unavailable", L" | Сведения о службах недоступны") : L"") :
                        std::wstring(Text(L" | Service: ", L" | Служба: ")) + hit.service) + L"\r\n";
         }
         report += Text(L"Target file identity: ", L"Идентичность выбранного файла: ");
