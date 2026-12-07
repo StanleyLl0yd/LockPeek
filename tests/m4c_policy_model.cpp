@@ -252,6 +252,43 @@ struct FixtureTokenSid {
     }
 };
 
+// Test-only observation of the documented scalar contract. Never interpret
+// bytes from an unsuccessful call or an unexpected returned length.
+enum class FilteringObservation : uint8_t { Unknown, NotFiltered, Filtered };
+constexpr FilteringObservation DecodeFiltering(bool success, DWORD returned, DWORD value) noexcept {
+    if (!success || returned != sizeof(DWORD)) return FilteringObservation::Unknown;
+    return value ? FilteringObservation::Filtered : FilteringObservation::NotFiltered;
+}
+static_assert(DecodeFiltering(true, sizeof(DWORD), 0) == FilteringObservation::NotFiltered);
+static_assert(DecodeFiltering(true, sizeof(DWORD), 1) == FilteringObservation::Filtered);
+static_assert(DecodeFiltering(true, sizeof(DWORD), 0xffffffffu) == FilteringObservation::Filtered);
+static_assert(DecodeFiltering(true, 1, 0) == FilteringObservation::Unknown);
+static_assert(DecodeFiltering(true, 1, 1) == FilteringObservation::Unknown);
+static_assert(DecodeFiltering(true, 0, 0) == FilteringObservation::Unknown);
+static_assert(DecodeFiltering(true, 2, 0) == FilteringObservation::Unknown);
+static_assert(DecodeFiltering(true, 3, 0) == FilteringObservation::Unknown);
+static_assert(DecodeFiltering(true, 5, 0) == FilteringObservation::Unknown);
+static_assert(DecodeFiltering(false, sizeof(DWORD), 0) == FilteringObservation::Unknown);
+
+struct FilteringSample {
+    bool success = false;
+    DWORD length = 0;
+    DWORD error = ERROR_SUCCESS;
+    FilteringObservation observation = FilteringObservation::Unknown;
+};
+
+FilteringSample ObserveFilteringHistory(HANDLE token) noexcept {
+    FilteringSample sample;
+    DWORD value = 0;
+    sample.success = GetTokenInformation(token, TokenHasRestrictions, &value,
+        static_cast<DWORD>(sizeof(value)), &sample.length) != FALSE;
+    sample.error = sample.success ? ERROR_SUCCESS : GetLastError();
+    // Only the DWORD shape in the public API reference is admitted here.
+    // The known successful one-byte shape is diagnostic-only.
+    sample.observation = DecodeFiltering(sample.success, sample.length, value);
+    return sample;
+}
+
 static_assert(DialogMatrix());
 static_assert(count == 24);
 static_assert(RefusalMatrix());
@@ -423,7 +460,37 @@ int M4COwnedHolderEvidenceTests(const std::wstring& path, HANDLE process, DWORD 
                 QuerySelfToken(childToken.value, kind, childValue) &&
                 ((parentValue != 0) == (childValue != 0));
         };
-        check(matchingFlag(TokenHasRestrictions), "owned child and self have matching observed token filtering history");
+        // TokenHasRestrictions is documented as DWORD, but a successful
+        // one-byte return has been reported in Microsoft win32metadata #2308.
+        // Record only metadata and whether the documented shape was admitted.
+        // Do not infer a filtering state from any shorter result.
+        const auto parentFiltering = ObserveFilteringHistory(parentToken.value);
+        const auto childFiltering = ObserveFilteringHistory(childToken.value);
+        const auto reportFiltering = [](const char* role, const FilteringSample& sample) {
+            std::printf("M4-C filtering-history observation: %s success=%d length=%lu error=%lu documentedShape=%d\n",
+                role, sample.success ? 1 : 0, sample.length, sample.error,
+                sample.observation != FilteringObservation::Unknown ? 1 : 0);
+        };
+        reportFiltering("self", parentFiltering);
+        reportFiltering("owned-child", childFiltering);
+        const auto supportedDiagnosticShape = [](const FilteringSample& sample) {
+            return sample.success && (sample.length == sizeof(DWORD) || sample.length == 1);
+        };
+        check(supportedDiagnosticShape(parentFiltering) && supportedDiagnosticShape(childFiltering),
+            "filtering-history query reports documented or known anomalous diagnostic shape");
+        const auto consistentAdmission = [](const FilteringSample& sample) {
+            return (sample.observation != FilteringObservation::Unknown) ==
+                (sample.success && sample.length == sizeof(DWORD));
+        };
+        check(consistentAdmission(parentFiltering) && consistentAdmission(childFiltering),
+            "filtering-history observation refuses unexpected or unsuccessful output");
+        if (parentFiltering.observation != FilteringObservation::Unknown &&
+            childFiltering.observation != FilteringObservation::Unknown) {
+            check(parentFiltering.observation == childFiltering.observation,
+                "documented filtering-history observations match in owned fixture");
+        } else {
+            std::puts("M4-C filtering-history: UNKNOWN; no equality claim, no token-mode qualification");
+        }
         check(matchingFlag(TokenIsAppContainer), "owned child and self have matching observed AppContainer flags");
         check(matchingFlag(TokenUIAccess), "owned child and self have matching observed UIAccess flags");
         TOKEN_STATISTICS invalid{};
