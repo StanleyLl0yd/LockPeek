@@ -29,6 +29,10 @@
 #include <string>
 #include <vector>
 
+int M4CReadOnlyEvidenceTests();
+int M4COwnedHolderEvidenceTests(const std::wstring& path, HANDLE process, DWORD pid,
+                                const lockpeek::ScanResult& scan);
+
 namespace {
 int failures = 0;
 void Check(bool ok, const char* what) {
@@ -1031,6 +1035,7 @@ void IntegrationTests() {
                   (single.debugPrivilegeError == 0 && single.workersUsed == lockpeek::kElevatedScanWorkers),
                   "verified SeDebugPrivilege uses elevated parallel scan");
             Check(single.targetIdentityAvailable, "test target identity captured across IPC");
+            failures += M4COwnedHolderEvidenceTests(path, a.p, a.pid, single);
             const auto probe = lockpeek::RunIsolatedDeleteProbe(path, {single.targetVolume, single.targetFileId}, nullptr);
             Check(probe.status == lockpeek::DeleteProbeStatus::SharingViolation &&
                   probe.error == ERROR_SHARING_VIOLATION, "explicit DELETE access observes non-sharing holder");
@@ -2240,6 +2245,7 @@ int wmain(int argc, wchar_t** argv) {
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SERVICE_FAULT", nullptr);
     UnitTests();
+    failures += M4CReadOnlyEvidenceTests();
     IntegrationLockProcessTests();
     IntegrationTests();
     std::printf("TOTAL FAILURES: %d\n", failures);
