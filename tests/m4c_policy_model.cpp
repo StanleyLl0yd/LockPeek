@@ -95,13 +95,17 @@ constexpr bool RefusalMatrix() noexcept {
             if (Assess(action, model) != Decision::Refused) return false;
         }
     }
-    for (const auto value : invalid) {
-        auto model = SyntheticSatisfied();
-        model.exactHandleIdentity = value;
-        if (Assess(Action::FileHandle, model) != Decision::Refused) return false;
-        model = SyntheticSatisfied();
-        model.reviewedSlotRisk = value;
-        if (Assess(Action::FileHandle, model) != Decision::Refused) return false;
+    for (const auto mode : modes) {
+        for (const auto value : invalid) {
+            auto model = SyntheticSatisfied();
+            model.tokenMode = mode;
+            model.exactHandleIdentity = value;
+            if (Assess(Action::FileHandle, model) != Decision::Refused) return false;
+            model = SyntheticSatisfied();
+            model.tokenMode = mode;
+            model.reviewedSlotRisk = value;
+            if (Assess(Action::FileHandle, model) != Decision::Refused) return false;
+        }
     }
     auto model = SyntheticSatisfied();
     model.processOptIn = false;
@@ -213,6 +217,30 @@ bool QuerySelfToken(HANDLE token, TOKEN_INFORMATION_CLASS kind, T& data) noexcep
            returned == sizeof(data);
 }
 
+// The buffers own the SID storage for the duration of the comparison. These
+// are OS-returned fixture observations, not a production eligibility check.
+struct FixtureTokenUser {
+    alignas(TOKEN_USER) std::array<std::byte, 512> bytes{};
+    TOKEN_USER user{};
+    bool Read(HANDLE token) noexcept {
+        DWORD returned = 0;
+        if (!GetTokenInformation(token, TokenUser, bytes.data(),
+                static_cast<DWORD>(bytes.size()), &returned) ||
+            returned < sizeof(TOKEN_USER) || returned > bytes.size()) return false;
+        std::memcpy(&user, bytes.data(), sizeof(user));
+        const auto start = reinterpret_cast<uintptr_t>(bytes.data());
+        const auto sid = reinterpret_cast<uintptr_t>(user.User.Sid);
+        // A SID has an eight-byte fixed header before its subauthorities.
+        if (sid < start || sid - start < sizeof(TOKEN_USER) ||
+            sid - start > returned || returned - (sid - start) < 8) return false;
+        const auto offset = static_cast<size_t>(sid - start);
+        const auto subAuthorities = std::to_integer<unsigned>(bytes[offset + 1]);
+        if (subAuthorities > SID_MAX_SUB_AUTHORITIES ||
+            8u + 4u * subAuthorities > returned - offset) return false;
+        return IsValidSid(user.User.Sid) != FALSE;
+    }
+};
+
 static_assert(DialogMatrix());
 static_assert(count == 24);
 static_assert(RefusalMatrix());
@@ -290,6 +318,45 @@ int M4COwnedHolderEvidenceTests(const std::wstring& path, HANDLE process, DWORD 
     created.LowPart = creation.dwLowDateTime;
     created.HighPart = creation.dwHighDateTime;
     check(live && created.QuadPart != 0, "retained owned child has live creation identity");
+    HANDLE parentRaw = nullptr, childRaw = nullptr;
+    const bool parentOpened = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &parentRaw) != FALSE;
+    const bool childOpened = live && OpenProcessToken(process, TOKEN_QUERY, &childRaw) != FALSE;
+    const OwnedReference parentToken(parentRaw), childToken(childRaw);
+    const bool tokens = parentOpened && childOpened && parentToken.good() && childToken.good();
+    check(tokens, "query-only primary token references for self and retained owned child");
+    if (tokens) {
+        FixtureTokenUser parentUser, childUser;
+        check(parentUser.Read(parentToken.value) && childUser.Read(childToken.value) &&
+            EqualSid(parentUser.user.User.Sid, childUser.user.User.Sid),
+            "owned child and self have the same observed user SID");
+        TOKEN_STATISTICS parentStats{}, childStats{};
+        check(QuerySelfToken(parentToken.value, TokenStatistics, parentStats) &&
+            QuerySelfToken(childToken.value, TokenStatistics, childStats) &&
+            parentStats.TokenType == TokenPrimary && childStats.TokenType == TokenPrimary &&
+            parentStats.AuthenticationId.LowPart == childStats.AuthenticationId.LowPart &&
+            parentStats.AuthenticationId.HighPart == childStats.AuthenticationId.HighPart,
+            "owned child and self have the same observed primary-token logon identity");
+        DWORD parentSession = 0, childSession = 0, processSession = 0;
+        check(QuerySelfToken(parentToken.value, TokenSessionId, parentSession) &&
+            QuerySelfToken(childToken.value, TokenSessionId, childSession) &&
+            ProcessIdToSessionId(pid, &processSession) &&
+            parentSession == childSession && childSession == processSession,
+            "owned child and self have the same observed session");
+        TOKEN_ELEVATION parentElevation{}, childElevation{};
+        check(QuerySelfToken(parentToken.value, TokenElevation, parentElevation) &&
+            QuerySelfToken(childToken.value, TokenElevation, childElevation) &&
+            parentElevation.TokenIsElevated <= 1 &&
+            parentElevation.TokenIsElevated == childElevation.TokenIsElevated,
+            "owned child and self have matching observed elevation shape");
+        TOKEN_STATISTICS invalid{};
+        DWORD required = 0;
+        const BOOL shortQuery = GetTokenInformation(childToken.value, TokenStatistics,
+            &invalid, 1, &required);
+        const DWORD shortError = shortQuery ? ERROR_SUCCESS : GetLastError();
+        check(!shortQuery && shortError == ERROR_INSUFFICIENT_BUFFER &&
+            required == sizeof(TOKEN_STATISTICS),
+            "undersized token statistics query fails rather than returning evidence");
+    }
     bool correlated = false;
     for (const auto& hit : scan.hits) {
         if (hit.pid == pid && hit.creation == created.QuadPart && hit.match == lockpeek::Match::FileId)
