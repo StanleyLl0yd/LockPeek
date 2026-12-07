@@ -12,14 +12,21 @@
 namespace {
 enum class Action : uint8_t { Process, FileHandle };
 enum class Evidence : uint8_t { Unknown, Satisfied, Rejected };
+// Synthetic report coverage, never derived from a wire flag alone.
+// Only positively attributed unrelated gaps may coexist with D3 review.
+enum class ReportCoverage : uint8_t {
+    Unknown, Complete, UnrelatedGaps, UnattributedGaps,
+    Failed, TimedOut, Canceled, Malformed
+};
 // Synthetic modes, not a list of supported production configurations.
 enum class TokenMode : uint8_t { Unknown, Ordinary, ElevatedCaller, ElevatedBoth };
 enum class Gate : size_t {
     VerifiedCallerToken, VerifiedTargetToken, ReviewedTokenMode,
+    IndependentNonDebugContext,
     SamePrincipal, SameLogon, SameSession, KnownNonCritical, KnownUnprotected,
     KnownNonService, KnownNonSystem, KnownNonSecurity, NotOwnProcess,
     ReviewedTargetClass, CurrentClassEvidence, ReviewedActionRisk,
-    RetainedProcessIdentity, FreshFileIdentity, CompleteHolderEvidence,
+    RetainedProcessIdentity, FreshFileIdentity, CompleteSelectedHolderEvidence,
     SupportedTarget, LocalExplicitRequest, IdleSelection, ConfirmedCurrent,
     NoCancellation, SingleUse, Count
 };
@@ -32,6 +39,7 @@ struct Model {
     bool handleOptIn = false;
     TokenMode tokenMode = TokenMode::Unknown;
     EvidenceSet evidence{};
+    ReportCoverage reportCoverage = ReportCoverage::Unknown;
     Evidence exactHandleIdentity = Evidence::Unknown;
     Evidence reviewedSlotRisk = Evidence::Unknown;
 };
@@ -47,10 +55,14 @@ constexpr Decision Assess(Action action, const Model& model) noexcept {
     }
     switch (action) {
     case Action::Process:
-        if (!model.processOptIn) return Decision::Refused;
+        if (!model.processOptIn ||
+            (model.reportCoverage != ReportCoverage::Complete &&
+             model.reportCoverage != ReportCoverage::UnrelatedGaps))
+            return Decision::Refused;
         break;
     case Action::FileHandle:
         if (!model.handleOptIn ||
+            model.reportCoverage != ReportCoverage::Complete ||
             model.exactHandleIdentity != Evidence::Satisfied ||
             model.reviewedSlotRisk != Evidence::Satisfied) return Decision::Refused;
         break;
@@ -67,6 +79,7 @@ constexpr Model SyntheticSatisfied() noexcept {
     model.processOptIn = model.handleOptIn = true;
     model.tokenMode = TokenMode::Ordinary;
     model.evidence.fill(Evidence::Satisfied);
+    model.reportCoverage = ReportCoverage::Complete;
     model.exactHandleIdentity = model.reviewedSlotRisk = Evidence::Satisfied;
     return model;
 }
@@ -116,6 +129,45 @@ constexpr bool RefusalMatrix() noexcept {
     if (Assess(Action::FileHandle, model) != Decision::Refused ||
         Assess(Action::Process, model) != Decision::ReviewOnly) return false;
     return Assess(static_cast<Action>(255), SyntheticSatisfied()) == Decision::Refused;
+}
+
+// The report axis is independent of every target/context predicate.
+// A positive synthetic review is not evidence that these predicates can be
+// obtained from actual Windows APIs. D4 keeps its previous stricter boundary.
+constexpr bool CoverageMatrix() noexcept {
+    constexpr std::array actions{Action::Process, Action::FileHandle};
+    constexpr std::array modes{TokenMode::Ordinary, TokenMode::ElevatedCaller,
+                               TokenMode::ElevatedBoth};
+    constexpr std::array reports{
+        ReportCoverage::Unknown, ReportCoverage::Complete,
+        ReportCoverage::UnrelatedGaps, ReportCoverage::UnattributedGaps,
+        ReportCoverage::Failed, ReportCoverage::TimedOut,
+        ReportCoverage::Canceled, ReportCoverage::Malformed,
+        static_cast<ReportCoverage>(255)
+    };
+    constexpr std::array invalid{Evidence::Unknown, Evidence::Rejected,
+                                 static_cast<Evidence>(255)};
+    for (const auto action : actions) {
+        for (const auto mode : modes) {
+            for (const auto report : reports) {
+                auto positive = SyntheticSatisfied();
+                positive.tokenMode = mode;
+                positive.reportCoverage = report;
+                const bool admitted = report == ReportCoverage::Complete ||
+                    (action == Action::Process && report == ReportCoverage::UnrelatedGaps);
+                if (Assess(action, positive) !=
+                    (admitted ? Decision::ReviewOnly : Decision::Refused)) return false;
+                for (size_t i = 0; i < count; ++i) {
+                    for (const auto value : invalid) {
+                        auto model = positive;
+                        model.evidence[i] = value;
+                        if (Assess(action, model) != Decision::Refused) return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
 }
 
 // Synthetic dialog lifecycle only. No target, authorization object or executor.
@@ -290,8 +342,9 @@ FilteringSample ObserveFilteringHistory(HANDLE token) noexcept {
 }
 
 static_assert(DialogMatrix());
-static_assert(count == 24);
+static_assert(count == 25);
 static_assert(RefusalMatrix());
+static_assert(CoverageMatrix());
 }
 
 int M4CReadOnlyEvidenceTests() {
@@ -354,6 +407,7 @@ int M4CReadOnlyEvidenceTests() {
     check(!threadOpened && threadError == ERROR_NO_TOKEN,
           "current fixture thread has no impersonation token");
     check(RefusalMatrix() && DialogMatrix(), "synthetic refusal and dialog matrices");
+    check(CoverageMatrix(), "synthetic independent report and selected-target coverage matrix");
     return failures;
 }
 
