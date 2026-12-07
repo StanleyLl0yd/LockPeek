@@ -219,25 +219,36 @@ bool QuerySelfToken(HANDLE token, TOKEN_INFORMATION_CLASS kind, T& data) noexcep
 
 // The buffers own the SID storage for the duration of the comparison. These
 // are OS-returned fixture observations, not a production eligibility check.
-struct FixtureTokenUser {
-    alignas(TOKEN_USER) std::array<std::byte, 512> bytes{};
-    TOKEN_USER user{};
-    bool Read(HANDLE token) noexcept {
+template<class Header>
+struct FixtureTokenSid {
+    alignas(Header) std::array<std::byte, 512> bytes{};
+    PSID sid = nullptr;
+    FixtureTokenSid() = default;
+    FixtureTokenSid(const FixtureTokenSid&) = delete;
+    FixtureTokenSid& operator=(const FixtureTokenSid&) = delete;
+    bool Read(HANDLE token, TOKEN_INFORMATION_CLASS kind,
+              SID_AND_ATTRIBUTES Header::* field) noexcept {
+        sid = nullptr;
         DWORD returned = 0;
-        if (!GetTokenInformation(token, TokenUser, bytes.data(),
+        if (!GetTokenInformation(token, kind, bytes.data(),
                 static_cast<DWORD>(bytes.size()), &returned) ||
-            returned < sizeof(TOKEN_USER) || returned > bytes.size()) return false;
-        std::memcpy(&user, bytes.data(), sizeof(user));
+            returned < sizeof(Header) || returned > bytes.size()) return false;
+        Header header{};
+        std::memcpy(&header, bytes.data(), sizeof(header));
+        const PSID candidate = (header.*field).Sid;
         const auto start = reinterpret_cast<uintptr_t>(bytes.data());
-        const auto sid = reinterpret_cast<uintptr_t>(user.User.Sid);
+        const auto address = reinterpret_cast<uintptr_t>(candidate);
         // A SID has an eight-byte fixed header before its subauthorities.
-        if (sid < start || sid - start < sizeof(TOKEN_USER) ||
-            sid - start > returned || returned - (sid - start) < 8) return false;
-        const auto offset = static_cast<size_t>(sid - start);
+        if (address < start || address - start < sizeof(Header) ||
+            address - start > returned || returned - (address - start) < 8 ||
+            address % alignof(DWORD) != 0) return false;
+        const auto offset = static_cast<size_t>(address - start);
         const auto subAuthorities = std::to_integer<unsigned>(bytes[offset + 1]);
         if (subAuthorities > SID_MAX_SUB_AUTHORITIES ||
-            8u + 4u * subAuthorities > returned - offset) return false;
-        return IsValidSid(user.User.Sid) != FALSE;
+            8u + 4u * subAuthorities > returned - offset ||
+            !IsValidSid(candidate)) return false;
+        sid = candidate;
+        return true;
     }
 };
 
@@ -299,6 +310,12 @@ int M4CReadOnlyEvidenceTests() {
               session == currentSession,
               "self token session matches current process session");
     }
+    HANDLE threadRaw = nullptr;
+    const BOOL threadOpened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &threadRaw);
+    const DWORD threadError = threadOpened ? ERROR_SUCCESS : GetLastError();
+    const OwnedReference threadToken(threadRaw);
+    check(!threadOpened && threadError == ERROR_NO_TOKEN,
+          "current fixture thread has no impersonation token");
     check(RefusalMatrix() && DialogMatrix(), "synthetic refusal and dialog matrices");
     return failures;
 }
@@ -318,16 +335,57 @@ int M4COwnedHolderEvidenceTests(const std::wstring& path, HANDLE process, DWORD 
     created.LowPart = creation.dwLowDateTime;
     created.HighPart = creation.dwHighDateTime;
     check(live && created.QuadPart != 0, "retained owned child has live creation identity");
+    const SystemModule module;
+    const auto compare = module.value
+        ? std::bit_cast<decltype(&CompareObjectHandles)>(GetProcAddress(module.value, "CompareObjectHandles"))
+        : nullptr;
+    const OwnedReference query(live ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                                                  FALSE, pid) : nullptr);
+    const bool bound = live && query.good() && compare &&
+        compare(process, query.value) != FALSE &&
+        WaitForSingleObject(query.value, 0) == WAIT_TIMEOUT;
+    check(bound, "independent query-only live process reference matches retained owned child");
+    check(bound && compare(GetCurrentProcess(), query.value) == FALSE,
+          "retained child reference is distinct from self");
+    BOOL childCritical = TRUE;
+    PROCESS_PROTECTION_LEVEL_INFORMATION childProtection{};
+    check(bound && IsProcessCritical(query.value, &childCritical) && !childCritical,
+          "owned child critical-status query succeeds and reports noncritical");
+    check(bound && GetProcessInformation(query.value, ProcessProtectionLevelInfo,
+              &childProtection, static_cast<DWORD>(sizeof(childProtection))) &&
+              childProtection.ProtectionLevel == PROTECTION_LEVEL_NONE,
+          "owned child protection-level query succeeds and reports unprotected");
+
+    // Negative access control using only an independent reference to our own child.
+    const OwnedReference waitOnly(bound ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr);
+    const bool waitBound = bound && waitOnly.good() && compare(process, waitOnly.value);
+    check(waitBound, "synchronize-only reference matches retained owned child");
+    HANDLE deniedRaw = nullptr;
+    const BOOL unexpectedlyOpened = waitBound
+        ? OpenProcessToken(waitOnly.value, TOKEN_QUERY, &deniedRaw) : FALSE;
+    const DWORD deniedError = unexpectedlyOpened || !waitBound ? ERROR_SUCCESS : GetLastError();
+    const OwnedReference deniedToken(deniedRaw);
+    check(waitBound && !unexpectedlyOpened && !deniedToken.good() && deniedError == ERROR_ACCESS_DENIED,
+          "process reference without query rights cannot open primary token");
+    BOOL unknownCritical = TRUE;
+    check(waitBound && !IsProcessCritical(waitOnly.value, &unknownCritical),
+          "critical-status query without query rights fails");
+    PROCESS_PROTECTION_LEVEL_INFORMATION unknownProtection{};
+    check(waitBound && !GetProcessInformation(waitOnly.value, ProcessProtectionLevelInfo,
+              &unknownProtection, static_cast<DWORD>(sizeof(unknownProtection))),
+          "protection-level query without query rights fails");
+
     HANDLE parentRaw = nullptr, childRaw = nullptr;
     const bool parentOpened = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &parentRaw) != FALSE;
-    const bool childOpened = live && OpenProcessToken(process, TOKEN_QUERY, &childRaw) != FALSE;
+    const bool childOpened = bound && OpenProcessToken(query.value, TOKEN_QUERY, &childRaw) != FALSE;
     const OwnedReference parentToken(parentRaw), childToken(childRaw);
     const bool tokens = parentOpened && childOpened && parentToken.good() && childToken.good();
     check(tokens, "query-only primary token references for self and retained owned child");
     if (tokens) {
-        FixtureTokenUser parentUser, childUser;
-        check(parentUser.Read(parentToken.value) && childUser.Read(childToken.value) &&
-            EqualSid(parentUser.user.User.Sid, childUser.user.User.Sid),
+        FixtureTokenSid<TOKEN_USER> parentUser, childUser;
+        check(parentUser.Read(parentToken.value, TokenUser, &TOKEN_USER::User) &&
+            childUser.Read(childToken.value, TokenUser, &TOKEN_USER::User) &&
+            EqualSid(parentUser.sid, childUser.sid),
             "owned child and self have the same observed user SID");
         TOKEN_STATISTICS parentStats{}, childStats{};
         check(QuerySelfToken(parentToken.value, TokenStatistics, parentStats) &&
@@ -348,6 +406,26 @@ int M4COwnedHolderEvidenceTests(const std::wstring& path, HANDLE process, DWORD 
             parentElevation.TokenIsElevated <= 1 &&
             parentElevation.TokenIsElevated == childElevation.TokenIsElevated,
             "owned child and self have matching observed elevation shape");
+        TOKEN_ELEVATION_TYPE parentType{}, childType{};
+        check(QuerySelfToken(parentToken.value, TokenElevationType, parentType) &&
+            QuerySelfToken(childToken.value, TokenElevationType, childType) &&
+            (parentType == TokenElevationTypeDefault || parentType == TokenElevationTypeFull ||
+             parentType == TokenElevationTypeLimited) && parentType == childType,
+            "owned child and self have matching observed elevation type");
+        FixtureTokenSid<TOKEN_MANDATORY_LABEL> parentIntegrity, childIntegrity;
+        check(parentIntegrity.Read(parentToken.value, TokenIntegrityLevel, &TOKEN_MANDATORY_LABEL::Label) &&
+            childIntegrity.Read(childToken.value, TokenIntegrityLevel, &TOKEN_MANDATORY_LABEL::Label) &&
+            EqualSid(parentIntegrity.sid, childIntegrity.sid),
+            "owned child and self have matching observed integrity labels");
+        const auto matchingFlag = [&](TOKEN_INFORMATION_CLASS kind) {
+            DWORD parentValue = 0, childValue = 0;
+            return QuerySelfToken(parentToken.value, kind, parentValue) &&
+                QuerySelfToken(childToken.value, kind, childValue) &&
+                ((parentValue != 0) == (childValue != 0));
+        };
+        check(matchingFlag(TokenHasRestrictions), "owned child and self have matching observed token filtering history");
+        check(matchingFlag(TokenIsAppContainer), "owned child and self have matching observed AppContainer flags");
+        check(matchingFlag(TokenUIAccess), "owned child and self have matching observed UIAccess flags");
         TOKEN_STATISTICS invalid{};
         DWORD required = 0;
         const BOOL shortQuery = GetTokenInformation(childToken.value, TokenStatistics,
@@ -385,10 +463,6 @@ int M4COwnedHolderEvidenceTests(const std::wstring& path, HANDLE process, DWORD 
     check(ids && scan.targetIdentityAvailable && scan.targetVolume == firstId.VolumeSerialNumber &&
         std::memcmp(scan.targetFileId.data(), firstId.FileId.Identifier, 16) == 0,
         "fresh independent file identity agrees with the observed scan record");
-    const SystemModule module;
-    const auto compare = module.value
-        ? std::bit_cast<decltype(&CompareObjectHandles)>(GetProcAddress(module.value, "CompareObjectHandles"))
-        : nullptr;
     HANDLE raw = nullptr;
     const bool duplicated = first.good() && DuplicateHandle(GetCurrentProcess(), first.value,
         GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS);
