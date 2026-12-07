@@ -30,6 +30,8 @@
 #include <vector>
 
 int M4CReadOnlyEvidenceTests();
+int M4CScopedEvidenceTests(bool requireOrdinary);
+int M4CScopedChild(wchar_t** argv);
 int M4COwnedHolderEvidenceTests(const std::wstring& path, HANDLE process, DWORD pid,
                                 const lockpeek::ScanResult& scan);
 
@@ -2127,6 +2129,8 @@ void FileInvocationSmoke(const std::wstring& exe, ResourceSoak mode = ResourceSo
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 7 && std::wstring_view(argv[1]) == L"--m4c-owned-c1") return M4CScopedChild(argv);
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--m4c-c1") return M4CScopedEvidenceTests(true) ? 1 : 0;
     if (argc == 3 && std::wstring_view(argv[1]) == L"--resource-attribution")
         return ResourceAttribution(argv[2]);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--integration-lock-busy") {
@@ -2246,6 +2250,7 @@ int wmain(int argc, wchar_t** argv) {
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SERVICE_FAULT", nullptr);
     UnitTests();
     failures += M4CReadOnlyEvidenceTests();
+    failures += M4CScopedEvidenceTests(false);
     IntegrationLockProcessTests();
     IntegrationTests();
     std::printf("TOTAL FAILURES: %d\n", failures);

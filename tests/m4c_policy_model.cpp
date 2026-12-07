@@ -2,6 +2,8 @@
 #define NOMINMAX
 #include "../src/scanner.h"
 #include <windows.h>
+#include <sddl.h>
+#include <limits>
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -596,5 +598,340 @@ int M4COwnedHolderEvidenceTests(const std::wstring& path, HANDLE process, DWORD 
         "retained owned child remains live after read-only correlation");
     std::printf("M4-C holder observation only: partial=%d truncated=%d; no authorization\n",
         scan.partial ? 1 : 0, scan.truncated ? 1 : 0);
+    return failures;
+}
+
+
+// C1 experiments only: a test-created process and inherited test-file slot.
+// No scanner references, generic PID entry point, foreign-source closure,
+// privilege adjustment or invocation of the operation whose right is probed.
+namespace {
+enum class Context : uint8_t { Unknown, DebugEnabled, Ordinary, Elevated };
+
+Context ReadContext(HANDLE token) noexcept {
+    TOKEN_ELEVATION elevation{};
+    if (!QuerySelfToken(token, TokenElevation, elevation) ||
+        elevation.TokenIsElevated > 1) return Context::Unknown;
+    LUID debug{};
+    if (!LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &debug)) return Context::Unknown;
+    alignas(TOKEN_PRIVILEGES) std::array<std::byte, 4096> bytes{};
+    DWORD returned = 0, countPrivileges = 0;
+    constexpr size_t offset = offsetof(TOKEN_PRIVILEGES, Privileges);
+    if (!GetTokenInformation(token, TokenPrivileges, bytes.data(),
+            static_cast<DWORD>(bytes.size()), &returned) ||
+        returned < offset || returned > bytes.size()) return Context::Unknown;
+    std::memcpy(&countPrivileges, bytes.data(), sizeof(countPrivileges));
+    if (countPrivileges > (returned - offset) / sizeof(LUID_AND_ATTRIBUTES))
+        return Context::Unknown;
+    for (DWORD i = 0; i < countPrivileges; ++i) {
+        LUID_AND_ATTRIBUTES entry{};
+        std::memcpy(&entry, bytes.data() + offset + i * sizeof(entry), sizeof(entry));
+        if (entry.Luid.LowPart == debug.LowPart && entry.Luid.HighPart == debug.HighPart &&
+            (entry.Attributes & SE_PRIVILEGE_ENABLED)) return Context::DebugEnabled;
+    }
+    return elevation.TokenIsElevated ? Context::Elevated : Context::Ordinary;
+}
+
+Context CurrentContext(HANDLE token) noexcept {
+    HANDLE raw = nullptr;
+    const BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw);
+    const DWORD error = opened ? ERROR_SUCCESS : GetLastError();
+    const OwnedReference thread(raw);
+    if (opened || error != ERROR_NO_TOKEN) return Context::Unknown;
+    return ReadContext(token);
+}
+
+bool FixtureIdentity(HANDLE file, lockpeek::TargetIdentity& id) noexcept {
+    FILE_ATTRIBUTE_TAG_INFO attributes{};
+    FILE_ID_INFO native{};
+    if (!file || file == INVALID_HANDLE_VALUE || GetFileType(file) != FILE_TYPE_DISK ||
+        !GetFileInformationByHandleEx(file, FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
+        (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        !GetFileInformationByHandleEx(file, FileIdInfo, &native, sizeof(native))) return false;
+    id.volume = native.VolumeSerialNumber;
+    std::memcpy(id.fileId.data(), native.FileId.Identifier, id.fileId.size());
+    return true;
+}
+
+struct FixturePath {
+    std::wstring path;
+    ~FixturePath() { if (!path.empty()) DeleteFileW(path.c_str()); }
+};
+
+HANDLE ParseFixtureHandle(std::wstring_view digits) noexcept {
+    uintptr_t value = 0;
+    if (digits.empty()) return nullptr;
+    for (const wchar_t digit : digits) {
+        if (digit < L'0' || digit > L'9') return nullptr;
+        const auto n = static_cast<uintptr_t>(digit - L'0');
+        if (value > ((std::numeric_limits<uintptr_t>::max)() - n) / 10) return nullptr;
+        value = value * 10 + n;
+    }
+    const HANDLE handle = reinterpret_cast<HANDLE>(value);
+    DWORD flags = 0;
+    return handle && handle != INVALID_HANDLE_VALUE &&
+        GetHandleInformation(handle, &flags) && (flags & HANDLE_FLAG_INHERIT) ? handle : nullptr;
+}
+
+struct LocalAllocation {
+    HLOCAL value = nullptr;
+    ~LocalAllocation() { if (value) LocalFree(value); }
+};
+
+struct AttributeList {
+    LPPROC_THREAD_ATTRIBUTE_LIST value = nullptr;
+    bool initialized = false;
+    AttributeList() {
+        SIZE_T size = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+        if (!size) return;
+        value = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(HeapAlloc(GetProcessHeap(), 0, size));
+        if (value) initialized = InitializeProcThreadAttributeList(value, 1, 0, &size) != FALSE;
+    }
+    ~AttributeList() {
+        if (initialized) DeleteProcThreadAttributeList(value);
+        if (value) HeapFree(GetProcessHeap(), 0, value);
+    }
+    AttributeList(const AttributeList&) = delete;
+    AttributeList& operator=(const AttributeList&) = delete;
+};
+
+struct CooperativeCleanup {
+    HANDLE process, release, finish;
+    ~CooperativeCleanup() {
+        SetEvent(release);
+        SetEvent(finish);
+        WaitForSingleObject(process, 35000);
+    }
+};
+
+enum class SlotObservation : uint8_t { Unknown, Matches, InvalidSlot, DifferentFile };
+SlotObservation ObserveFixtureSlot(HANDLE process, HANDLE slot,
+                                   const lockpeek::TargetIdentity& expected) noexcept {
+    HANDLE raw = nullptr;
+    const BOOL ok = DuplicateHandle(process, slot, GetCurrentProcess(), &raw, 0, FALSE,
+                                    DUPLICATE_SAME_ACCESS);
+    const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    const OwnedReference copy(raw);
+    if (!ok) return error == ERROR_INVALID_HANDLE ? SlotObservation::InvalidSlot : SlotObservation::Unknown;
+    lockpeek::TargetIdentity observed{};
+    if (!copy.good() || !FixtureIdentity(copy.value, observed)) return SlotObservation::Unknown;
+    return observed == expected ? SlotObservation::Matches : SlotObservation::DifferentFile;
+}
+}
+
+// Only inherited handles in this test child are used. The child releases its
+// own file voluntarily and remains alive; no request to modify another process.
+int M4CScopedChild(wchar_t** argv) {
+    std::array<HANDLE, 5> handles{};
+    for (size_t i = 0; i < handles.size(); ++i) {
+        handles[i] = ParseFixtureHandle(argv[i + 2]);
+        if (!handles[i]) return 2;
+        for (size_t j = 0; j < i; ++j) if (handles[j] == handles[i]) return 2;
+    }
+    OwnedReference file(handles[0]);
+    const OwnedReference ready(handles[1]), release(handles[2]), released(handles[3]), finish(handles[4]);
+    if (GetFileType(file.value) != FILE_TYPE_DISK || !SetEvent(ready.value) ||
+        WaitForSingleObject(release.value, 30000) != WAIT_OBJECT_0) return 3;
+    if (!CloseHandle(file.value)) return 4;
+    file.value = nullptr;
+    if (!SetEvent(released.value)) return 5;
+    return WaitForSingleObject(finish.value, 30000) == WAIT_OBJECT_0 ? 0 : 6;
+}
+
+int M4CScopedEvidenceTests(bool requireOrdinary) {
+    int failures = 0;
+    const auto check = [&](bool ok, const char* message) {
+        std::printf("%s: M4-C C1 owned scoped fixture: %s\n", ok ? "PASS" : "FAIL", message);
+        if (!ok) ++failures;
+    };
+    HANDLE raw = nullptr;
+    const bool opened = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw) != FALSE;
+    const OwnedReference token(raw);
+    const auto context = opened && token.good() ? CurrentContext(token.value) : Context::Unknown;
+    std::printf("M4-C C1 context=%s; no privilege adjustment\n",
+        context == Context::Ordinary ? "ordinary-observed" :
+        context == Context::Elevated ? "elevated-nondebug-observed" :
+        context == Context::DebugEnabled ? "debug-enabled" : "unknown");
+    if (context == Context::Unknown || context == Context::DebugEnabled ||
+        (requireOrdinary && context != Context::Ordinary)) {
+        std::puts("M4-C C1 NOT RUN: required independent context unavailable");
+        return requireOrdinary ? 1 : 0;
+    }
+    // Same user only; explicit DACL difference is confined to the new child.
+    FixtureTokenSid<TOKEN_USER> user;
+    LPWSTR sidString = nullptr;
+    if (!user.Read(token.value, TokenUser, &TOKEN_USER::User) ||
+        !ConvertSidToStringSidW(user.sid, &sidString)) {
+        check(false, "obtain disposable child DACL principal"); return failures;
+    }
+    const LocalAllocation sidMemory{sidString};
+    const std::wstring allow = std::wstring(L"(A;;GA;;;") + sidString + L")";
+    const std::wstring deniedDacl = L"D:P(D;;0x0001;;;WD)" + allow;
+    const std::wstring allowedDacl = L"D:P" + allow;
+    wchar_t directory[MAX_PATH]{}, temp[MAX_PATH]{};
+    const DWORD length = GetTempPathW(MAX_PATH, directory);
+    if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpc", 0, temp)) {
+        check(false, "create disposable file"); return failures;
+    }
+    FixturePath fixture{temp};
+    std::wstring exe(32768, L'\0');
+    const DWORD exeLength = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    if (!exeLength || exeLength >= exe.size()) {
+        check(false, "locate own test executable"); return failures;
+    }
+    exe.resize(exeLength);
+    const SystemModule module;
+    const auto compare = module.value
+        ? std::bit_cast<decltype(&CompareObjectHandles)>(GetProcAddress(module.value, "CompareObjectHandles"))
+        : nullptr;
+    if (!compare) { check(false, "documented object comparison available"); return failures; }
+    lockpeek::TargetIdentity pinned{};
+    const auto run = [&](bool denied) {
+        SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+        OwnedReference file(CreateFileW(fixture.path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        const OwnedReference ready(CreateEventW(&inherit, TRUE, FALSE, nullptr));
+        const OwnedReference release(CreateEventW(&inherit, TRUE, FALSE, nullptr));
+        const OwnedReference released(CreateEventW(&inherit, TRUE, FALSE, nullptr));
+        const OwnedReference finish(CreateEventW(&inherit, TRUE, FALSE, nullptr));
+        lockpeek::TargetIdentity expected{};
+        const bool setup = file.good() && ready.good() && release.good() && released.good() && finish.good() &&
+            FixtureIdentity(file.value, expected);
+        check(setup, "create owned file and unnamed synchronization references");
+        if (!setup) return;
+        if (!denied) pinned = expected;
+        else if (!(pinned == expected)) { check(false, "same fixture identity"); return; }
+        std::array<HANDLE, 5> inherited{file.value, ready.value, release.value, released.value, finish.value};
+        AttributeList attributes;
+        const bool list = attributes.initialized && UpdateProcThreadAttribute(attributes.value, 0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(), sizeof(inherited), nullptr, nullptr);
+        check(list, "restrict inherited references to explicit fixture list");
+        if (!list) return;
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        const auto& dacl = denied ? deniedDacl : allowedDacl;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(dacl.c_str(), SDDL_REVISION_1,
+                &descriptor, nullptr)) { check(false, "create explicit fixture-only process DACL"); return; }
+        const LocalAllocation descriptorMemory{descriptor};
+        SECURITY_ATTRIBUTES processSecurity{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+        std::wstring command = lockpeek::QuoteArgument(exe) + L" --m4c-owned-c1";
+        for (const HANDLE handle : inherited)
+            command += L" " + std::to_wstring(reinterpret_cast<uintptr_t>(handle));
+        STARTUPINFOEXW si{};
+        si.StartupInfo.cb = sizeof(si);
+        si.lpAttributeList = attributes.value;
+        PROCESS_INFORMATION pi{};
+        const BOOL launched = CreateProcessW(exe.c_str(), command.data(), &processSecurity, nullptr,
+            TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, nullptr, &si.StartupInfo, &pi);
+        const OwnedReference retained(pi.hProcess), thread(pi.hThread);
+        check(launched && retained.good() && thread.good(), "launch only owned disposable child");
+        if (!launched || !retained.good()) return;
+        const CooperativeCleanup cleanup{retained.value, release.value, finish.value};
+        const HANDLE slot = file.value;
+        const BOOL parentClosed = CloseHandle(file.value);
+        if (parentClosed) file.value = nullptr;
+        check(parentClosed != FALSE, "discard parent's inherited-file reference before observation");
+        if (!parentClosed) return;
+        const bool readyNow = WaitForSingleObject(ready.value, 10000) == WAIT_OBJECT_0 &&
+            WaitForSingleObject(retained.value, 0) == WAIT_TIMEOUT;
+        check(readyNow, "owned child holds file and is alive");
+        if (!readyNow) return;
+        const bool callerStillValid = CurrentContext(token.value) == context;
+        check(callerStillValid, "effective caller context rechecked before ordinary-access acquisition");
+        if (!callerStillValid) return;
+        const OwnedReference independent(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
+            PROCESS_DUP_HANDLE, FALSE, pi.dwProcessId));
+        const bool bound = independent.good() && compare(retained.value, independent.value) &&
+            GetProcessId(independent.value) == pi.dwProcessId &&
+            WaitForSingleObject(independent.value, 0) == WAIT_TIMEOUT;
+        check(bound, "independent query/duplicate reference binds the retained owned instance");
+        if (!bound) return;
+        HANDLE childRaw = nullptr;
+        const BOOL childOpened = OpenProcessToken(independent.value, TOKEN_QUERY, &childRaw);
+        const OwnedReference childToken(childRaw);
+        FixtureTokenSid<TOKEN_USER> childUser;
+        TOKEN_STATISTICS selfStats{}, childStats{};
+        DWORD selfSession = 0, childSession = 0;
+        const bool sameContext = childOpened && childToken.good() &&
+            ReadContext(childToken.value) == context &&
+            childUser.Read(childToken.value, TokenUser, &TOKEN_USER::User) &&
+            EqualSid(user.sid, childUser.sid) &&
+            QuerySelfToken(token.value, TokenStatistics, selfStats) &&
+            QuerySelfToken(childToken.value, TokenStatistics, childStats) &&
+            selfStats.TokenType == TokenPrimary && childStats.TokenType == TokenPrimary &&
+            selfStats.AuthenticationId.LowPart == childStats.AuthenticationId.LowPart &&
+            selfStats.AuthenticationId.HighPart == childStats.AuthenticationId.HighPart &&
+            QuerySelfToken(token.value, TokenSessionId, selfSession) &&
+            QuerySelfToken(childToken.value, TokenSessionId, childSession) && selfSession == childSession;
+        check(sameContext, "owned child observed matching principal/logon/session and nondebug mode");
+        if (!sameContext) return;
+        {
+            // Rights-only test; no action is invoked even when access is granted.
+            const bool fresh = CurrentContext(token.value) == context &&
+                WaitForSingleObject(independent.value, 0) == WAIT_TIMEOUT;
+            const OwnedReference rights(fresh ? OpenProcess(PROCESS_TERMINATE, FALSE, pi.dwProcessId) : nullptr);
+            const DWORD error = rights.good() || !fresh ? ERROR_SUCCESS : GetLastError();
+            check(fresh && (denied ? !rights.good() && error == ERROR_ACCESS_DENIED :
+                rights.good() && compare(retained.value, rights.value)),
+                denied ? "owned explicit DACL denies terminate right despite inspection access" :
+                         "owned allowed fixture grants right without invoking operation");
+        }
+        check(ObserveFixtureSlot(independent.value, slot, expected) == SlotObservation::Matches,
+              "fresh independent observation of known owned slot matches stable file identity");
+        const bool releasedNow = SetEvent(release.value) &&
+            WaitForSingleObject(released.value, 10000) == WAIT_OBJECT_0 &&
+            WaitForSingleObject(independent.value, 0) == WAIT_TIMEOUT;
+        check(releasedNow, "owned child voluntarily releases file and remains alive");
+        if (!releasedNow) return;
+        const bool current = CurrentContext(token.value) == context &&
+            compare(retained.value, independent.value) &&
+            WaitForSingleObject(independent.value, 0) == WAIT_TIMEOUT;
+        const auto after = current ? ObserveFixtureSlot(independent.value, slot, expected) : SlotObservation::Unknown;
+        check(after == SlotObservation::InvalidSlot || after == SlotObservation::DifferentFile,
+              "fresh known-slot observation no longer matches after voluntary release");
+        {
+            const OwnedReference exclusive(CreateFileW(fixture.path.c_str(), GENERIC_READ, 0,
+                nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            lockpeek::TargetIdentity verified{};
+            check(exclusive.good() && FixtureIdentity(exclusive.value, verified) && verified == expected,
+                  "exclusive reopen of own file after release proves fixture copies not retaining read sharing");
+        }
+        DWORD code = 0;
+        check(SetEvent(finish.value) && WaitForSingleObject(retained.value, 10000) == WAIT_OBJECT_0 &&
+              GetExitCodeProcess(retained.value, &code) && code == 0,
+              "owned child finishes cooperatively; no termination call");
+    };
+    run(false);
+    if (!failures) run(true);
+    if (!failures) {
+        FixturePath alias, moved;
+        const auto aliasName = fixture.path + L"-alias";
+        const bool linked = CreateHardLinkW(aliasName.c_str(), fixture.path.c_str(), nullptr) != FALSE;
+        check(linked, "create hard link to owned file");
+        if (linked) {
+            alias.path = aliasName;
+            const OwnedReference ref(CreateFileW(alias.path.c_str(), FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            lockpeek::TargetIdentity observed{};
+            check(FixtureIdentity(ref.value, observed) && observed == pinned, "hard link preserves pinned file identity");
+        }
+        const auto movedName = fixture.path + L"-old";
+        const bool renamed = MoveFileW(fixture.path.c_str(), movedName.c_str()) != FALSE;
+        check(renamed, "move only owned fixture to preserve original identity");
+        if (renamed) {
+            moved.path = movedName;
+            const auto replacementPath = fixture.path;
+            fixture.path.clear(); // do not delete an unowned replacement if creation fails
+            const OwnedReference replacement(CreateFileW(replacementPath.c_str(), GENERIC_READ, 0,
+                nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+            if (replacement.good()) fixture.path = replacementPath;
+            lockpeek::TargetIdentity observed{};
+            check(FixtureIdentity(replacement.value, observed) && !(observed == pinned),
+                "same-path replacement has different file identity");
+        }
+    }
+    std::printf("M4-C C1 scoped fixture failures=%d; known slot only; not complete selected-process coverage or authorization\n",
+                failures);
     return failures;
 }
