@@ -828,7 +828,7 @@ class App {
         if (!index || !IsWindowVisible(window_) || !IsWindowEnabled(window_) ||
             InterlockedCompareExchange(&stop_, 0, 0) ||
             D3SelectionFor(result_, *index, generation_, GetCurrentProcessId()) != review.selection) return;
-        std::wstring detail = ProcessDetails(result_.hits[*index], english_);
+        std::wstring detail = ProcessDetails(result_.hits[*index], english_, false);
         detail += L"\r\n\r\n" + D3ReviewDescription(review.observation, english_);
         settingsOpen_ = true;
         ShowReadOnlyTextDialog(window_, english_, preferences_.theme,
@@ -1534,32 +1534,12 @@ class App {
               "only B evidence reaches waiting state and result list");
         if (waiting_) ToggleWait();
         if (busy_) return;
-        // Deliver an old read-only review through the actual completion path while
-        // a different file supersedes it. No native target is opened in this fixture.
-        const auto reviewGeneration = ++generation_;
-        d3PreviousStatus_ = statusKind_;
-        statusKind_ = StatusKind::ReviewingClose;
-        d3Busy_ = busy_ = true;
-        pendingD3Review_.Publish(reviewGeneration, PendingD3Review{
-            {{GetCurrentProcessId(), 1}, {result_.targetVolume, result_.targetFileId}, reviewGeneration},
-            {D3ReviewStatus::IdentityOnly, ERROR_SUCCESS}});
-        Select(L"fixture:A");
-        SendMessageW(window_, kResultMessage, static_cast<WPARAM>(reviewGeneration), 0);
-        check(!d3Busy_ && busy_ && !pending_ && generation_ != reviewGeneration &&
-              !result_.targetIdentityAvailable, "superseded D3 completion starts the new scan without showing old evidence");
-        if (thread_.joinable()) thread_.join();
-        if (!PumpRegressionCompletion()) { check(false, "new selection completes after D3 review"); return; }
-        Select(L"fixture:B");
-        if (thread_.joinable()) thread_.join();
-        if (!PumpRegressionCompletion()) { check(false, "restore B fixture after D3 supersession"); return; }
         const auto previousAppearance = LoadPreferences();
         const auto previousGeneration = generation_;
         regressionModalDeadline_ = GetTickCount64() + 5000;
         const auto appearanceTimer = SetTimer(window_, kRegressionModalTimer, 50, RegressionAppearanceTimer);
         check(appearanceTimer != 0, "native appearance regression watchdog armed");
         if (appearanceTimer) {
-            // Exercise the writable presentation in the test executable only.
-            // No Save/integration command is issued; the registry guard remains intact.
             RunSettingsModal(false);
             KillTimer(window_, kRegressionModalTimer);
             check(regressionAppearanceCompleted_ && !settingsOpen_ && IsWindowEnabled(window_) &&
@@ -1570,6 +1550,24 @@ class App {
               preferences_.waitNotifications == previousAppearance.waitNotifications,
               "native appearance preview preserves scan evidence and committed notification preference");
 
+        // Deliver an old read-only review through the actual completion path while
+        // a different file supersedes it. No native target is opened in this fixture.
+        const auto reviewGeneration = ++generation_;
+        d3PreviousStatus_ = statusKind_;
+        statusKind_ = StatusKind::ReviewingClose;
+        d3Busy_ = busy_ = true;
+        pendingD3Review_.Publish(reviewGeneration, PendingD3Review{
+            {{GetCurrentProcessId(), 1}, {result_.targetVolume, result_.targetFileId}, reviewGeneration},
+            {D3ReviewStatus::HolderObserved, ERROR_SUCCESS}});
+        Select(L"fixture:A");
+        SendMessageW(window_, kResultMessage, static_cast<WPARAM>(reviewGeneration), 0);
+        check(!d3Busy_ && busy_ && !pending_ && generation_ != reviewGeneration &&
+              !result_.targetIdentityAvailable, "superseded D3 completion starts the new scan without showing old evidence");
+        if (thread_.joinable()) thread_.join();
+        if (!PumpRegressionCompletion()) { check(false, "new selection completes after D3 review"); return; }
+        Select(L"fixture:B");
+        if (thread_.joinable()) thread_.join();
+        if (!PumpRegressionCompletion()) { check(false, "restore B fixture after D3 supersession"); return; }
         regressionFailTimer_ = kWaitTimer;
         ToggleWait();
         check(!waiting_ && !busy_ && !thread_.joinable(), "failed wait timer does not enter waiting state");
@@ -2118,6 +2116,12 @@ private:
         case WM_NOTIFY: {
             const auto* nm = reinterpret_cast<const NMHDR*>(l);
             if (!nm || nm->hwndFrom != list_) break;
+            if (d3Busy_ && nm->code == LVN_ITEMCHANGED) {
+                const auto* change = reinterpret_cast<const NMLISTVIEW*>(l);
+                if ((change->uChanged & LVIF_STATE) &&
+                    ((change->uOldState ^ change->uNewState) & LVIS_SELECTED))
+                    InterlockedExchange(&stop_, 1);
+            }
             if (nm->code == LVN_GETEMPTYMARKUP) {
                 if (!highContrast_) return FALSE;
                 auto* empty = reinterpret_cast<NMLVEMPTYMARKUP*>(l);

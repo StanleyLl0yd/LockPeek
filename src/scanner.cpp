@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <winsvc.h>
 #include <cstring>
@@ -958,7 +959,7 @@ WireD3Review D3Reply(D3ReviewStatus status, DWORD error, const D3Selection* veri
 bool ValidD3Review(const WireD3Review& w, const D3Selection& expected) noexcept {
     if (w.magic != kD3ReviewMagic || w.size != sizeof(w) || w.reserved) return false;
     const auto status = static_cast<D3ReviewStatus>(w.status);
-    if (status == D3ReviewStatus::IdentityOnly)
+    if (status == D3ReviewStatus::HolderObserved || status == D3ReviewStatus::HolderNotObserved)
         return !w.error && w.file == expected.file && w.pid == expected.process.pid &&
             w.creation == expected.process.creation;
     if (!w.error || w.file != TargetIdentity{} || w.pid || w.creation) return false;
@@ -1076,6 +1077,54 @@ D3ReviewResult D3ProcessProtection(HANDLE process) noexcept {
         return {D3ReviewStatus::Excluded, ERROR_ACCESS_DENIED};
     return {D3ReviewStatus::IdentityOnly, ERROR_SUCCESS};
 }
+// Scope the existing scanner primitive to one independently bound process.
+// No names, contents, source closure, global negative cache or privilege fallback.
+D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection& selection) {
+    const Handle duplicateAccess(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
+        PROCESS_DUP_HANDLE, FALSE, selection.process.pid));
+    if (!duplicateAccess.valid()) return {D3ReviewStatus::Unavailable, GetLastError()};
+    const auto identity = D3ProcessIdentity(duplicateAccess.get(), selection.process);
+    if (identity.status != D3ReviewStatus::IdentityOnly) return identity;
+    const auto system = GetModuleHandleW(L"KernelBase.dll");
+    const auto compare = system ?
+        std::bit_cast<decltype(&CompareObjectHandles)>(GetProcAddress(system, "CompareObjectHandles")) : nullptr;
+    if (!compare || !compare(process, duplicateAccess.get()))
+        return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+
+    Snapshot snapshot;
+    if (!TakeSnapshot(snapshot)) return {D3ReviewStatus::Unavailable, ToWin32(snapshot.status)};
+    const auto self = static_cast<ULONG_PTR>(GetCurrentProcessId());
+    const auto localSlot = reinterpret_cast<ULONG_PTR>(pinned);
+    USHORT fileType = 0;
+    for (size_t i = 0; i < snapshot.count; ++i) {
+        const auto& item = snapshot.handles[i];
+        if (item.pid == self && item.handle == localSlot) {
+            fileType = item.typeIndex;
+            break;
+        }
+    }
+    if (!fileType) return {D3ReviewStatus::Unavailable, ERROR_NOT_SUPPORTED};
+    for (size_t i = 0; i < snapshot.count; ++i) {
+        const auto& item = snapshot.handles[i];
+        if (item.pid != selection.process.pid || item.typeIndex != fileType ||
+            !item.handle || reinterpret_cast<intptr_t>(reinterpret_cast<HANDLE>(item.handle)) <= 0) continue;
+        HANDLE raw = nullptr;
+        if (!DuplicateHandle(duplicateAccess.get(), reinterpret_cast<HANDLE>(item.handle),
+                             GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS)) continue;
+        const Handle copy(raw);
+        if (!copy.valid() || GetFileType(copy.get()) != FILE_TYPE_DISK) continue;
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        FILE_ID_INFO actual{};
+        if (!GetFileInformationByHandleEx(copy.get(), FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
+            (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            !FileIdentity(copy.get(), actual) || IdentityValue(actual) != selection.file) continue;
+        // A successful live duplicate is a positive observation at that instant.
+        // The source slot can subsequently change; nothing is retained or authorized.
+        return {D3ReviewStatus::HolderObserved, ERROR_SUCCESS};
+    }
+    // Skipped/unknown candidates and changing handles forbid an absence claim.
+    return {D3ReviewStatus::HolderNotObserved, ERROR_SUCCESS};
+}
 WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& selection) {
     const auto fail = [](D3ReviewStatus status, DWORD error) {
         return D3Reply(status, error ? error : ERROR_GEN_FAILURE);
@@ -1122,6 +1171,9 @@ WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& 
     if (!ObserveD3Token(target.get(), targetFacts) || !D3SameContext(callerFacts, targetFacts) ||
         !ProcessIdToSessionId(selection.process.pid, &actualSession) || actualSession != targetFacts.session)
         return fail(D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED);
+    const auto holder = ObserveD3Holder(process.get(), pinned.get(), selection);
+    if (holder.status != D3ReviewStatus::HolderObserved && holder.status != D3ReviewStatus::HolderNotObserved)
+        return fail(holder.status, holder.error);
     error = CheckProbePath(filename);
     if (error) return fail(MissingPath(error) ? D3ReviewStatus::FileChanged : D3ReviewStatus::Unavailable, error);
     const Handle fresh(CreateFileW(filename.c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
@@ -1150,9 +1202,8 @@ WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& 
     if (freshProtection.status != D3ReviewStatus::IdentityOnly) return fail(freshProtection.status, freshProtection.error);
     const auto freshIdentity = D3ProcessIdentity(process.get(), selection.process);
     if (freshIdentity.status != D3ReviewStatus::IdentityOnly) return fail(freshIdentity.status, freshIdentity.error);
-    // No holder inspection, role classification, action right or authorization.
-    // These are point-in-time observations, not a retained cross-process capability.
-    return D3Reply(D3ReviewStatus::IdentityOnly, ERROR_SUCCESS, &selection);
+    // No positive role classification, operation right or action authorization.
+    return D3Reply(holder.status, ERROR_SUCCESS, &selection);
 }
 } // namespace
 

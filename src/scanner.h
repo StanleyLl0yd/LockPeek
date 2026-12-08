@@ -204,7 +204,7 @@ struct D3Selection {
 };
 enum class D3ReviewStatus : uint32_t {
     Unavailable, IdentityOnly, FileChanged, ProcessChanged, Excluded,
-    ContextUnsupported, Canceled, TimedOut
+    ContextUnsupported, Canceled, TimedOut, HolderObserved, HolderNotObserved
 };
 struct D3ReviewResult {
     D3ReviewStatus status = D3ReviewStatus::Unavailable;

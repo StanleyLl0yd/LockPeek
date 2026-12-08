@@ -280,7 +280,7 @@ void UnitTests() {
         d3.hits[0].match = Match::FileId;
         d3.canceled = true;
         Check(!D3SelectionFor(d3, 0, 7, 99), "D3 refuses canceled report");
-        Check(D3ReviewDescription({D3ReviewStatus::IdentityOnly, ERROR_SUCCESS}, true).find(
+        Check(D3ReviewDescription({D3ReviewStatus::HolderObserved, ERROR_SUCCESS}, true).find(
                   L"Force termination is unavailable") != std::wstring::npos,
               "D3 identity observation does not present action permission");
         Hit hit{42, 0, Match::Path, L"C:\\test\\program.exe", L"Test service"};
@@ -1101,11 +1101,11 @@ void IntegrationTests() {
                       lockpeek::D3ReviewStatus::Canceled, "D3 pre-canceled review does not launch worker");
                 const auto review = lockpeek::RunIsolatedD3Review(path, *reviewSelection, nullptr);
                 std::printf("D3 owned review status=%u error=%lu\n", static_cast<unsigned>(review.status), review.error);
-                Check(review.status == lockpeek::D3ReviewStatus::IdentityOnly ||
+                Check(review.status == lockpeek::D3ReviewStatus::HolderObserved ||
                       review.status == lockpeek::D3ReviewStatus::ContextUnsupported,
-                      "D3 owned review observes identity or explicitly refuses unsupported context");
+                      "D3 owned review observes matching holder or explicitly refuses unsupported context");
                 Check(WaitForSingleObject(a.p, 0) == WAIT_TIMEOUT, "D3 review leaves owned holder alive");
-                if (review.status == lockpeek::D3ReviewStatus::IdentityOnly) {
+                if (review.status == lockpeek::D3ReviewStatus::HolderObserved) {
                     auto stale = *reviewSelection;
                     ++stale.process.creation;
                     Check(lockpeek::RunIsolatedD3Review(path, stale, nullptr).status ==
