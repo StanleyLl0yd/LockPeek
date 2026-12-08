@@ -136,6 +136,16 @@ inline std::wstring ProcessDetails(const Hit& hit, bool english) {
     }
     detail += text(L"\r\nThe process may have exited or changed since inspection. An open handle does not prove a deletion lock.",
                    L"\r\nПосле проверки процесс мог завершиться или измениться. Открытый дескриптор не доказывает блокировку удаления.");
+    detail += text(L"\r\n\r\nWhat you can do:\r\n", L"\r\n\r\nЧто можно сделать:\r\n");
+    if (RecordedImageAvailable(hit) && !hit.service.empty()) {
+        detail += text(L"A service was reported. Do not stop services to release this file.",
+                       L"Получены сведения о службе. Не останавливайте службы ради освобождения файла.");
+    } else {
+        detail += text(L"If you recognize an ordinary application you are using, save your work and close the document or application normally. If unsure, leave it running.",
+                       L"Если вы узнали обычное приложение, с которым работаете, сохраните данные и штатно закройте документ или приложение. Если не уверены, оставьте его запущенным.");
+    }
+    detail += text(L"\r\nDo not stop system or security processes. Missing service information does not establish that an application is safe to close. Scan the file again after closing your document or application.",
+                   L"\r\nНе останавливайте системные или защитные процессы. Отсутствие сведений о службах не подтверждает безопасность закрытия приложения. После закрытия документа или приложения повторите проверку файла.");
     return detail;
 }
 } // namespace lockpeek
