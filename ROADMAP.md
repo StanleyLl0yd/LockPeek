@@ -20,6 +20,8 @@ Status: 2026-12-04. Scope: a lightweight, portable native Windows diagnostic uti
 
 ## M4 — Extended diagnostics and explicit lock management (0.3.x)
 
+- Read-only manual-close guidance: suggest saving work and normal closure of a recognized ordinary application before rescanning; warn against stopping services or system/security processes. This is diagnostic assistance only and independent of the gated D3/D4 implementation. It does not classify an application as eligible or send any process action.
+
 Tracked in [#22](https://github.com/StanleyLl0yd/LockPeek/issues/22).
 
 - [x] M4-A (0.3.0 published; client acceptance pending in #2): diagnostic reason reporting, process details, copy path, ordinary-user Explorer location selection and report usability.

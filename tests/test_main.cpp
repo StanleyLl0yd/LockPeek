@@ -271,6 +271,32 @@ void UnitTests() {
         Check(ProcessDetails(hit, true).find(L"File ID") != std::wstring::npos &&
             ProcessDetails(hit, false).find(L"не доказывает") != std::wstring::npos,
             "file ID details preserve deletion-lock warning");
+        for (const bool english : {false, true}) {
+            const auto serviceDetail = ProcessDetails(hit, english);
+            const auto closeAdvice = english ? L"save your work" : L"сохраните данные";
+            const auto stopWarning = english ? L"Do not stop services" : L"Не останавливайте службы";
+            const auto uncertainWarning = english ? L"Missing service information" : L"Отсутствие сведений о службах";
+            const auto rescanAdvice = english ? L"Scan the file again" : L"повторите проверку файла";
+            Check(serviceDetail.find(stopWarning) != std::wstring::npos &&
+                  serviceDetail.find(closeAdvice) == std::wstring::npos &&
+                  serviceDetail.find(uncertainWarning) != std::wstring::npos,
+                "reported service receives protective advice without close recommendation");
+            Hit ordinary = hit;
+            ordinary.service.clear();
+            for (const bool unavailable : {false, true}) {
+                ordinary.serviceMetadataUnavailable = unavailable;
+                const auto advice = ProcessDetails(ordinary, english);
+                Check(advice.find(closeAdvice) != std::wstring::npos &&
+                      advice.find(uncertainWarning) != std::wstring::npos &&
+                      advice.find(rescanAdvice) != std::wstring::npos,
+                    "manual close advice remains conditional with or without service metadata");
+            }
+            ordinary.creation = 0;
+            const auto unverified = ProcessDetails(ordinary, english);
+            Check(unverified.find(ordinary.image) == std::wstring::npos &&
+                  unverified.find(english ? L"If unsure" : L"Если не уверены") != std::wstring::npos,
+                "manual advice does not expose unverified process path");
+        }
         hit.image.clear();
         Check(!RecordedImageAvailable(hit), "missing recorded image disables path copying");
         Check(RevealPathEligible(L"C:\\Program Files\\Тест, 1\\program.exe") &&
@@ -1552,6 +1578,11 @@ void ProcessDetailsSmoke(HWND window, DWORD appPid, bool probe = true) {
               (detail.find(L"not a live process query") != std::wstring::npos ||
                detail.find(L"не текущий запрос к процессу") != std::wstring::npos);
         Check(evidence, "process dialog contains read-only snapshot evidence and caveat");
+        Check(read && (detail.find(L"What you can do:") != std::wstring::npos ||
+                       detail.find(L"Что можно сделать:") != std::wstring::npos) &&
+                      (detail.find(L"Missing service information") != std::wstring::npos ||
+                       detail.find(L"Отсутствие сведений о службах") != std::wstring::npos),
+              "process dialog displays manual-close guidance and service uncertainty");
         foundExpected = evidence && detail.find(expectedPid) != std::wstring::npos;
         PostMessageW(search.dialog, WM_CLOSE, 0, 0);
         for (int i = 0; i < 80 && (IsWindow(search.dialog) || !IsWindowEnabled(window)); ++i) Sleep(50);
