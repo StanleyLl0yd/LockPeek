@@ -269,6 +269,16 @@ void UnitTests() {
         Check(!D3SelectionFor(d3, 0, 7, 42) && !D3SelectionFor(d3, 1, 7, 99),
               "D3 refuses self and invalid selection");
         Check(D3SelectionFor(d3, 0, 8, 99) != selection, "D3 selection is generation bound");
+        if (selection) {
+            auto different = *selection;
+            ++different.process.creation;
+            Check(D3ConfirmationCurrent(*selection, *selection, 100, 30100, true) &&
+                  !D3ConfirmationCurrent(*selection, different, 100, 101, true) &&
+                  !D3ConfirmationCurrent(*selection, *selection, 100, 30101, true) &&
+                  !D3ConfirmationCurrent(*selection, *selection, 100, 99, true) &&
+                  !D3ConfirmationCurrent(*selection, *selection, 100, 101, false),
+                  "D3 confirmation binds exact selection, expiry and current opt-in");
+        }
         d3.hits.push_back(d3.hits.front());
         Check(!D3SelectionFor(d3, 0, 7, 99), "D3 refuses ambiguous duplicate PID");
         d3.hits.pop_back();
@@ -390,7 +400,7 @@ void UnitTests() {
                   "UI preference encoding round trips");
         }
     }
-    Check(lockpeek::DecodePreferences(0x20000) == Preferences{} &&
+    Check(lockpeek::DecodePreferences(0x40000) == Preferences{} &&
           lockpeek::DecodePreferences(3) == Preferences{} &&
           lockpeek::DecodePreferences(0x0300) == Preferences{}, "invalid settings fall back to Auto");
     Check(lockpeek::DecodePreferences(0x10000).waitNotifications &&
@@ -398,6 +408,13 @@ void UnitTests() {
           lockpeek::DecodePreferences(lockpeek::EncodePreferences({Language::Russian, Theme::Dark, true})) ==
               Preferences{Language::Russian, Theme::Dark, true},
           "notification preference is opt-in and round trips");
+    Check(!Preferences{}.forceClose &&
+          lockpeek::DecodePreferences(lockpeek::EncodePreferences({Language::English, Theme::Dark, true, true})) ==
+              Preferences{Language::English, Theme::Dark, true, true} &&
+          lockpeek::DecodeLegacyPreferences(0x20000, true) == Preferences{} &&
+          lockpeek::DecodeLegacyPreferences(0x10000, true).waitNotifications &&
+          lockpeek::DecodeLegacyPreferences(0x10000, false) == Preferences{},
+          "D3 opt-in defaults off and legacy reserved bits cannot enable force close");
     Check(lockpeek::UseEnglish(Language::English, false) &&
           !lockpeek::UseEnglish(Language::Russian, true) &&
           lockpeek::UseEnglish(Language::Auto, true) &&
@@ -1358,6 +1375,11 @@ void SettingsDialogSmoke(HWND owner, HWND button) {
     }
     Check(search.dialog != nullptr, "native modal settings dialog opens");
     if (!search.dialog) return;
+    const HWND force = GetDlgItem(search.dialog, 325);
+    DWORD_PTR forceState = BST_CHECKED;
+    Check(force && !IsWindowEnabled(force) &&
+          SendMessageTimeoutW(force, BM_GETCHECK, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &forceState) &&
+          forceState == BST_UNCHECKED, "unqualified D3 force option is disabled and unchecked");
     for (const int id : {311, 313}) {
         DWORD_PTR count = 0;
         const HWND combo = GetDlgItem(search.dialog, id);

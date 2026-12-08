@@ -127,6 +127,11 @@ inline std::optional<D3Selection> D3SelectionFor(const ScanResult& result, size_
             [&](const Hit& other) { return other.pid == hit.pid; }) != 1) return {};
     return D3Selection{{hit.pid, hit.creation}, {result.targetVolume, result.targetFileId}, generation};
 }
+inline bool D3ConfirmationCurrent(const D3Selection& confirmed, const D3Selection& current,
+                                  ULONGLONG started, ULONGLONG now, bool optedIn) noexcept {
+    return optedIn && confirmed.generation != 0 && confirmed == current &&
+        now >= started && now - started <= 30000;
+}
 inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool english) {
     const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
     std::wstring detail;
