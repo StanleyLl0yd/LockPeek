@@ -20,6 +20,8 @@
 
 - Optional wait notifications are best effort; Windows can suppress them. The ordinary resident requests a notification on its existing icon, while standalone/elevated windows request bounded taskbar attention. No filename or path is included. Closing/hiding stops repeated waiting; notification settings do not enable implicit monitoring. A notification never guarantees release.
 
+- Process details include conditional, read-only guidance to save work, close a recognized ordinary application normally and rescan. Reported services receive a warning rather than a close recommendation. Missing service information is not proof of a safe application role. No close message, process action, privilege change or eligibility determination is made by this guidance.
+
 - Explorer selection is an explicit ordinary-user action for a recorded path, not a live process query. It refuses unsupported path syntax, non-fixed drives and observed reparse points. It does not execute the selected file. Windows Shell and filesystem calls may be slow or resolve a path changed after validation; checks do not prove that the selected executable is still the original image. Elevated windows retain details and path copying but do not invoke Shell selection.
 
 
