@@ -2,6 +2,8 @@
 #include "scanner.h"
 #include <string_view>
 #include <iterator>
+#include <optional>
+#include <algorithm>
 
 namespace lockpeek {
 // Report the same uncertainty for every presentation, including counter-only
@@ -109,6 +111,54 @@ inline std::wstring DeleteProbeDescription(const DeleteProbeResult& probe, bool 
     if (probe.error) detail += text(L" (Win32: ", L" (Win32: ") + std::to_wstring(probe.error) + L")";
     detail += text(L". Point-in-time, current token only. No deletion or rename guarantee.",
                    L". Только на момент проверки и с текущим токеном. Удаление или переименование не гарантировано.");
+    return detail;
+}
+
+inline std::optional<D3Selection> D3SelectionFor(const ScanResult& result, size_t index,
+                                                  uint64_t generation, DWORD self) noexcept {
+    if (!generation || index >= result.hits.size() || !result.targetIdentityAvailable ||
+        result.win32Error || result.ntstatus || result.timeout || result.canceled ||
+        !std::any_of(result.targetFileId.begin(), result.targetFileId.end(), [](uint8_t b) { return b != 0; }))
+        return {};
+    const auto& hit = result.hits[index];
+    if (!hit.pid || hit.pid == self || !hit.creation || hit.match != Match::FileId ||
+        !hit.service.empty() || !RecordedImageAvailable(hit)) return {};
+    if (std::count_if(result.hits.begin(), result.hits.end(),
+            [&](const Hit& other) { return other.pid == hit.pid; }) != 1) return {};
+    return D3Selection{{hit.pid, hit.creation}, {result.targetVolume, result.targetFileId}, generation};
+}
+inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool english) {
+    const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
+    std::wstring detail;
+    switch (review.status) {
+    case D3ReviewStatus::IdentityOnly:
+        detail = text(L"File and live process identities matched in the read-only review.",
+                      L"Идентичности файла и работающего процесса совпали при проверке без изменений."); break;
+    case D3ReviewStatus::FileChanged:
+        detail = text(L"The selected file has changed.", L"Выбранный файл изменился."); break;
+    case D3ReviewStatus::ProcessChanged:
+        detail = text(L"The recorded process has exited or changed.", L"Зафиксированный процесс завершился или изменился."); break;
+    case D3ReviewStatus::Excluded:
+        detail = text(L"The process failed a mandatory exclusion check.", L"Процесс не прошёл обязательную проверку исключений."); break;
+    case D3ReviewStatus::ContextUnsupported:
+        detail = text(L"The current user, session or token context could not be admitted.",
+                      L"Текущий пользователь, сеанс или контекст токена не допущен."); break;
+    case D3ReviewStatus::Canceled:
+        detail = text(L"Review canceled.", L"Проверка отменена."); break;
+    case D3ReviewStatus::TimedOut:
+        detail = text(L"Review timed out.", L"Время проверки истекло."); break;
+    default:
+        detail = text(L"Required identity evidence is unavailable.", L"Необходимые сведения об идентичности недоступны."); break;
+    }
+    if (review.error) detail += text(L" (Win32: ", L" (Win32: ") + std::to_wstring(review.error) + L")";
+    detail += text(L"\r\n\r\nSave your work and close a recognized ordinary application normally first. "
+                   L"Forced termination can lose data, corrupt files or destabilize an application. "
+                   L"Application-role eligibility and current holder evidence are not established by this review. "
+                   L"No process was closed. Force termination is unavailable.",
+                   L"\r\n\r\nСначала сохраните данные и штатно закройте знакомое обычное приложение. "
+                   L"Принудительное завершение может привести к потере данных, повреждению файлов или сбою приложения. "
+                   L"Эта проверка не устанавливает допустимость роли приложения или текущую связь с дескриптором. "
+                   L"Ни один процесс не завершён. Принудительное завершение недоступно.");
     return detail;
 }
 

@@ -195,4 +195,22 @@ bool DecodeServiceRequest(std::wstring_view encoded, std::vector<ServiceIdentity
 bool ValidServiceWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request) noexcept;
 int RunServiceWorker(std::wstring_view encoded);
 void PopulateProcessNames(ScanResult& result, const volatile LONG* cancellation = nullptr);
+// D3 draft: point-in-time identity observations only; never action authority.
+struct D3Selection {
+    ServiceIdentity process{};
+    TargetIdentity file{};
+    uint64_t generation = 0;
+    bool operator==(const D3Selection&) const = default;
+};
+enum class D3ReviewStatus : uint32_t {
+    Unavailable, IdentityOnly, FileChanged, ProcessChanged, Excluded,
+    ContextUnsupported, Canceled, TimedOut
+};
+struct D3ReviewResult {
+    D3ReviewStatus status = D3ReviewStatus::Unavailable;
+    DWORD error = ERROR_GEN_FAILURE;
+};
+int RunD3ReviewWorker(const std::wstring& filename, std::wstring_view identity, std::wstring_view process);
+D3ReviewResult RunIsolatedD3Review(const std::wstring& filename, const D3Selection& selection,
+                                  const volatile LONG* cancellation);
 } // namespace lockpeek

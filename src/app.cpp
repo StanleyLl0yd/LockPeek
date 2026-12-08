@@ -42,7 +42,7 @@ constexpr wchar_t kTrayMutex[] = L"Local\\StanleyLl0yd.LockPeek.Tray.1";
 constexpr UINT_PTR kWaitTimer = 1;
 constexpr UINT_PTR kCopyFeedbackTimer = 2;
 constexpr UINT_PTR kCompletionTimer = 3;
-constexpr UINT kProcessDetails = 401, kProcessCopyPath = 402, kProcessReveal = 403;
+constexpr UINT kProcessDetails = 401, kProcessCopyPath = 402, kProcessReveal = 403, kD3Review = 404;
 constexpr int kChoose = 101;
 constexpr int kRetry = 102;
 constexpr int kWait = 103;
@@ -70,7 +70,7 @@ class App {
     HIMAGELIST rowHeightImages_ = nullptr;
     enum class Tone { Neutral, Active, Caution, Error };
     Tone tone_ = Tone::Neutral;
-    enum class StatusKind { Empty, Scan, Scanning, Probe, Probing, WaitReplaced, WaitObserved, WaitStopped, WaitFailed, ElevationFailed };
+    enum class StatusKind { Empty, Scan, Scanning, Probe, Probing, WaitReplaced, WaitObserved, WaitStopped, WaitFailed, ElevationFailed, ReviewingClose };
     StatusKind statusKind_ = StatusKind::Empty;
     WaitObservation statusObservation_ = WaitObservation::None;
     DWORD statusError_ = 0;
@@ -109,6 +109,13 @@ class App {
     CompletionSlot<PendingDeleteProbe> pendingDeleteProbe_;
     DeleteProbeResult deleteProbe_{};
     bool probeBusy_ = false;
+    struct PendingD3Review {
+        D3Selection selection{};
+        D3ReviewResult observation{};
+    };
+    CompletionSlot<PendingD3Review> pendingD3Review_;
+    bool d3Busy_ = false;
+    StatusKind d3PreviousStatus_ = StatusKind::Scan;
     volatile LONG stop_ = 0;
     bool busy_ = false;
     bool pending_ = false;
@@ -393,14 +400,15 @@ class App {
     }
     void UpdateButtons() {
         EnableWindow(retry_, !selected_.empty() && !busy_);
-        EnableWindow(wait_, !selected_.empty() && !probeBusy_);
+        EnableWindow(wait_, !selected_.empty() && !probeBusy_ && !d3Busy_);
         EnableWindow(deleteProbeButton_, CanDeleteProbe());
         EnableWindow(copy_, !selected_.empty() && !busy_);
         EnableWindow(elevate_, !busy_ && Ordinary());
         SetWindowTextW(wait_, waiting_ ? Text(L"Stop waiting", L"Остановить ожидание") :
                                        Text(L"Wait for release", L"Ждать освобождения"));
         std::wstring metrics;
-        if (probeBusy_) metrics = Text(L"DELETE-access check…", L"Проверка DELETE-доступа…");
+        if (d3Busy_) metrics = Text(L"Checking close prerequisites…", L"Проверка условий завершения…");
+        else if (probeBusy_) metrics = Text(L"DELETE-access check…", L"Проверка DELETE-доступа…");
         else if (busy_) metrics = result_.hits.empty() ?
             Text(L"Scanning…", L"Проверка…") :
             Text(L"Previous result · scanning…", L"Прежний результат · проверка…");
@@ -603,6 +611,11 @@ class App {
                        DeleteProbeDescription(deleteProbe_, english_),
                        deleteProbe_.status == DeleteProbeStatus::Opened ? Tone::Neutral : Tone::Caution);
             break;
+        case StatusKind::ReviewingClose:
+            ShowStatus(Text(L"Checking close prerequisites…", L"Проверка условий завершения…"),
+                       Text(L"Read-only identity review. No process will be closed.",
+                            L"Проверка идентичности без изменений. Процессы не завершаются."), Tone::Active);
+            break;
         case StatusKind::Probing:
             ShowStatus(Text(L"Checking DELETE access…", L"Проверка DELETE-доступа…"),
                        Text(L"Explicit open only; no deletion or rename.", L"Только открытие; без удаления и переименования."), Tone::Active);
@@ -798,9 +811,75 @@ class App {
         deleteProbe_ = probe.observation;
         ShowDeleteProbe();
     }
+    void FinishD3Review(const PendingD3Review& review) {
+        KillTimer(window_, kCompletionTimer);
+        if (thread_.joinable()) thread_.join();
+        busy_ = d3Busy_ = false;
+        if (pending_) {
+            pending_ = false;
+            Start();
+            return;
+        }
+        statusKind_ = d3PreviousStatus_;
+        RenderStatus();
+        UpdateButtons();
+        const int row = ListView_GetNextItem(list_, -1, LVNI_SELECTED);
+        const auto index = ProcessIndex(row);
+        if (!index || !IsWindowVisible(window_) ||
+            D3SelectionFor(result_, *index, generation_, GetCurrentProcessId()) != review.selection) return;
+        std::wstring detail = ProcessDetails(result_.hits[*index], english_);
+        detail += L"\r\n\r\n" + D3ReviewDescription(review.observation, english_);
+        settingsOpen_ = true;
+        ShowReadOnlyTextDialog(window_, english_, preferences_.theme,
+            Text(L"LockPeek - Review application close", L"LockPeek - Проверка завершения приложения"), detail);
+        settingsOpen_ = false;
+    }
+    void StartD3Review(int row) {
+        const auto index = ProcessIndex(row);
+        if (!index || !Ordinary() || !RevealPathEligible(selected_) ||
+            !D3SelectionFor(result_, *index, generation_, GetCurrentProcessId())) return;
+        if (thread_.joinable()) thread_.join();
+        InterlockedExchange(&stop_, 0);
+        const auto selection = *D3SelectionFor(result_, *index, ++generation_, GetCurrentProcessId());
+        busy_ = d3Busy_ = true;
+        d3PreviousStatus_ = statusKind_;
+        statusKind_ = StatusKind::ReviewingClose;
+        RenderStatus();
+        UpdateButtons();
+        const DWORD timerError = ArmTimer(kCompletionTimer, 200);
+        if (timerError) {
+            FinishD3Review({selection, {D3ReviewStatus::Unavailable, timerError}});
+            return;
+        }
+        const HWND destination = window_;
+        try {
+            thread_ = std::thread([this, destination, path = selected_, selection]() {
+                D3ReviewResult observation{};
+                try { observation = RunIsolatedD3Review(path, selection, &stop_); }
+                catch (const std::bad_alloc&) { observation.error = ERROR_NOT_ENOUGH_MEMORY; }
+                catch (...) {}
+                {
+                    std::lock_guard<std::mutex> lock(resultMutex_);
+                    pendingD3Review_.Publish(selection.generation, PendingD3Review{selection, observation});
+                }
+                PostMessageW(destination, kResultMessage, static_cast<WPARAM>(selection.generation), 0);
+            });
+        } catch (...) {
+            FinishD3Review({selection, {D3ReviewStatus::Unavailable, ERROR_GEN_FAILURE}});
+        }
+    }
     void DrainCompletion() {
         if (!busy_) return;
         uint32_t error = 0;
+        if (d3Busy_) {
+            PendingD3Review incoming{};
+            {
+                std::lock_guard<std::mutex> lock(resultMutex_);
+                if (!pendingD3Review_.Take(generation_, false, incoming, error)) return;
+            }
+            FinishD3Review(incoming);
+            return;
+        }
         if (probeBusy_) {
             PendingDeleteProbe incoming{};
             {
@@ -846,7 +925,7 @@ class App {
         if (GetOpenFileNameW(&ofn)) Select(name.c_str());
     }
     void ToggleWait() {
-        if (probeBusy_) return;
+        if (probeBusy_ || d3Busy_) return;
         if (waiting_) {
             waiting_ = false;
             KillTimer(window_, kWaitTimer);
@@ -1101,6 +1180,10 @@ class App {
         AppendMenuW(menu, MF_STRING | (Ordinary() && RecordedImageAvailable(result_.hits[*index]) &&
             RevealPathEligible(result_.hits[*index].image) ? MF_ENABLED : MF_GRAYED),
             kProcessReveal, Text(L"Open recorded location in Explorer", L"Открыть расположение в Проводнике"));
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (Ordinary() && RevealPathEligible(selected_) &&
+            D3SelectionFor(result_, *index, generation_, GetCurrentProcessId()) ? MF_ENABLED : MF_GRAYED),
+            kD3Review, Text(L"Review application close…", L"Проверить условия завершения…"));
         SetMenuDefaultItem(menu, kProcessDetails, FALSE);
         settingsOpen_ = true;
         const UINT action = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
@@ -1111,6 +1194,7 @@ class App {
         if (action == kProcessDetails) ShowProcessDetails(row);
         else if (action == kProcessCopyPath) CopyProcessPath(row);
         else if (action == kProcessReveal) RevealProcessLocation(row);
+        else if (action == kD3Review) StartD3Review(row);
     }
     void Elevate() {
         if (busy_ || !Ordinary() || RequireOrdinaryToken() != ERROR_SUCCESS) return;

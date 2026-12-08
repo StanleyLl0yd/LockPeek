@@ -257,6 +257,32 @@ void UnitTests() {
             Check(DiagnosticIncomplete(diagnostic) && !DiagnosticReasons(diagnostic, true).empty() &&
                 !DiagnosticReasons(diagnostic, false).empty(), "every diagnostic uncertainty indicator is reported");
         }
+        ScanResult d3{};
+        d3.targetIdentityAvailable = true;
+        d3.targetVolume = 1;
+        d3.targetFileId[0] = 2;
+        d3.partial = true;
+        d3.hits.push_back({42, 123, Match::FileId, L"C:\\test\\application.exe", {}});
+        const auto selection = D3SelectionFor(d3, 0, 7, 99);
+        Check(selection && selection->process.pid == 42 && selection->generation == 7,
+              "D3 partial report permits read-only review of one selected File ID hit, not action");
+        Check(!D3SelectionFor(d3, 0, 7, 42) && !D3SelectionFor(d3, 1, 7, 99),
+              "D3 refuses self and invalid selection");
+        Check(D3SelectionFor(d3, 0, 8, 99) != selection, "D3 selection is generation bound");
+        d3.hits.push_back(d3.hits.front());
+        Check(!D3SelectionFor(d3, 0, 7, 99), "D3 refuses ambiguous duplicate PID");
+        d3.hits.pop_back();
+        d3.hits[0].service = L"service";
+        Check(!D3SelectionFor(d3, 0, 7, 99), "D3 refuses reported service");
+        d3.hits[0].service.clear();
+        d3.hits[0].match = Match::Path;
+        Check(!D3SelectionFor(d3, 0, 7, 99), "D3 refuses path-only match");
+        d3.hits[0].match = Match::FileId;
+        d3.canceled = true;
+        Check(!D3SelectionFor(d3, 0, 7, 99), "D3 refuses canceled report");
+        Check(D3ReviewDescription({D3ReviewStatus::IdentityOnly, ERROR_SUCCESS}, true).find(
+                  L"Force termination is unavailable") != std::wstring::npos,
+              "D3 identity observation does not present action permission");
         Hit hit{42, 0, Match::Path, L"C:\\test\\program.exe", L"Test service"};
         Check(!RecordedImageAvailable(hit) &&
             ProcessDetails(hit, true).find(hit.image) == std::wstring::npos &&
@@ -1064,6 +1090,32 @@ void IntegrationTests() {
                   "verified SeDebugPrivilege uses elevated parallel scan");
             Check(single.targetIdentityAvailable, "test target identity captured across IPC");
             failures += M4COwnedHolderEvidenceTests(path, a.p, a.pid, single);
+            std::optional<lockpeek::D3Selection> reviewSelection;
+            for (size_t i = 0; i < single.hits.size(); ++i)
+                if (single.hits[i].pid == a.pid)
+                    reviewSelection = lockpeek::D3SelectionFor(single, i, 1, GetCurrentProcessId());
+            Check(reviewSelection.has_value(), "D3 capture actual owned holder selection");
+            if (reviewSelection) {
+                volatile LONG stopped = 1;
+                Check(lockpeek::RunIsolatedD3Review(path, *reviewSelection, &stopped).status ==
+                      lockpeek::D3ReviewStatus::Canceled, "D3 pre-canceled review does not launch worker");
+                const auto review = lockpeek::RunIsolatedD3Review(path, *reviewSelection, nullptr);
+                std::printf("D3 owned review status=%u error=%lu\n", static_cast<unsigned>(review.status), review.error);
+                Check(review.status == lockpeek::D3ReviewStatus::IdentityOnly ||
+                      review.status == lockpeek::D3ReviewStatus::ContextUnsupported,
+                      "D3 owned review observes identity or explicitly refuses unsupported context");
+                Check(WaitForSingleObject(a.p, 0) == WAIT_TIMEOUT, "D3 review leaves owned holder alive");
+                if (review.status == lockpeek::D3ReviewStatus::IdentityOnly) {
+                    auto stale = *reviewSelection;
+                    ++stale.process.creation;
+                    Check(lockpeek::RunIsolatedD3Review(path, stale, nullptr).status ==
+                          lockpeek::D3ReviewStatus::ProcessChanged, "D3 refuses stale process creation identity");
+                    stale = *reviewSelection;
+                    ++stale.file.volume;
+                    Check(lockpeek::RunIsolatedD3Review(path, stale, nullptr).status ==
+                          lockpeek::D3ReviewStatus::FileChanged, "D3 refuses changed file identity");
+                }
+            }
             const auto probe = lockpeek::RunIsolatedDeleteProbe(path, {single.targetVolume, single.targetFileId}, nullptr);
             Check(probe.status == lockpeek::DeleteProbeStatus::SharingViolation &&
                   probe.error == ERROR_SHARING_VIOLATION, "explicit DELETE access observes non-sharing holder");
@@ -2211,6 +2263,8 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("GUI LAYOUT SMOKE FAILURES: %d\n", failures);
         return failures ? 9 : 0;
     }
+    if (argc == 5 && std::wstring_view(argv[1]) == L"--d3-review-worker")
+        return lockpeek::RunD3ReviewWorker(argv[2], argv[3], argv[4]);
     if (argc == 3 && std::wstring_view(argv[1]) == L"--service-worker") {
         wchar_t fault[32]{};
         const DWORD length = GetEnvironmentVariableW(L"LOCKPEEK_TEST_SERVICE_FAULT", fault,
