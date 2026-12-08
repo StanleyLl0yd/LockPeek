@@ -825,7 +825,8 @@ class App {
         UpdateButtons();
         const int row = ListView_GetNextItem(list_, -1, LVNI_SELECTED);
         const auto index = ProcessIndex(row);
-        if (!index || !IsWindowVisible(window_) ||
+        if (!index || !IsWindowVisible(window_) || !IsWindowEnabled(window_) ||
+            InterlockedCompareExchange(&stop_, 0, 0) ||
             D3SelectionFor(result_, *index, generation_, GetCurrentProcessId()) != review.selection) return;
         std::wstring detail = ProcessDetails(result_.hits[*index], english_);
         detail += L"\r\n\r\n" + D3ReviewDescription(review.observation, english_);
@@ -836,11 +837,13 @@ class App {
     }
     void StartD3Review(int row) {
         const auto index = ProcessIndex(row);
-        if (!index || !Ordinary() || !RevealPathEligible(selected_) ||
-            !D3SelectionFor(result_, *index, generation_, GetCurrentProcessId())) return;
+        if (!index || !Ordinary() || !RevealPathEligible(selected_)) return;
+        const auto captured = D3SelectionFor(result_, *index, generation_, GetCurrentProcessId());
+        if (!captured || generation_ == UINT64_MAX) return;
         if (thread_.joinable()) thread_.join();
         InterlockedExchange(&stop_, 0);
-        const auto selection = *D3SelectionFor(result_, *index, ++generation_, GetCurrentProcessId());
+        auto selection = *captured;
+        selection.generation = ++generation_;
         busy_ = d3Busy_ = true;
         d3PreviousStatus_ = statusKind_;
         statusKind_ = StatusKind::ReviewingClose;
@@ -1282,6 +1285,7 @@ class App {
     }
     void HideMainWindow() {
         PersistPlacement();
+        if (d3Busy_) InterlockedExchange(&stop_, 1);
         // Stop repeated monitoring. Let an explicitly requested scan finish,
         // including a pending selection change, so its result cannot be
         // attributed to the wrong file when the resident is reopened.
@@ -1530,6 +1534,24 @@ class App {
               "only B evidence reaches waiting state and result list");
         if (waiting_) ToggleWait();
         if (busy_) return;
+        // Deliver an old read-only review through the actual completion path while
+        // a different file supersedes it. No native target is opened in this fixture.
+        const auto reviewGeneration = ++generation_;
+        d3PreviousStatus_ = statusKind_;
+        statusKind_ = StatusKind::ReviewingClose;
+        d3Busy_ = busy_ = true;
+        pendingD3Review_.Publish(reviewGeneration, PendingD3Review{
+            {{GetCurrentProcessId(), 1}, {result_.targetVolume, result_.targetFileId}, reviewGeneration},
+            {D3ReviewStatus::IdentityOnly, ERROR_SUCCESS}});
+        Select(L"fixture:A");
+        SendMessageW(window_, kResultMessage, static_cast<WPARAM>(reviewGeneration), 0);
+        check(!d3Busy_ && busy_ && !pending_ && generation_ != reviewGeneration &&
+              !result_.targetIdentityAvailable, "superseded D3 completion starts the new scan without showing old evidence");
+        if (thread_.joinable()) thread_.join();
+        if (!PumpRegressionCompletion()) { check(false, "new selection completes after D3 review"); return; }
+        Select(L"fixture:B");
+        if (thread_.joinable()) thread_.join();
+        if (!PumpRegressionCompletion()) { check(false, "restore B fixture after D3 supersession"); return; }
         const auto previousAppearance = LoadPreferences();
         const auto previousGeneration = generation_;
         regressionModalDeadline_ = GetTickCount64() + 5000;

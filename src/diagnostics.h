@@ -151,12 +151,19 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
         detail = text(L"Required identity evidence is unavailable.", L"Необходимые сведения об идентичности недоступны."); break;
     }
     if (review.error) detail += text(L" (Win32: ", L" (Win32: ") + std::to_wstring(review.error) + L")";
-    detail += text(L"\r\n\r\nSave your work and close a recognized ordinary application normally first. "
-                   L"Forced termination can lose data, corrupt files or destabilize an application. "
+    if (review.status == D3ReviewStatus::Excluded || review.status == D3ReviewStatus::ContextUnsupported)
+        detail += text(L"\r\n\r\nLeave this process running.", L"\r\n\r\nОставьте этот процесс запущенным.");
+    else if (review.status == D3ReviewStatus::IdentityOnly)
+        detail += text(L"\r\n\r\nIf you recognize an ordinary application you are using, save your work and close it normally first. "
+                       L"If unsure, leave it running.",
+                       L"\r\n\r\nЕсли вы узнали обычное приложение, с которым работаете, сохраните данные и штатно закройте его. "
+                       L"Если не уверены, оставьте его запущенным.");
+    else
+        detail += text(L"\r\n\r\nScan the file again before considering any action.", L"\r\n\r\nПовторите проверку файла перед любыми действиями.");
+    detail += text(L"\r\nForced termination can lose data, corrupt files or destabilize an application. "
                    L"Application-role eligibility and current holder evidence are not established by this review. "
                    L"No process was closed. Force termination is unavailable.",
-                   L"\r\n\r\nСначала сохраните данные и штатно закройте знакомое обычное приложение. "
-                   L"Принудительное завершение может привести к потере данных, повреждению файлов или сбою приложения. "
+                   L"\r\nПринудительное завершение может привести к потере данных, повреждению файлов или сбою приложения. "
                    L"Эта проверка не устанавливает допустимость роли приложения или текущую связь с дескриптором. "
                    L"Ни один процесс не завершён. Принудительное завершение недоступно.");
     return detail;
