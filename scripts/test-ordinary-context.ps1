@@ -33,12 +33,19 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot restrict fixture directory ACL' }
     $exe = Join-Path $root 'LockPeekTests.exe'
     Copy-Item -LiteralPath $Runner -Destination $exe
+    # Start-Process with alternate credentials can inherit the elevated
+    # runner's inaccessible TEMP/TMP, even when LoadUserProfile is used.
+    # The disposable user gets Modify only on its own fixture subdirectory.
+    $temp = Join-Path $root 'temp'
+    New-Item -ItemType Directory -Path $temp | Out-Null
+    & icacls.exe $temp /grant:r "*${sid}:(OI)(CI)M" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot grant owned fixture temp access' }
     $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
     # Start-Process uses a separate interactive logon, no elevated or debug
     # fallback. The native tests themselves must observe the required token.
     $stdout = Join-Path $root 'stdout.txt'
     $stderr = Join-Path $root 'stderr.txt'
-    $process = Start-Process -FilePath $exe -ArgumentList '--m4c-c1' -WorkingDirectory $root -Credential $credential -LoadUserProfile -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    $process = Start-Process -FilePath $exe -ArgumentList '--m4c-c1' -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
     if (!$process.WaitForExit(360000)) {
         $process.Kill()
         [void]$process.WaitForExit(5000)
