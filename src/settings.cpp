@@ -5,6 +5,7 @@
 #include "integration_lock.h"
 #include "scanner.h"
 #include "batch_ui.h"
+#include "folder_diagnostics.h"
 #include "diagnostics.h"
 #include <mutex>
 #include <thread>
@@ -540,6 +541,7 @@ std::wstring SafeBatchText(std::wstring_view value) {
 }
 struct BatchState {
     std::span<const std::wstring> paths;
+    const std::wstring folder;
     bool english;
     Theme theme;
     DialogPalette palette;
@@ -548,10 +550,12 @@ struct BatchState {
     std::mutex mutex;
     std::wstring report;
     ULONGLONG started = 0;
-    size_t completed = 0, revision = 0, shown = static_cast<size_t>(-1);
+    size_t completed = 0, total = 0, revision = 0, shown = static_cast<size_t>(-1);
     bool done = false, failed = false, allComplete = true, stopping = false;
-    BatchState(std::span<const std::wstring> input, Preferences p)
-        : paths(input), english(PreferencesEnglish(p)), theme(p.theme) {}
+    BatchState(std::span<const std::wstring> input, const std::wstring& directory, Preferences p)
+        : paths(input), folder(directory), english(PreferencesEnglish(p)), theme(p.theme),
+          total(input.size()), enumerating(!directory.empty()) {}
+    bool enumerating = false;
     ~BatchState() {
         InterlockedExchange(&cancel, 1);
         if (worker.joinable()) worker.join();
@@ -568,15 +572,56 @@ struct BatchState {
     }
     void Run() noexcept {
         try {
+            FolderResult enumeration{};
+            std::vector<std::wstring> children;
+            auto active = paths;
+            if (!folder.empty()) {
+                CheckBudget();
+                enumeration = RunIsolatedFolder(folder, &cancel);
+                CheckBudget();
+                if (Canceled()) enumeration.canceled = true;
+                if (enumeration.canceled && InterlockedCompareExchange(&budgetExpired, 0, 0))
+                    enumeration.timeout = true;
+                const auto& wire = enumeration.wire;
+                const bool usable = !wire.error && !enumeration.canceled && !enumeration.timeout;
+                const bool complete = usable && !wire.flags && !wire.skipped;
+                std::wstring summary = Text(L"\r\nFolder: ", L"\r\nПапка: ") + SafeBatchText(folder) + L"\r\n";
+                summary += Text(L"Direct files: ", L"Файлов в папке: ") + std::to_wstring(usable ? wire.count : 0u) +
+                    Text(L"\r\nSubdirectories excluded: ", L"\r\nИсключено подпапок: ") + std::to_wstring(wire.subdirectories) +
+                    Text(L"\r\nUnsupported entries skipped: ", L"\r\nПропущено неподдерживаемых записей: ") + std::to_wstring(wire.skipped) +
+                    Text(L"\r\nEntries visited: ", L"\r\nПросмотрено записей: ") + std::to_wstring(wire.visited) + L"\r\n";
+                summary += Text(L"Direct files only; directory handles and subdirectories are outside this scope.\r\n",
+                                L"Только файлы непосредственно в папке; дескрипторы каталога и подпапки не проверяются.\r\n");
+                if (!complete) summary += Text(L"Enumeration incomplete.\r\n", L"Перечисление неполное.\r\n");
+                if (wire.flags) summary += Text(L"Enumeration limit reached.\r\n", L"Достигнут лимит перечисления.\r\n");
+                if (enumeration.timeout) summary += Text(L"Enumeration timed out.\r\n", L"Лимит времени перечисления.\r\n");
+                else if (enumeration.canceled) summary += Text(L"Enumeration canceled.\r\n", L"Перечисление отменено.\r\n");
+                if (wire.error) summary += L"Win32 " + std::to_wstring(wire.error) + L"\r\n";
+                if (usable) {
+                    children.reserve(wire.count);
+                    for (size_t i = 0; i < wire.count; ++i)
+                        children.push_back(folder + L"\\" + wire.entries[i].name);
+                }
+                active = std::span<const std::wstring>(children);
+                {
+                    std::lock_guard lock(mutex);
+                    report += summary;
+                    total = active.size();
+                    enumerating = false;
+                    allComplete = complete;
+                    ++revision;
+                }
+            }
             std::vector<TargetIdentity> seen;
-            for (size_t i = 0; i < paths.size(); ++i) {
+            for (size_t i = 0; i < active.size(); ++i) {
                 CheckBudget();
                 ScanResult result{};
-                if (!Canceled()) result = RunIsolatedScan(paths[i], &cancel);
+                if (!Canceled()) result = RunIsolatedScan(active[i], &cancel);
                 CheckBudget();
                 if (Canceled()) { result.canceled = true; result.partial = true; }
                 if (result.canceled && InterlockedCompareExchange(&budgetExpired, 0, 0)) result.timeout = true;
-                std::wstring line = L"\r\n" + std::to_wstring(i + 1) + L". " + SafeBatchText(paths[i]) + L"\r\n";
+                if (!folder.empty()) ReconcileFolderObservation(result, enumeration.wire, i);
+                std::wstring line = L"\r\n" + std::to_wstring(i + 1) + L". " + SafeBatchText(active[i]) + L"\r\n";
                 const bool complete = DiagnosticComplete(result);
                 if (result.timeout) line += Text(L"Timed out; result incomplete.", L"Лимит времени; результат неполный.");
                 else if (result.canceled) line += Text(L"Canceled; result incomplete.", L"Отменено; результат неполный.");
@@ -631,12 +676,16 @@ INT_PTR CALLBACK BatchDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) 
     if (message == WM_INITDIALOG) {
         auto& state = *reinterpret_cast<BatchState*>(l);
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(&state));
-        SetWindowTextW(dialog, state.Text(L"LockPeek - Multi-file diagnostics", L"LockPeek - Диагностика нескольких файлов"));
+        SetWindowTextW(dialog, state.folder.empty() ?
+            state.Text(L"LockPeek - Multi-file diagnostics", L"LockPeek - Диагностика нескольких файлов") :
+            state.Text(L"LockPeek - Folder diagnostics", L"LockPeek - Диагностика папки"));
         SetDlgItemTextW(dialog, IDOK, state.Text(L"Cancel", L"Отмена"));
         InstallDarkControl(dialog, IDOK, state.palette);
         state.palette.Refresh(dialog, state.theme);
         SendDlgItemMessageW(dialog, kBatchText, EM_SETLIMITTEXT, 2000000, 0);
-        SetDlgItemTextW(dialog, kBatchText, state.Text(L"Scanning selected files…", L"Проверка выбранных файлов…"));
+        SetDlgItemTextW(dialog, kBatchText, state.folder.empty() ?
+            state.Text(L"Scanning selected files…", L"Проверка выбранных файлов…") :
+            state.Text(L"Enumerating folder…", L"Перечисление файлов папки…"));
         if (!SetTimer(dialog, kBatchTimer, 200, nullptr)) { EndDialog(dialog, 5); return TRUE; }
         try {
             state.started = GetTickCount64();
@@ -663,9 +712,12 @@ INT_PTR CALLBACK BatchDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) 
                 if (state->shown == state->revision) return TRUE;
                 state->shown = state->revision;
                 done = state->done; failed = state->failed;
-                report = done ? state->Text(L"Finished: ", L"Завершено: ") :
-                    state->Text(L"Processed: ", L"Обработано: ");
-                report += std::to_wstring(state->completed) + L" / " + std::to_wstring(state->paths.size());
+                if (state->enumerating && !done) report = state->Text(L"Enumerating folder…", L"Перечисление файлов папки…");
+                else {
+                    report = done ? state->Text(L"Finished: ", L"Завершено: ") :
+                        state->Text(L"Processed: ", L"Обработано: ");
+                    report += std::to_wstring(state->completed) + L" / " + std::to_wstring(state->total);
+                }
                 if (done && !state->allComplete) report += state->Text(L" · Incomplete evidence", L" · Неполные данные");
                 report += state->Text(L"\r\nRead-only observations. Open handles do not prove a deletion lock; no matches do not guarantee release.\r\n",
                                       L"\r\nНаблюдения без изменений. Дескрипторы не доказывают блокировку удаления; отсутствие совпадений не гарантирует освобождение.\r\n");
@@ -710,17 +762,27 @@ INT_PTR CALLBACK BatchDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) 
 }
 } // namespace
 
-int RunBatchDialog(std::span<const std::wstring> paths) {
-    if (paths.size() < 2 || !ValidDiagnosticPaths(paths)) return 2;
+namespace {
+int RunDiagnosticDialog(std::span<const std::wstring> paths, const std::wstring& folder) {
+    if (folder.empty() ? (paths.size() < 2 || !ValidDiagnosticPaths(paths)) :
+        (!paths.empty() || !RevealPathEligible(folder))) return 2;
     if (RequireOrdinaryToken() != ERROR_SUCCESS) return 3;
     try {
         INITCOMMONCONTROLSEX cc{sizeof(cc), ICC_STANDARD_CLASSES};
         InitCommonControlsEx(&cc);
-        BatchState state(paths, LoadPreferences());
+        BatchState state(paths, folder, LoadPreferences());
         const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(kBatchDialog),
             nullptr, BatchDialogProc, reinterpret_cast<LPARAM>(&state));
         return result == -1 ? 5 : static_cast<int>(result);
     } catch (...) { return 5; }
+}
+} // namespace
+
+int RunBatchDialog(std::span<const std::wstring> paths) {
+    return RunDiagnosticDialog(paths, {});
+}
+int RunFolderDialog(const std::wstring& folder) {
+    return RunDiagnosticDialog({}, folder);
 }
 
 void ShowAboutDialog(HWND owner, bool english, Theme theme) {
@@ -728,7 +790,7 @@ void ShowAboutDialog(HWND owner, bool english, Theme theme) {
         L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
         L"Windows 10/11 x64 · Native Win32 / C++23\r\n"
         L"Portable, unsigned EXE; system DLLs only.\r\n\r\n"
-        L"Choose or drop files. Multi-file selection opens a separate read-only report. For one file, scan again or explicitly start waiting. "
+        L"Choose or drop files, or choose a folder. Multi-file and folder diagnostics open a separate read-only report. For one file, scan again or explicitly start waiting. "
         L"Matching handles do not prove a deletion lock. Incomplete results may miss holders; "
         L"wait notifications never prove deletion is safe.\r\n\r\n"
         L"Before moving or deleting the EXE, use ordinary Settings to disable Windows startup "
@@ -743,7 +805,7 @@ void ShowAboutDialog(HWND owner, bool english, Theme theme) {
         L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
         L"Windows 10/11 x64 · Win32 / C++23\r\n"
         L"Портативный EXE без подписи; только системные DLL.\r\n\r\n"
-        L"Выберите или перетащите файлы. Для нескольких файлов откроется отдельный отчёт без действий. Для одного файла повторите проверку или явно запустите ожидание. "
+        L"Выберите или перетащите файлы либо выберите папку. Для нескольких файлов и папки откроется отдельный отчёт без действий. Для одного файла повторите проверку или явно запустите ожидание. "
         L"Найденные дескрипторы не доказывают блокировку удаления. Неполная проверка может пропустить "
         L"процессы; уведомление не гарантирует безопасное удаление.\r\n\r\n"
         L"Перед переносом или удалением EXE в обычных настройках отключите автозапуск Windows "

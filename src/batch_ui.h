@@ -29,4 +29,5 @@ inline std::vector<std::wstring> DecodeFileSelection(std::span<const wchar_t> bu
     return paths;
 }
 int RunBatchDialog(std::span<const std::wstring> paths);
+int RunFolderDialog(const std::wstring& folder);
 }

@@ -15,6 +15,7 @@
 #include <commdlg.h>
 #include <cderr.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -40,7 +41,7 @@ constexpr UINT kResultMessage = WM_APP + 7;
 constexpr UINT kTrayMessage = WM_APP + 8;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kTrayOpen = 201, kTrayChoose = 202, kTrayRegister = 203,
-               kTrayUnregister = 204, kTrayExit = 205, kTraySettings = 206, kTrayAbout = 207;
+               kTrayUnregister = 204, kTrayExit = 205, kTraySettings = 206, kTrayAbout = 207, kTrayFolder = 208;
 constexpr wchar_t kTrayMutex[] = L"Local\\StanleyLl0yd.LockPeek.Tray.1";
 constexpr UINT_PTR kWaitTimer = 1;
 constexpr UINT_PTR kCopyFeedbackTimer = 2;
@@ -58,6 +59,7 @@ constexpr int kFileField = 109;
 constexpr int kModeLabel = 110;
 constexpr int kSettingsButton = 111;
 constexpr int kDeleteProbeButton = 112;
+constexpr int kFolderPick = 113;
 constexpr UINT_PTR kUiSubclass = 1;
 constexpr DWORD kDwmImmersiveDarkMode = 20;
 constexpr int kAppIcon = 201;
@@ -92,7 +94,7 @@ class App {
     COLORREF disabledInk_ = RGB(112, 124, 137), accentInk_ = RGB(255, 255, 255);
     COLORREF accentHover_ = RGB(24, 78, 142), accentPressed_ = RGB(20, 67, 123);
     HWND choose_ = nullptr, retry_ = nullptr, wait_ = nullptr, copy_ = nullptr, elevate_ = nullptr, settings_ = nullptr;
-    HWND deleteProbeButton_ = nullptr;
+    HWND deleteProbeButton_ = nullptr, folderPick_ = nullptr;
     Preferences preferences_{};
     std::optional<WindowPlacement> normalPlacement_;
     bool placementDirty_ = false, restoringPlacement_ = false;
@@ -306,7 +308,7 @@ class App {
         headingFont_ = nextHeading;
         emphasisFont_ = nextEmphasis;
         for (HWND c : {file_, list_, hint_, fileLabel_, statusDetails_, choose_,
-                       retry_, wait_, copy_, elevate_, metrics_, settings_, deleteProbeButton_})
+                       retry_, wait_, copy_, elevate_, metrics_, settings_, deleteProbeButton_, folderPick_})
             SetFont(c);
         SetFont(title_, headingFont_);
         SetFont(section_, emphasisFont_);
@@ -354,11 +356,14 @@ class App {
         MoveWindow(hint_, gap, u(compact ? 39 : 47), inner, u(20), TRUE);
         MoveWindow(fileLabel_, gap, u(78 - shift), inner, u(18), TRUE);
         const int buttonChoose = u(140);
-        fileArea_ = RECT{gap, u(98 - shift), width - gap - buttonChoose - u(8), u(130 - shift)};
+        const int buttonFolder = Ordinary() ? u(122) : 0;
+        const int folderSpace = Ordinary() ? buttonFolder + u(8) : 0;
+        fileArea_ = RECT{gap, u(98 - shift), width - gap - folderSpace - buttonChoose - u(8), u(130 - shift)};
         const int editInset = u(7);
         MoveWindow(file_, fileArea_.left + editInset, fileArea_.top + u(6),
                    fileArea_.right - fileArea_.left - editInset * 2, u(20), TRUE);
-        MoveWindow(choose_, width - gap - buttonChoose, u(98 - shift), buttonChoose, u(32), TRUE);
+        MoveWindow(choose_, width - gap - folderSpace - buttonChoose, u(98 - shift), buttonChoose, u(32), TRUE);
+        if (Ordinary()) MoveWindow(folderPick_, width - gap - buttonFolder, u(98 - shift), buttonFolder, u(32), TRUE);
         SendMessageW(file_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                      MAKELPARAM(u(3), u(3)));
         const int metricWidth = u(240);
@@ -413,6 +418,7 @@ class App {
     }
     void UpdateButtons() {
         EnableWindow(choose_, !d3Executing_);
+        EnableWindow(folderPick_, Ordinary() && !d3Busy_ && !d3Executing_ && !d3Confirming_);
         EnableWindow(list_, !d3Executing_);
         EnableWindow(settings_, !d3Executing_);
         EnableWindow(retry_, !selected_.empty() && !busy_);
@@ -437,7 +443,7 @@ class App {
                 metrics += L" · " + std::to_wstring(result_.elapsedMs) + Text(L" ms", L" мс");
         }
         SetWindowTextW(metrics_, metrics.c_str());
-        for (HWND button : {choose_, retry_, wait_, copy_, elevate_, deleteProbeButton_}) InvalidateRect(button, nullptr, TRUE);
+        for (HWND button : {choose_, retry_, wait_, copy_, elevate_, deleteProbeButton_, folderPick_}) InvalidateRect(button, nullptr, TRUE);
         InvalidateRect(list_, nullptr, TRUE);
     }
     bool Ordinary() const noexcept { return tokenMode_ == TokenMode::Ordinary; }
@@ -1030,6 +1036,31 @@ class App {
             L"LockPeek", MB_OK | MB_ICONWARNING);
         settingsOpen_ = false;
     }
+    bool LaunchDiagnosticWindow(const std::wstring& arguments) {
+        if (!Ordinary() || RequireOrdinaryToken() != ERROR_SUCCESS ||
+            d3Executing_ || d3Confirming_ || settingsOpen_) return false;
+        // Separate nonresident diagnostic window; no single-file action
+        // state, credentials or inheritable handles cross this boundary.
+        std::wstring exe(32768, L'\0');
+        const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+        if (!length || length >= exe.size()) return false;
+        exe.resize(length);
+        std::wstring command = QuoteArgument(exe) + arguments;
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+                            nullptr, nullptr, &si, &pi)) return false;
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    }
+    void DiagnosticWindowError() {
+        settingsOpen_ = true;
+        MessageBoxW(window_, Text(L"Could not open the diagnostic window.", L"Не удалось открыть окно диагностики."),
+                    L"LockPeek", MB_OK | MB_ICONERROR);
+        settingsOpen_ = false;
+    }
     void OpenSelectedPaths(const std::vector<std::wstring>& paths) {
         if (d3Executing_ || d3Confirming_ || settingsOpen_) return;
         if (paths.size() == 1) { Select(paths.front()); return; }
@@ -1038,28 +1069,57 @@ class App {
             BatchSelectionError();
             return;
         }
-        // Separate nonresident diagnostic window; never transfer single-file
-        // action state, credentials or inheritable handles to the new process.
-        std::wstring exe(32768, L'\0');
-        const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-        if (!length || length >= exe.size()) { BatchSelectionError(); return; }
-        exe.resize(length);
-        std::wstring command = QuoteArgument(exe) + L" --files";
-        for (const auto& path : paths) command += L" " + QuoteArgument(path);
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
-                            nullptr, nullptr, &si, &pi)) {
+        std::wstring arguments = L" --files";
+        for (const auto& path : paths) arguments += L" " + QuoteArgument(path);
+        if (!LaunchDiagnosticWindow(arguments)) DiagnosticWindowError();
+    }
+    HRESULT PickFolder(std::wstring& path) {
+        const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if (FAILED(initialized)) return initialized;
+        struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
+        IFileOpenDialog* dialog = nullptr;
+        HRESULT hr = CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
+        if (FAILED(hr)) return hr;
+        struct DialogGuard { IFileOpenDialog* p; ~DialogGuard() { p->Release(); } } ownedDialog{dialog};
+        FILEOPENDIALOGOPTIONS options{};
+        hr = dialog->GetOptions(&options);
+        if (SUCCEEDED(hr)) hr = dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
+            FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT);
+        if (SUCCEEDED(hr)) hr = dialog->SetTitle(Text(L"Choose folder", L"Выбрать папку"));
+        if (SUCCEEDED(hr)) hr = dialog->Show(window_);
+        if (FAILED(hr)) return hr;
+        IShellItem* item = nullptr;
+        hr = dialog->GetResult(&item);
+        if (FAILED(hr)) return hr;
+        struct ItemGuard { IShellItem* p; ~ItemGuard() { p->Release(); } } ownedItem{item};
+        PWSTR raw = nullptr;
+        hr = item->GetDisplayName(SIGDN_FILESYSPATH, &raw);
+        struct PathGuard { PWSTR p; ~PathGuard() { CoTaskMemFree(p); } } ownedPath{raw};
+        if (SUCCEEDED(hr) && raw) path = raw;
+        return hr;
+    }
+    void ChooseFolder() {
+        if (!Ordinary() || RequireOrdinaryToken() != ERROR_SUCCESS ||
+            d3Busy_ || d3Confirming_ || d3Executing_ || settingsOpen_) return;
+        settingsOpen_ = true;
+        std::wstring path;
+        HRESULT hr = E_FAIL;
+        try { hr = PickFolder(path); }
+        catch (...) { hr = E_OUTOFMEMORY; }
+        settingsOpen_ = false;
+        if (!IsWindow(window_) || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
+        if (FAILED(hr)) { DiagnosticWindowError(); return; }
+        if (!RevealPathEligible(path)) {
             settingsOpen_ = true;
-            MessageBoxW(window_, Text(L"Could not open multi-file diagnostics.",
-                                      L"Не удалось открыть диагностику нескольких файлов."),
-                        L"LockPeek", MB_OK | MB_ICONERROR);
+            MessageBoxW(window_, Text(L"Choose a supported local folder (not a drive root).",
+                L"Выберите поддерживаемую локальную папку (не корень диска)."),
+                L"LockPeek", MB_OK | MB_ICONWARNING);
             settingsOpen_ = false;
             return;
         }
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+        try {
+            if (!LaunchDiagnosticWindow(L" --folder " + QuoteArgument(path))) DiagnosticWindowError();
+        } catch (...) { DiagnosticWindowError(); }
     }
     void Choose() {
         if (d3Executing_ || d3Confirming_ || settingsOpen_) return;
@@ -1467,6 +1527,7 @@ class App {
             SetWindowTextW(hint_, Text(L"Find processes that have a file open", L"Найдите процессы, открывшие выбранный файл"));
             SetWindowTextW(fileLabel_, Text(L"Selected file", L"Выбранный файл"));
             SetWindowTextW(choose_, (Ordinary() ? Text(L"Choose files", L"Выбрать файлы") : Text(L"Choose file", L"Выбрать файл")));
+            SetWindowTextW(folderPick_, Text(L"Choose folder", L"Выбрать папку"));
             SetWindowTextW(section_, Text(L"Detected processes", L"Обнаруженные процессы"));
             SetWindowTextW(retry_, Text(L"Scan again", L"Проверить снова"));
             KillTimer(window_, kCopyFeedbackTimer);
@@ -1529,6 +1590,8 @@ class App {
         if (!menu) return;
         AppendMenuW(menu, MF_STRING, kTrayOpen, Text(L"Open LockPeek", L"Открыть LockPeek"));
         AppendMenuW(menu, MF_STRING, kTrayChoose, (Ordinary() ? Text(L"Choose files…", L"Выбрать файлы…") : Text(L"Choose file…", L"Выбрать файл…")));
+        if (Ordinary()) AppendMenuW(menu, MF_STRING | (d3Busy_ ? MF_GRAYED : 0), kTrayFolder,
+            Text(L"Choose folder…", L"Выбрать папку…"));
         AppendMenuW(menu, MF_STRING, kTraySettings, Text(L"Settings…", L"Настройки…"));
         AppendMenuW(menu, MF_STRING, kTrayAbout, Text(L"About / help…", L"О программе / справка…"));
         SetMenuDefaultItem(menu, kTrayOpen, FALSE);
@@ -1551,6 +1614,7 @@ class App {
         switch (action) {
         case kTrayOpen: ShowMainWindow(); break;
         case kTrayChoose: ShowMainWindow(); Choose(); break;
+        case kTrayFolder: ShowMainWindow(); ChooseFolder(); break;
         case kTraySettings: OpenSettings(); break;
         case kTrayAbout: OpenAbout(); break;
         case kTrayRegister:
@@ -2052,7 +2116,7 @@ public:
     }
 private:
     bool IsActionButton(HWND h) const {
-        return h && (h == choose_ || h == retry_ || h == wait_ || h == copy_ || h == elevate_ || h == settings_ || h == deleteProbeButton_);
+        return h && (h == choose_ || h == retry_ || h == wait_ || h == copy_ || h == elevate_ || h == settings_ || h == deleteProbeButton_ || h == folderPick_);
     }
     void DrawMode(const DRAWITEMSTRUCT& draw) const {
         RECT rect = draw.rcItem;
@@ -2321,6 +2385,8 @@ private:
             fileLabel_ = Make(L"STATIC", Text(L"Selected file", L"Выбранный файл"), SS_LEFT);
             file_ = Make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY, kFileField);
             choose_ = Make(L"BUTTON", (Ordinary() ? Text(L"Choose files", L"Выбрать файлы") : Text(L"Choose file", L"Выбрать файл")), WS_TABSTOP | BS_OWNERDRAW, kChoose);
+            folderPick_ = Make(L"BUTTON", Text(L"Choose folder", L"Выбрать папку"), WS_TABSTOP | BS_OWNERDRAW, kFolderPick);
+            if (!Ordinary() && folderPick_) ShowWindow(folderPick_, SW_HIDE);
             section_ = Make(L"STATIC", Text(L"Detected processes", L"Обнаруженные процессы"), SS_LEFT);
             metrics_ = Make(L"STATIC", L"", SS_RIGHT | SS_NOPREFIX);
             list_ = Make(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, kProcessList);
@@ -2348,7 +2414,7 @@ private:
             elevate_ = Make(L"BUTTON", ElevatedMode() ? Text(L"Elevated", L"Повышенные права") :
                 Ordinary() ? Text(L"Run as admin", L"Повысить права") :
                 Text(L"Unavailable", L"Недоступно"), WS_TABSTOP | BS_OWNERDRAW, kElevate);
-            for (HWND child : {file_, list_, choose_, retry_, wait_, copy_, elevate_, settings_, deleteProbeButton_}) {
+            for (HWND child : {file_, list_, choose_, retry_, wait_, copy_, elevate_, settings_, deleteProbeButton_, folderPick_}) {
                 if (!child || !SetWindowSubclass(child, UiChildProc, kUiSubclass, reinterpret_cast<DWORD_PTR>(this))) return -1;
             }
             RebuildFont();
@@ -2525,6 +2591,7 @@ private:
             switch (LOWORD(w)) {
             case kSettingsButton: if (reinterpret_cast<HWND>(l) == settings_ && IsWindowEnabled(settings_)) OpenSettings(); break;
             case kChoose: if (reinterpret_cast<HWND>(l) == choose_ && IsWindowEnabled(choose_)) Choose(); break;
+            case kFolderPick: if (reinterpret_cast<HWND>(l) == folderPick_ && IsWindowEnabled(folderPick_)) ChooseFolder(); break;
             case kRetry: if (reinterpret_cast<HWND>(l) == retry_ && IsWindowEnabled(retry_)) Start(); break;
             case kDeleteProbeButton:
                 if (reinterpret_cast<HWND>(l) == deleteProbeButton_ && IsWindowEnabled(deleteProbeButton_)) StartDeleteProbe();

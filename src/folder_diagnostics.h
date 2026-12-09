@@ -33,4 +33,20 @@ struct FolderResult {
     bool timeout = false;
 };
 FolderResult RunIsolatedFolder(const std::wstring& folder, const volatile LONG* cancel);
+
+// Only attribute a child scan to its enumerated volume/File ID. Preserve an
+// existing error or cancellation, but never present holders of an unmatched
+// or unverifiable pathname as evidence about that directory entry.
+inline void ReconcileFolderObservation(ScanResult& result, const WireFolder& wire, size_t index) {
+    if (index < wire.count && result.targetIdentityAvailable &&
+        result.targetVolume == wire.volume && result.targetFileId == wire.entries[index].fileId)
+        return;
+    result.hits.clear();
+    result.targetIdentityAvailable = false;
+    result.targetVolume = 0;
+    result.targetFileId = {};
+    if (!result.win32Error && !result.ntstatus && !result.canceled && !result.timeout)
+        result.win32Error = ERROR_INVALID_DATA;
+    result.partial = true;
+}
 }

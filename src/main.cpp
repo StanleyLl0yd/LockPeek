@@ -34,6 +34,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         LocalFree(argv);
         return lockpeek::RunFolderWorker(folder);
     }
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"--folder") {
+        if (argc != 3 || !argv[2][0]) { LocalFree(argv); return 2; }
+        std::wstring folder;
+        try { folder = argv[2]; }
+        catch (...) { LocalFree(argv); return 5; }
+        LocalFree(argv);
+        return lockpeek::RunFolderDialog(folder);
+    }
     if (argc >= 2 && std::wstring_view(argv[1]) == L"--files") {
         if (argc < 4 || argc > static_cast<int>(lockpeek::kDiagnosticMaxFiles) + 2) {
             LocalFree(argv); return 2;

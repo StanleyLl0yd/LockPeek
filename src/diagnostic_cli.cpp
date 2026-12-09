@@ -219,19 +219,7 @@ int RunDiagnosticCli(std::span<const std::wstring> paths, const std::wstring& fo
             // be represented as a complete observation.
             if (Canceled()) { result.canceled = true; result.partial = true; }
             if (result.canceled && TimedOut()) result.timeout = true;
-            // Do not attribute a later scan of a replaced pathname to the
-            // enumerated child. A file ID is still only point-in-time evidence.
-            if (!folder.empty() && !result.canceled && !result.timeout &&
-                !result.win32Error && !result.ntstatus &&
-                (!DiagnosticIdentityKnown(result) || result.targetVolume != enumeration.wire.volume ||
-                 result.targetFileId != enumeration.wire.entries[index].fileId)) {
-                result.hits.clear();
-                result.targetIdentityAvailable = false;
-                result.targetVolume = 0;
-                result.targetFileId = {};
-                result.win32Error = ERROR_INVALID_DATA;
-                result.partial = true;
-            }
+            if (!folder.empty()) ReconcileFolderObservation(result, enumeration.wire, index);
             int duplicateOf = -1;
             if (DiagnosticIdentityKnown(result) && !result.win32Error && !result.ntstatus &&
                 !result.timeout && !result.canceled) {

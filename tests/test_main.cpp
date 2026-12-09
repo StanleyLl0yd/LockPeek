@@ -391,6 +391,19 @@ void FolderWireTests() {
     bad = valid;
     bad.flags = 1;
     Check(!ValidFolderWire(bad, folder), "folder worker rejects invented limit crossing");
+    ScanResult observed{};
+    observed.targetIdentityAvailable = true;
+    observed.targetVolume = valid.volume;
+    observed.targetFileId = valid.entries[0].fileId;
+    observed.hits.push_back({42, 1, Match::FileId, {}});
+    ReconcileFolderObservation(observed, valid, 0);
+    Check(observed.hits.size() == 1 && observed.targetIdentityAvailable && !observed.win32Error,
+          "folder identity reconciliation keeps matching evidence");
+    observed.targetFileId[0] = 8;
+    observed.timeout = true;
+    ReconcileFolderObservation(observed, valid, 0);
+    Check(observed.hits.empty() && !observed.targetIdentityAvailable && observed.timeout && observed.partial,
+          "folder identity reconciliation removes mismatched evidence even on timeout");
 }
 
 void BatchSelectionTests() {
@@ -1574,6 +1587,15 @@ bool LayoutAtCurrentSize(HWND window, const char* label) {
     Check(file.left >= client.left && file.right < choose.left && file.top >= choose.top &&
           file.bottom <= choose.bottom && mode.right <= client.right && mode.bottom < file.top,
           "GUI file field and mode badge fit above the results");
+    const HWND folderPick = GetDlgItem(window, 113);
+    Check(folderPick != nullptr, "GUI folder chooser control exists");
+    if (folderPick && IsWindowVisible(folderPick)) {
+        RECT folder{};
+        Check(ChildRect(window, 113, folder) && choose.right < folder.left &&
+            folder.right <= client.right && folder.top == choose.top && folder.bottom == choose.bottom &&
+            (GetWindowLongPtrW(folderPick, GWL_STYLE) & WS_TABSTOP) != 0,
+            "GUI folder chooser is keyboard accessible and fits beside file chooser");
+    }
     Check(scan.top == wait.top && wait.top == copy.top && copy.top == probe.top && probe.top == admin.top &&
           scan.right < wait.left && wait.right < copy.left && copy.right < probe.left && probe.right < admin.left,
           "GUI action buttons align and do not overlap");
@@ -2709,15 +2731,16 @@ bool ReadBatchReport(HWND window, std::wstring& text) {
     return true;
 }
 bool AwaitBatchReport(const Child& child, BatchWindowSearch& search, std::wstring& report, DWORD limit,
-                      bool requireFinished) {
+                      bool requireFinished, unsigned count = 2) {
     const auto started = GetTickCount64();
+    const auto suffix = std::to_wstring(count) + L" / " + std::to_wstring(count);
     while (GetTickCount64() - started < limit && WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT) {
         if (!search.window) EnumWindows(FindBatchWindow, reinterpret_cast<LPARAM>(&search));
         DWORD owner = 0;
         if (search.window && GetWindowThreadProcessId(search.window, &owner) && owner == child.pid &&
             ReadBatchReport(search.window, report)) {
-            if (!requireFinished || report.starts_with(L"Finished: 2 / 2") ||
-                report.starts_with(L"Завершено: 2 / 2")) return true;
+            if (!requireFinished || report.starts_with(L"Finished: " + suffix) ||
+                report.starts_with(L"Завершено: " + suffix)) return true;
         }
         Sleep(100);
     }
@@ -2777,6 +2800,47 @@ int BatchGuiFixture(wchar_t** argv) {
         "actual ordinary batch GUI exits normally");
     if (!failures) BatchCancellationFixture(argv[3], argv[4]);
     std::printf("BATCH GUI FAILURES: %d\n", failures);
+    return failures ? 1 : 0;
+}
+
+int FolderGuiFixture(wchar_t** argv) {
+    using namespace lockpeek;
+    if (RequireOrdinaryToken() != ERROR_SUCCESS) return 20;
+    const Handle first(CreateFileW(argv[3], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    const Handle second(CreateFileW(argv[4], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!first.good() || !second.good()) return 21;
+    Child child;
+    if (!LaunchApp(argv[2], L"--folder " + QuoteArgument(argv[6]), child)) return 22;
+    BatchWindowSearch search{child.pid};
+    std::wstring report;
+    const bool finished = AwaitBatchReport(child, search, report, 145000, true, 3);
+    Check(finished, "actual ordinary folder GUI completes three direct file observations");
+    if (finished) {
+        Check((report.find(L"Subdirectories excluded: 1") != std::wstring::npos ||
+               report.find(L"Исключено подпапок: 1") != std::wstring::npos) &&
+              report.find(L"excluded.txt") == std::wstring::npos &&
+              (report.find(L"Same file identity as an earlier entry.") != std::wstring::npos ||
+               report.find(L"Тот же идентификатор файла, что у предыдущей записи.") != std::wstring::npos),
+              "actual folder GUI reports direct scope and identity alias");
+        const auto marker = L"PID " + std::to_wstring(GetCurrentProcessId()) + L" [File ID]";
+        std::vector<size_t> positions;
+        for (int i = 3; i <= 5; ++i) positions.push_back(report.find(argv[i]));
+        std::sort(positions.begin(), positions.end());
+        bool holders = positions.back() != std::wstring::npos &&
+            positions[0] < positions[1] && positions[1] < positions[2];
+        for (size_t i = 0; holders && i < positions.size(); ++i) {
+            const size_t hit = report.find(marker, positions[i]);
+            holders = hit != std::wstring::npos && (i + 1 == positions.size() || hit < positions[i + 1]);
+        }
+        Check(holders, "actual folder GUI attributes held files to their matching identities");
+        Check(ClickOwnedButton(search.window, IDOK), "close actual ordinary folder report");
+    } else if (search.window) PostMessageW(search.window, WM_CLOSE, 0, 0);
+    DWORD code = 0;
+    Check(WaitForSingleObject(child.p, 5000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.p, &code) &&
+          (code == 0 || code == 1), "actual ordinary folder GUI exits normally");
+    std::printf("FOLDER GUI FAILURES: %d\n", failures);
     return failures ? 1 : 0;
 }
 
@@ -2868,6 +2932,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 5 && std::wstring_view(argv[1]) == L"--batch-gui-fixture")
         return BatchGuiFixture(argv);
+    if (argc == 7 && std::wstring_view(argv[1]) == L"--folder-gui-fixture")
+        return FolderGuiFixture(argv);
     if (argc == 5 && std::wstring_view(argv[1]) == L"--folder-enumeration-fixture")
         return FolderEnumerationFixture(argv);
     if (argc == 7 && std::wstring_view(argv[1]) == L"--m4c-owned-c1") return M4CScopedChild(argv);
