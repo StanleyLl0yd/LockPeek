@@ -466,7 +466,7 @@ void UnitTests() {
         d3.canceled = true;
         Check(!D3SelectionFor(d3, 0, 7, 99), "D3 refuses canceled report");
         Check(D3ReviewDescription({D3ReviewStatus::HolderObserved, ERROR_SUCCESS}, true).find(
-                  L"Force termination is unavailable") != std::wstring::npos,
+                  L"This observation is not permission to terminate a process") != std::wstring::npos,
               "D3 identity observation does not present action permission");
         Hit hit{42, 0, Match::Path, L"C:\\test\\program.exe", L"Test service"};
         Check(!RecordedImageAvailable(hit) &&

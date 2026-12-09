@@ -178,10 +178,10 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
         detail += text(L"\r\n\r\nScan the file again before considering any action.", L"\r\n\r\nПовторите проверку файла перед любыми действиями.");
     detail += text(L"\r\nForced termination can lose data, corrupt files or destabilize an application. "
                    L"Application-role eligibility, complete coverage and continuing file ownership are not established. "
-                   L"No process was closed. Force termination is unavailable.",
+                   L"No process was closed by this request. This observation is not permission to terminate a process.",
                    L"\r\nПринудительное завершение может привести к потере данных, повреждению файлов или сбою приложения. "
                    L"Допустимость роли приложения, полнота проверки и дальнейшее удержание файла не установлены. "
-                   L"Ни один процесс не завершён. Принудительное завершение недоступно.");
+                   L"Этот запрос не завершил ни один процесс. Наблюдение не является разрешением на завершение.");
     return detail;
 }
 
@@ -198,7 +198,9 @@ inline std::wstring D3ExecutionDescription(const D3ReviewResult& result, bool en
         message = text(L"The termination request was sent, but process exit was not confirmed.",
                        L"Запрос завершения отправлен, но выход процесса не подтверждён."); break;
     default:
-        return D3ReviewDescription(result, english);
+        message = D3ReviewDescription(result, english);
+        message += text(L"\r\nThe file will be scanned again.", L"\r\nФайл будет проверен повторно.");
+        return message;
     }
     if (result.error) message += L" (Win32: " + std::to_wstring(result.error) + L")";
     message += text(L"\r\nThe file will be scanned again. Other holders may remain; deletion is not guaranteed.",

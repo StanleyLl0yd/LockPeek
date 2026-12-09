@@ -531,7 +531,10 @@ void ShowAboutDialog(HWND owner, bool english, Theme theme) {
         L"and remove the Explorer menu. Close separate windows and Exit from the tray. "
         L"After moving, explicitly enable integrations again if wanted. Preferences may remain.\r\n\r\n"
         L"No application telemetry, dedicated network client, service or driver. Windows may access remote files "
-        L"or authenticate when resolving selected UNC or redirected paths. No forced handle closure or termination of other programs.";
+        L"or authenticate when resolving selected UNC or redirected paths. No forced foreign-handle closure. "
+        L"Optional forced termination is off by default, ordinary mode only, and requires one recognized "
+        L"eligible application, a separate confirmation and fresh checks. Save work and try normal closure first; "
+        L"forced termination risks data loss and does not guarantee deletion.";
     constexpr wchar_t ru[] =
         L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
         L"Windows 10/11 x64 · Win32 / C++23\r\n"
@@ -544,7 +547,10 @@ void ShowAboutDialog(HWND owner, bool english, Theme theme) {
         L"После переноса включите интеграции снова, если нужны. Настройки могут сохраниться.\r\n\r\n"
         L"Без телеметрии приложения, отдельного сетевого клиента, служб и драйверов. Windows может обращаться "
         L"к удалённым файлам или выполнять аутентификацию для выбранных UNC или перенаправленных путей. "
-        L"Нет принудительного закрытия чужих дескрипторов или завершения чужих процессов.";
+        L"Нет принудительного закрытия чужих дескрипторов. Принудительное завершение отключено по умолчанию, "
+        L"доступно только в обычном режиме для одного распознанного допустимого приложения после отдельного "
+        L"подтверждения и повторных проверок. Сохраните данные и сначала попробуйте штатное закрытие; "
+        L"принудительное завершение грозит потерей данных и не гарантирует удаление файла.";
     ShowReadOnlyTextDialog(owner, english, theme, english ? L"LockPeek - About / help" : L"LockPeek - О программе / справка",
         english ? en : ru);
 }
