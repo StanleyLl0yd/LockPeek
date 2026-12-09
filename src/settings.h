@@ -6,7 +6,8 @@
 namespace lockpeek {
 enum class Language : uint32_t { Auto = 0, Russian = 1, English = 2 };
 enum class Theme : uint32_t { Auto = 0, Light = 1, Dark = 2 };
-// No reviewed production role contract or executor yet. This is a UI gate, not authority.
+// Keep disabled until the operational implementation and client RC are independently accepted.
+// This gate is not action authority.
 inline constexpr bool kD3ForceUiAvailable = false;
 struct Preferences {
     Language language = Language::Auto;

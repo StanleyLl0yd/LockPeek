@@ -139,6 +139,13 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
     case D3ReviewStatus::HolderObserved:
         detail = text(L"A matching file handle was observed in the selected process during this read-only review.",
                       L"При проверке без изменений в выбранном процессе наблюдался совпадающий файловый дескриптор."); break;
+    case D3ReviewStatus::ForceReady:
+        detail = text(L"Technical preflight passed at the time of observation; user role recognition is still required.",
+                      L"Техническая проверка пройдена на момент наблюдения; требуется распознавание приложения пользователем."); break;
+    case D3ReviewStatus::RoleUnavailable:
+        detail = text(L"Required application exclusion evidence is unavailable.", L"Необходимые сведения об исключениях недоступны."); break;
+    case D3ReviewStatus::ActionDenied:
+        detail = text(L"Required process termination access is unavailable.", L"Необходимое право завершения процесса недоступно."); break;
     case D3ReviewStatus::HolderNotObserved:
         detail = text(L"No matching file handle was observed. The file may still be held.",
                       L"Совпадающий дескриптор не наблюдался. Файл может всё ещё удерживаться."); break;
@@ -159,7 +166,8 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
         detail = text(L"Required identity evidence is unavailable.", L"Необходимые сведения об идентичности недоступны."); break;
     }
     if (review.error) detail += text(L" (Win32: ", L" (Win32: ") + std::to_wstring(review.error) + L")";
-    if (review.status == D3ReviewStatus::Excluded || review.status == D3ReviewStatus::ContextUnsupported)
+    if (review.status == D3ReviewStatus::Excluded || review.status == D3ReviewStatus::ContextUnsupported ||
+        review.status == D3ReviewStatus::RoleUnavailable || review.status == D3ReviewStatus::ActionDenied)
         detail += text(L"\r\n\r\nLeave this process running.", L"\r\n\r\nОставьте этот процесс запущенным.");
     else if (review.status == D3ReviewStatus::HolderObserved)
         detail += text(L"\r\n\r\nIf you recognize an ordinary application you are using, save your work and close it normally first. "
@@ -177,6 +185,26 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
     return detail;
 }
 
+inline std::wstring D3ExecutionDescription(const D3ReviewResult& result, bool english) {
+    const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
+    std::wstring message;
+    switch (result.status) {
+    case D3ReviewStatus::Terminated:
+        message = text(L"The selected process was observed to exit.", L"Завершение выбранного процесса подтверждено."); break;
+    case D3ReviewStatus::TerminationFailed:
+        message = text(L"The termination request failed. It was not retried.",
+                       L"Запрос завершения не выполнен. Повторный запрос не отправлялся."); break;
+    case D3ReviewStatus::TerminationUnconfirmed:
+        message = text(L"The termination request was sent, but process exit was not confirmed.",
+                       L"Запрос завершения отправлен, но выход процесса не подтверждён."); break;
+    default:
+        return D3ReviewDescription(result, english);
+    }
+    if (result.error) message += L" (Win32: " + std::to_wstring(result.error) + L")";
+    message += text(L"\r\nThe file will be scanned again. Other holders may remain; deletion is not guaranteed.",
+                    L"\r\nФайл будет проверен повторно. Другие процессы могут удерживать его; удаление не гарантировано.");
+    return message;
+}
 inline std::wstring ProcessDetails(const Hit& hit, bool english, bool advice = true) {
     const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
     std::wstring detail = text(L"Recorded scan evidence (not a live process query)\r\n\r\n",

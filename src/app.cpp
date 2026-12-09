@@ -117,7 +117,7 @@ class App {
         ULONGLONG confirmationStarted = 0;
     };
     CompletionSlot<PendingD3Review> pendingD3Review_;
-    bool d3Busy_ = false;
+    bool d3Busy_ = false, d3Executing_ = false;
     bool d3Confirming_ = false, d3ConfirmationChanged_ = false;
     StatusKind d3PreviousStatus_ = StatusKind::Scan;
     volatile LONG stop_ = 0;
@@ -403,6 +403,9 @@ class App {
                std::any_of(result_.targetFileId.begin(), result_.targetFileId.end(), [](uint8_t b) { return b != 0; });
     }
     void UpdateButtons() {
+        EnableWindow(choose_, !d3Executing_);
+        EnableWindow(list_, !d3Executing_);
+        EnableWindow(settings_, !d3Executing_);
         EnableWindow(retry_, !selected_.empty() && !busy_);
         EnableWindow(wait_, !selected_.empty() && !probeBusy_ && !d3Busy_);
         EnableWindow(deleteProbeButton_, CanDeleteProbe());
@@ -819,10 +822,11 @@ class App {
         return kD3ForceUiAvailable && Ordinary() && LoadPreferences().forceClose &&
             RequireOrdinaryToken() == ERROR_SUCCESS;
     }
-    bool D3ForcePreflightAccepted(const D3ReviewResult&) const noexcept {
-        // No affirmative production role or approved holder/access contract yet.
-        // A diagnostic HolderObserved result is never sufficient.
-        return false;
+    bool D3ForcePreflightAccepted(const D3ReviewResult& review) const noexcept {
+        // Technical readiness is not role recognition or confirmation.
+        return kD3ForceUiAvailable && review.status == D3ReviewStatus::ForceReady && !review.error &&
+            review.observedAt && GetTickCount64() >= review.observedAt &&
+            GetTickCount64() - review.observedAt <= 1000;
     }
     void ConfirmD3Review(int row, const D3Selection& selection) {
         const auto index = ProcessIndex(row);
@@ -832,15 +836,21 @@ class App {
         warning += L"\r\n\r\n" + std::wstring(Text(L"Selected file: ", L"Выбранный файл: ")) + selected_;
         warning += Text(L"\r\n\r\nSave your work and try closing the application normally first. "
                         L"Forced termination can lose unsaved data, corrupt files and cause application failure. "
-                        L"Continue with the final read-only verification of this one process?",
+                        L"Windows cannot reliably identify every security or service role. "
+                        L"Choose Yes only if you recognize this exact ordinary application, it is not system or security software or a service, "
+                        L"you tried normal closure, and you want to force-terminate this one process after fresh verification. "
+                        L"If unsure, choose No.",
                         L"\r\n\r\nСначала сохраните данные и попробуйте штатно закрыть приложение. "
                         L"Принудительное завершение может привести к потере данных, повреждению файлов и сбою приложения. "
-                        L"Продолжить итоговую проверку только этого процесса без изменений?");
+                        L"Windows не может достоверно определить все служебные и защитные роли. "
+                        L"Выберите «Да» только если узнали именно это обычное приложение, оно не является системным, защитным ПО или службой, "
+                        L"штатное закрытие уже опробовано и вы хотите принудительно завершить только этот процесс после повторной проверки. "
+                        L"Если сомневаетесь, выберите «Нет».");
         const ULONGLONG started = GetTickCount64();
         settingsOpen_ = d3Confirming_ = true;
         d3ConfirmationChanged_ = false;
         const int choice = MessageBoxW(window_, warning.c_str(),
-            Text(L"LockPeek - Confirm application close review", L"LockPeek - Подтверждение проверки завершения"),
+            Text(L"LockPeek - Confirm forced application close", L"LockPeek - Подтверждение принудительного завершения"),
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING);
         settingsOpen_ = d3Confirming_ = false;
         if (choice != IDYES || d3ConfirmationChanged_ || !IsWindow(window_) ||
@@ -855,7 +865,7 @@ class App {
     void FinishD3Review(const PendingD3Review& review) {
         KillTimer(window_, kCompletionTimer);
         if (thread_.joinable()) thread_.join();
-        busy_ = d3Busy_ = false;
+        busy_ = d3Busy_ = d3Executing_ = false;
         if (pending_) {
             pending_ = false;
             Start();
@@ -864,6 +874,17 @@ class App {
         statusKind_ = d3PreviousStatus_;
         RenderStatus();
         UpdateButtons();
+        if (review.purpose == D3ReviewPurpose::ConfirmedPreflight) {
+            // An action may have occurred even when the target is no longer visible.
+            // Report the actual result and rescan; never silently drop it.
+            const auto description = D3ExecutionDescription(review.observation, english_);
+            settingsOpen_ = true;
+            MessageBoxW(window_, description.c_str(), L"LockPeek", MB_OK |
+                (review.observation.status == D3ReviewStatus::Terminated ? MB_ICONINFORMATION : MB_ICONWARNING));
+            settingsOpen_ = false;
+            Start();
+            return;
+        }
         const int row = ListView_GetNextItem(list_, -1, LVNI_SELECTED);
         const auto index = ProcessIndex(row);
         if (!index || !IsWindowVisible(window_) || !IsWindowEnabled(window_) ||
@@ -874,10 +895,6 @@ class App {
             ConfirmD3Review(row, review.selection);
             return;
         }
-        if (review.purpose == D3ReviewPurpose::ConfirmedPreflight &&
-            !D3ConfirmationCurrent(review.selection, review.selection, review.confirmationStarted,
-                GetTickCount64(), D3ForceRequested())) return;
-        // A confirmed preflight is consumed here, never passed to an executor.
         std::wstring detail = ProcessDetails(result_.hits[*index], english_, false);
         detail += L"\r\n\r\n" + D3ReviewDescription(review.observation, english_);
         settingsOpen_ = true;
@@ -897,6 +914,7 @@ class App {
         auto selection = *captured;
         selection.generation = ++generation_;
         busy_ = d3Busy_ = true;
+        d3Executing_ = purpose == D3ReviewPurpose::ConfirmedPreflight;
         d3PreviousStatus_ = statusKind_;
         statusKind_ = StatusKind::ReviewingClose;
         RenderStatus();
@@ -908,9 +926,17 @@ class App {
         }
         const HWND destination = window_;
         try {
-            thread_ = std::thread([this, destination, path = selected_, selection, purpose, confirmationStarted]() {
+            thread_ = std::thread([this, destination, path = selected_, image = result_.hits[*index].image,
+                                   selection, purpose, confirmationStarted]() {
                 D3ReviewResult observation{};
-                try { observation = RunIsolatedD3Review(path, selection, &stop_); }
+                try {
+                    if (purpose == D3ReviewPurpose::Diagnostic)
+                        observation = RunIsolatedD3Review(path, selection, &stop_);
+                    else if (purpose == D3ReviewPurpose::ForcePreflight)
+                        observation = RunIsolatedD3Preflight(path, selection, image, &stop_);
+                    else
+                        observation = RunConfirmedD3Close(path, selection, image, confirmationStarted, &stop_);
+                }
                 catch (const std::bad_alloc&) { observation.error = ERROR_NOT_ENOUGH_MEMORY; }
                 catch (...) {}
                 {
@@ -957,7 +983,7 @@ class App {
         Finish();
     }
     void Select(const std::wstring& path) {
-        if (path.empty()) return;
+        if (path.empty() || d3Executing_) return;
         if (d3Confirming_) d3ConfirmationChanged_ = true;
         waiting_ = false;
         KillTimer(window_, kWaitTimer);
@@ -1342,6 +1368,7 @@ class App {
         SetFocus(choose_);
     }
     void HideMainWindow() {
+        if (d3Executing_) return;
         PersistPlacement();
         if (d3Busy_) InterlockedExchange(&stop_, 1);
         if (d3Confirming_) d3ConfirmationChanged_ = true;
@@ -1399,7 +1426,7 @@ class App {
     }
     void OpenSettings() { RunSettingsModal(!Ordinary()); }
     void RunSettingsModal(bool readOnly) {
-        if (settingsOpen_) return;
+        if (settingsOpen_ || d3Executing_) return;
         settingsOpen_ = true;
         const auto previous = LoadPreferences();
         preferences_.waitNotifications = previous.waitNotifications;
@@ -1466,7 +1493,7 @@ class App {
                         (integrationError_ ? MB_ICONWARNING : MB_ICONINFORMATION));
             break;
         }
-        case kTrayExit: PersistPlacement(); DestroyWindow(window_); break;
+        case kTrayExit: if (!d3Executing_) { PersistPlacement(); DestroyWindow(window_); } break;
         default: break;
         }
     }
@@ -2077,7 +2104,7 @@ private:
                 if (current != preferences_) {
                     preferences_.waitNotifications = current.waitNotifications;
                     preferences_.forceClose = current.forceClose;
-                    if (!current.forceClose && d3Busy_) InterlockedExchange(&stop_, 1);
+                    if (!current.forceClose && d3Executing_) InterlockedExchange(&stop_, 1);
                     ApplyAppearance(current);
                 }
             }
@@ -2248,7 +2275,7 @@ private:
             if (l == 0 && static_cast<uint64_t>(w) == generation_) DrainCompletion();
             return 0;
         case WM_CLOSE:
-            if (settingsOpen_) return 0;
+            if (settingsOpen_ || d3Executing_) return 0;
             if (resident_ && trayAdded_) { HideMainWindow(); return 0; }
             PersistPlacement();
             InterlockedExchange(&stop_, 1);

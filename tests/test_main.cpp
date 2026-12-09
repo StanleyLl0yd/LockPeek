@@ -1122,6 +1122,16 @@ void IntegrationTests() {
                       review.status == lockpeek::D3ReviewStatus::ContextUnsupported,
                       "D3 owned review observes matching holder or explicitly refuses unsupported context");
                 Check(WaitForSingleObject(a.p, 0) == WAIT_TIMEOUT, "D3 review leaves owned holder alive");
+                const auto disabled = lockpeek::RunConfirmedD3Close(path, *reviewSelection, Self(), GetTickCount64(), nullptr);
+                Check(disabled.status == lockpeek::D3ReviewStatus::ActionDenied &&
+                      WaitForSingleObject(a.p, 0) == WAIT_TIMEOUT,
+                      "D3 production executor cannot operate while release gate is disabled");
+                const auto preflight = lockpeek::RunIsolatedD3Preflight(path, *reviewSelection, Self(), nullptr);
+                Check((preflight.status == lockpeek::D3ReviewStatus::Excluded ||
+                       preflight.status == lockpeek::D3ReviewStatus::ContextUnsupported ||
+                       preflight.status == lockpeek::D3ReviewStatus::ProcessChanged) &&
+                      WaitForSingleObject(a.p, 0) == WAIT_TIMEOUT,
+                      "D3 preflight refuses own executable or unsupported context without terminating");
                 if (review.status == lockpeek::D3ReviewStatus::HolderObserved) {
                     auto stale = *reviewSelection;
                     ++stale.process.creation;
@@ -2285,6 +2295,8 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("GUI LAYOUT SMOKE FAILURES: %d\n", failures);
         return failures ? 9 : 0;
     }
+    if (argc == 6 && std::wstring_view(argv[1]) == L"--d3-preflight-worker" && argv[5][0])
+        return lockpeek::RunD3ReviewWorker(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 5 && std::wstring_view(argv[1]) == L"--d3-review-worker")
         return lockpeek::RunD3ReviewWorker(argv[2], argv[3], argv[4]);
     if (argc == 3 && std::wstring_view(argv[1]) == L"--service-worker") {

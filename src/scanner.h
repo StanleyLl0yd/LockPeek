@@ -204,13 +204,27 @@ struct D3Selection {
 };
 enum class D3ReviewStatus : uint32_t {
     Unavailable, IdentityOnly, FileChanged, ProcessChanged, Excluded,
-    ContextUnsupported, Canceled, TimedOut, HolderObserved, HolderNotObserved
+    ContextUnsupported, Canceled, TimedOut, HolderObserved, HolderNotObserved,
+    ForceReady, RoleUnavailable, ActionDenied, Terminated, TerminationFailed, TerminationUnconfirmed
 };
 struct D3ReviewResult {
     D3ReviewStatus status = D3ReviewStatus::Unavailable;
     DWORD error = ERROR_GEN_FAILURE;
+    ULONGLONG observedAt = 0;
 };
-int RunD3ReviewWorker(const std::wstring& filename, std::wstring_view identity, std::wstring_view process);
+int RunD3ReviewWorker(const std::wstring& filename, std::wstring_view identity, std::wstring_view process,
+                      const std::wstring& expectedImage = {});
+D3ReviewResult RunIsolatedD3Preflight(const std::wstring& filename, const D3Selection& selection,
+                                     const std::wstring& expectedImage, const volatile LONG* cancellation);
+D3ReviewResult RunConfirmedD3Close(const std::wstring& filename, const D3Selection& selection,
+                                  const std::wstring& expectedImage, ULONGLONG confirmedFrom,
+                                  const volatile LONG* cancellation);
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+// Only the test harness calls this with its retained CreateProcess reference.
+D3ReviewResult RunOwnedD3CloseFixture(HANDLE owned, const std::wstring& filename,
+                                    const D3Selection& selection, const std::wstring& expectedImage,
+                                    const volatile LONG* cancellation);
+#endif
 D3ReviewResult RunIsolatedD3Review(const std::wstring& filename, const D3Selection& selection,
                                   const volatile LONG* cancellation);
 } // namespace lockpeek
