@@ -27,7 +27,7 @@ constexpr int kDialog = 301, kLanguageLabel = 310, kLanguage = 311,
               kMenuLabel = 315, kMenuAdd = 316, kMenuRemove = 317,
               kStartupLabel = 318, kStartupToggle = 319, kIntegrationNote = 320,
               kAbout = 321, kWaitNotifications = 322, kHelp = 323, kForceClose = 325;
-constexpr int kAboutDialog = 302, kAboutText = 324;
+constexpr int kAboutDialog = 302, kAboutText = 324, kBatchText = 326;
 
 class Key {
 public:
@@ -105,7 +105,8 @@ struct DialogPalette {
         const HDC dc = reinterpret_cast<HDC>(w);
         const HWND child = reinterpret_cast<HWND>(l);
         const bool field = message == WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX ||
-            (message == WM_CTLCOLORSTATIC && child && GetDlgCtrlID(child) == kAboutText);
+            (message == WM_CTLCOLORSTATIC && child &&
+             (GetDlgCtrlID(child) == kAboutText || GetDlgCtrlID(child) == kBatchText));
         SetTextColor(dc, child && message != WM_CTLCOLORDLG && !IsWindowEnabled(child) ? muted : ink);
         SetBkColor(dc, field ? panel : bg);
         return reinterpret_cast<INT_PTR>(field ? surface : background);
@@ -524,7 +525,7 @@ void ShowReadOnlyTextDialog(HWND owner, bool english, Theme theme, const wchar_t
         TextDialogProc, reinterpret_cast<LPARAM>(&state));
 }
 namespace {
-constexpr int kBatchDialog = 303, kBatchText = 326;
+constexpr int kBatchDialog = 303;
 constexpr UINT_PTR kBatchTimer = 1;
 std::wstring SafeBatchText(std::wstring_view value) {
     std::wstring text(value.substr(0, 512));
@@ -542,7 +543,7 @@ struct BatchState {
     bool english;
     Theme theme;
     DialogPalette palette;
-    volatile LONG cancel = 0;
+    volatile LONG cancel = 0, budgetExpired = 0;
     std::thread worker;
     std::mutex mutex;
     std::wstring report;
@@ -559,19 +560,26 @@ struct BatchState {
         return english ? en : ru;
     }
     bool Canceled() noexcept { return InterlockedCompareExchange(&cancel, 0, 0) != 0; }
+    void CheckBudget() noexcept {
+        if (GetTickCount64() - started >= kDiagnosticBudgetMs) {
+            InterlockedExchange(&budgetExpired, 1);
+            InterlockedExchange(&cancel, 1);
+        }
+    }
     void Run() noexcept {
         try {
             std::vector<TargetIdentity> seen;
             for (size_t i = 0; i < paths.size(); ++i) {
-                if (GetTickCount64() - started >= kDiagnosticBudgetMs)
-                    InterlockedExchange(&cancel, 1);
+                CheckBudget();
                 ScanResult result{};
                 if (!Canceled()) result = RunIsolatedScan(paths[i], &cancel);
+                CheckBudget();
                 if (Canceled()) { result.canceled = true; result.partial = true; }
+                if (result.canceled && InterlockedCompareExchange(&budgetExpired, 0, 0)) result.timeout = true;
                 std::wstring line = L"\r\n" + std::to_wstring(i + 1) + L". " + SafeBatchText(paths[i]) + L"\r\n";
                 const bool complete = DiagnosticComplete(result);
-                if (result.canceled) line += Text(L"Canceled; result incomplete.", L"Отменено; результат неполный.");
-                else if (result.timeout) line += Text(L"Timed out; result incomplete.", L"Лимит времени; результат неполный.");
+                if (result.timeout) line += Text(L"Timed out; result incomplete.", L"Лимит времени; результат неполный.");
+                else if (result.canceled) line += Text(L"Canceled; result incomplete.", L"Отменено; результат неполный.");
                 else if (result.win32Error || result.ntstatus) {
                     line += Text(L"Scan error; result incomplete.", L"Ошибка проверки; результат неполный.");
                     line += L" (Win32 " + std::to_wstring(result.win32Error) +
@@ -647,9 +655,7 @@ INT_PTR CALLBACK BatchDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) 
     }
     if (message == WM_TIMER && w == kBatchTimer) {
         try {
-            if (GetTickCount64() - state->started >= kDiagnosticBudgetMs) {
-                InterlockedExchange(&state->cancel, 1);
-            }
+            state->CheckBudget();
             std::wstring report;
             bool done = false, failed = false;
             {
@@ -660,6 +666,7 @@ INT_PTR CALLBACK BatchDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) 
                 report = done ? state->Text(L"Finished: ", L"Завершено: ") :
                     state->Text(L"Processed: ", L"Обработано: ");
                 report += std::to_wstring(state->completed) + L" / " + std::to_wstring(state->paths.size());
+                if (done && !state->allComplete) report += state->Text(L" · Incomplete evidence", L" · Неполные данные");
                 report += state->Text(L"\r\nRead-only observations. Open handles do not prove a deletion lock; no matches do not guarantee release.\r\n",
                                       L"\r\nНаблюдения без изменений. Дескрипторы не доказывают блокировку удаления; отсутствие совпадений не гарантирует освобождение.\r\n");
                 report += state->report;
@@ -707,6 +714,8 @@ int RunBatchDialog(std::span<const std::wstring> paths) {
     if (paths.size() < 2 || !ValidDiagnosticPaths(paths)) return 2;
     if (RequireOrdinaryToken() != ERROR_SUCCESS) return 3;
     try {
+        INITCOMMONCONTROLSEX cc{sizeof(cc), ICC_STANDARD_CLASSES};
+        InitCommonControlsEx(&cc);
         BatchState state(paths, LoadPreferences());
         const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(kBatchDialog),
             nullptr, BatchDialogProc, reinterpret_cast<LPARAM>(&state));
@@ -719,7 +728,7 @@ void ShowAboutDialog(HWND owner, bool english, Theme theme) {
         L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
         L"Windows 10/11 x64 · Native Win32 / C++23\r\n"
         L"Portable, unsigned EXE; system DLLs only.\r\n\r\n"
-        L"Choose a file or drop it onto the window. Scan again or explicitly start waiting. "
+        L"Choose or drop files. Multi-file selection opens a separate read-only report. For one file, scan again or explicitly start waiting. "
         L"Matching handles do not prove a deletion lock. Incomplete results may miss holders; "
         L"wait notifications never prove deletion is safe.\r\n\r\n"
         L"Before moving or deleting the EXE, use ordinary Settings to disable Windows startup "
@@ -734,7 +743,7 @@ void ShowAboutDialog(HWND owner, bool english, Theme theme) {
         L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
         L"Windows 10/11 x64 · Win32 / C++23\r\n"
         L"Портативный EXE без подписи; только системные DLL.\r\n\r\n"
-        L"Выберите файл или перетащите его в окно. Повторите проверку или явно запустите ожидание. "
+        L"Выберите или перетащите файлы. Для нескольких файлов откроется отдельный отчёт без действий. Для одного файла повторите проверку или явно запустите ожидание. "
         L"Найденные дескрипторы не доказывают блокировку удаления. Неполная проверка может пропустить "
         L"процессы; уведомление не гарантирует безопасное удаление.\r\n\r\n"
         L"Перед переносом или удалением EXE в обычных настройках отключите автозапуск Windows "

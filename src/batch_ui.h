@@ -1,6 +1,8 @@
 #pragma once
 #include "diagnostic_cli.h"
 #include <algorithm>
+#include <cstddef>
+#include <utility>
 
 namespace lockpeek {
 // OPENFILENAMEW/OFN_ALLOWMULTISELECT returns a single full path, or a

@@ -2696,6 +2696,57 @@ BOOL CALLBACK FindBatchWindow(HWND window, LPARAM data) {
     }
     return TRUE;
 }
+bool ReadBatchReport(HWND window, std::wstring& text) {
+    const HWND edit = GetDlgItem(window, 326);
+    DWORD_PTR length = 0, copied = 0;
+    if (!edit || !(GetWindowLongPtrW(edit, GWL_STYLE) & ES_READONLY) ||
+        !SendMessageTimeoutW(edit, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &length) ||
+        length >= 2000000) return false;
+    text.assign(static_cast<size_t>(length) + 1, L'\0');
+    if (!SendMessageTimeoutW(edit, WM_GETTEXT, text.size(), reinterpret_cast<LPARAM>(text.data()),
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &copied) || copied > length) return false;
+    text.resize(static_cast<size_t>(copied));
+    return true;
+}
+bool AwaitBatchReport(const Child& child, BatchWindowSearch& search, std::wstring& report, DWORD limit,
+                      bool requireFinished) {
+    const auto started = GetTickCount64();
+    while (GetTickCount64() - started < limit && WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT) {
+        if (!search.window) EnumWindows(FindBatchWindow, reinterpret_cast<LPARAM>(&search));
+        DWORD owner = 0;
+        if (search.window && GetWindowThreadProcessId(search.window, &owner) && owner == child.pid &&
+            ReadBatchReport(search.window, report)) {
+            if (!requireFinished || report.starts_with(L"Finished: 2 / 2") ||
+                report.starts_with(L"Завершено: 2 / 2")) return true;
+        }
+        Sleep(100);
+    }
+    return false;
+}
+void BatchCancellationFixture(const std::wstring& first, const std::wstring& second) {
+    Child child;
+    if (!LaunchApp(Self(), L"--batch-gui-cancel-window " + lockpeek::QuoteArgument(first) + L" " +
+        lockpeek::QuoteArgument(second), child)) {
+        Check(false, "launch owned batch cancel fixture"); return;
+    }
+    BatchWindowSearch search{child.pid};
+    std::wstring report;
+    const bool ready = AwaitBatchReport(child, search, report, 10000, false);
+    Check(ready, "actual batch cancellation fixture is visible");
+    if (!ready) return;
+    // The test runner's isolated scan worker has an owned hang fault. The
+    // production application has no such command or environment hook.
+    const bool requested = ClickOwnedButton(search.window, IDOK);
+    const bool finished = requested && AwaitBatchReport(child, search, report, 10000, true);
+    const auto canceled = report.find(L"Canceled; result incomplete.") != std::wstring::npos ||
+                          report.find(L"Отменено; результат неполный.") != std::wstring::npos;
+    Check(finished && canceled && report.find(L"PID ") == std::wstring::npos,
+          "actual batch Cancel stops bounded scan work and reports incomplete observations");
+    if (finished) Check(ClickOwnedButton(search.window, IDOK), "close canceled batch report");
+    DWORD code = 0;
+    Check(WaitForSingleObject(child.p, 5000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.p, &code) && code == 1,
+          "canceled batch report exits with incomplete status");
+}
 int BatchGuiFixture(wchar_t** argv) {
     using namespace lockpeek;
     if (RequireOrdinaryToken() != ERROR_SUCCESS) return 20;
@@ -2708,31 +2759,7 @@ int BatchGuiFixture(wchar_t** argv) {
     if (!LaunchApp(argv[2], L"--files " + QuoteArgument(argv[3]) + L" " + QuoteArgument(argv[4]), child)) return 22;
     BatchWindowSearch search{child.pid};
     std::wstring report;
-    const auto started = GetTickCount64();
-    bool finished = false;
-    while (GetTickCount64() - started < 145000 && WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT) {
-        if (!search.window) EnumWindows(FindBatchWindow, reinterpret_cast<LPARAM>(&search));
-        DWORD owner = 0;
-        if (search.window && GetWindowThreadProcessId(search.window, &owner) && owner == child.pid) {
-            const HWND edit = GetDlgItem(search.window, 326);
-            DWORD_PTR length = 0, copied = 0;
-            if (edit && (GetWindowLongPtrW(edit, GWL_STYLE) & ES_READONLY) &&
-                SendMessageTimeoutW(edit, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &length) &&
-                length < 2000000) {
-                std::wstring text(static_cast<size_t>(length) + 1, L'\0');
-                if (SendMessageTimeoutW(edit, WM_GETTEXT, text.size(), reinterpret_cast<LPARAM>(text.data()),
-                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &copied) && copied <= length) {
-                    text.resize(static_cast<size_t>(copied));
-                    if (text.starts_with(L"Finished: 2 / 2") || text.starts_with(L"Завершено: 2 / 2")) {
-                        report = std::move(text);
-                        finished = true;
-                        break;
-                    }
-                }
-            }
-        }
-        Sleep(100);
-    }
+    const bool finished = AwaitBatchReport(child, search, report, 145000, true);
     Check(finished, "actual ordinary batch GUI completes both file observations");
     if (finished) {
         const auto marker = L"PID " + std::to_wstring(GetCurrentProcessId()) + L" [File ID]";
@@ -2748,6 +2775,7 @@ int BatchGuiFixture(wchar_t** argv) {
     Check(WaitForSingleObject(child.p, 5000) == WAIT_OBJECT_0 &&
         GetExitCodeProcess(child.p, &code) && (code == 0 || code == 1),
         "actual ordinary batch GUI exits normally");
+    if (!failures) BatchCancellationFixture(argv[3], argv[4]);
     std::printf("BATCH GUI FAILURES: %d\n", failures);
     return failures ? 1 : 0;
 }
@@ -2833,6 +2861,11 @@ int wmain(int argc, wchar_t** argv) {
         return DiagnosticOwnedFixture(argv);
     if (argc == 3 && std::wstring_view(argv[1]) == L"--folder-worker")
         return lockpeek::RunFolderWorker(argv[2]);
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--batch-gui-cancel-window") {
+        if (!SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", L"hang")) return 5;
+        const std::vector<std::wstring> paths{argv[2], argv[3]};
+        return lockpeek::RunBatchDialog(paths);
+    }
     if (argc == 5 && std::wstring_view(argv[1]) == L"--batch-gui-fixture")
         return BatchGuiFixture(argv);
     if (argc == 5 && std::wstring_view(argv[1]) == L"--folder-enumeration-fixture")

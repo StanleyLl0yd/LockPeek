@@ -1070,9 +1070,14 @@ class App {
         ofn.lpstrFile = name.data();
         ofn.nMaxFile = static_cast<DWORD>(name.size());
         ofn.lpstrFilter = Text(L"All files\0*.*\0\0", L"Все файлы\0*.*\0\0");
-        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
-                    OFN_ALLOWMULTISELECT;
-        if (GetOpenFileNameW(&ofn)) OpenSelectedPaths(DecodeFileSelection(name));
+        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (Ordinary()) ofn.Flags |= OFN_ALLOWMULTISELECT;
+        if (GetOpenFileNameW(&ofn)) {
+            try {
+                if (ofn.Flags & OFN_ALLOWMULTISELECT) OpenSelectedPaths(DecodeFileSelection(name));
+                else Select(name.c_str());
+            } catch (...) { BatchSelectionError(); }
+        }
         else if (CommDlgExtendedError() == FNERR_BUFFERTOOSMALL) BatchSelectionError();
     }
     void ToggleWait() {
@@ -1461,7 +1466,7 @@ class App {
             SetWindowTextW(settings_, Text(L"Settings", L"Настройки"));
             SetWindowTextW(hint_, Text(L"Find processes that have a file open", L"Найдите процессы, открывшие выбранный файл"));
             SetWindowTextW(fileLabel_, Text(L"Selected file", L"Выбранный файл"));
-            SetWindowTextW(choose_, Text(L"Choose file", L"Выбрать файл"));
+            SetWindowTextW(choose_, (Ordinary() ? Text(L"Choose files", L"Выбрать файлы") : Text(L"Choose file", L"Выбрать файл")));
             SetWindowTextW(section_, Text(L"Detected processes", L"Обнаруженные процессы"));
             SetWindowTextW(retry_, Text(L"Scan again", L"Проверить снова"));
             KillTimer(window_, kCopyFeedbackTimer);
@@ -1523,7 +1528,7 @@ class App {
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
         AppendMenuW(menu, MF_STRING, kTrayOpen, Text(L"Open LockPeek", L"Открыть LockPeek"));
-        AppendMenuW(menu, MF_STRING, kTrayChoose, Text(L"Choose file…", L"Выбрать файл…"));
+        AppendMenuW(menu, MF_STRING, kTrayChoose, (Ordinary() ? Text(L"Choose files…", L"Выбрать файлы…") : Text(L"Choose file…", L"Выбрать файл…")));
         AppendMenuW(menu, MF_STRING, kTraySettings, Text(L"Settings…", L"Настройки…"));
         AppendMenuW(menu, MF_STRING, kTrayAbout, Text(L"About / help…", L"О программе / справка…"));
         SetMenuDefaultItem(menu, kTrayOpen, FALSE);
@@ -2315,7 +2320,7 @@ private:
                                           L"Найдите процессы, открывшие выбранный файл"), SS_LEFT);
             fileLabel_ = Make(L"STATIC", Text(L"Selected file", L"Выбранный файл"), SS_LEFT);
             file_ = Make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY, kFileField);
-            choose_ = Make(L"BUTTON", Text(L"Choose file", L"Выбрать файл"), WS_TABSTOP | BS_OWNERDRAW, kChoose);
+            choose_ = Make(L"BUTTON", (Ordinary() ? Text(L"Choose files", L"Выбрать файлы") : Text(L"Choose file", L"Выбрать файл")), WS_TABSTOP | BS_OWNERDRAW, kChoose);
             section_ = Make(L"STATIC", Text(L"Detected processes", L"Обнаруженные процессы"), SS_LEFT);
             metrics_ = Make(L"STATIC", L"", SS_RIGHT | SS_NOPREFIX);
             list_ = Make(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, kProcessList);
@@ -2385,6 +2390,7 @@ private:
         case WM_DROPFILES: {
             const auto drop = reinterpret_cast<HDROP>(w);
             const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+            if (count && d3Confirming_) d3ConfirmationChanged_ = true;
             std::vector<std::wstring> paths;
             if (!d3Executing_ && !d3Confirming_ && !settingsOpen_ &&
                 count && count <= kDiagnosticMaxFiles) {
@@ -2402,8 +2408,10 @@ private:
                 } catch (...) { paths.clear(); }
             }
             DragFinish(drop);
-            if (count && !d3Executing_ && !d3Confirming_ && !settingsOpen_)
-                OpenSelectedPaths(paths);
+            if (count && !d3Executing_ && !d3Confirming_ && !settingsOpen_) {
+                try { OpenSelectedPaths(paths); }
+                catch (...) { BatchSelectionError(); }
+            }
             return 0;
         }
         case WM_SETTINGCHANGE:
