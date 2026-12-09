@@ -11,5 +11,11 @@ bool DiagnosticComplete(const ScanResult& result) noexcept;
 // full precision; duplicateOf is an earlier input index or -1.
 std::string DiagnosticJsonLine(size_t index, std::wstring_view path,
                                const ScanResult& result, int duplicateOf = -1);
-int RunDiagnosticCli(std::span<const std::wstring> paths, const std::wstring& folder = {});
+// Zero means invalid; the explicit waiting budget is 1–120 seconds.
+DWORD ParseDiagnosticWaitMs(std::wstring_view seconds) noexcept;
+enum class DiagnosticWaitObservation { Continue, NoMatches, Changed, Unavailable };
+DiagnosticWaitObservation EvaluateDiagnosticWait(const TargetIdentity* expected,
+                                                  const ScanResult& result) noexcept;
+int RunDiagnosticCli(std::span<const std::wstring> paths, const std::wstring& folder = {},
+                     DWORD waitMs = 0);
 }

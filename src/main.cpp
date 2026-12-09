@@ -19,6 +19,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 2;
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"--wait-file") {
+        const DWORD waitMs = argc == 4 ? lockpeek::ParseDiagnosticWaitMs(argv[2]) : 0;
+        if (!waitMs || !argv[3][0]) { LocalFree(argv); return 2; }
+        std::vector<std::wstring> paths;
+        try { paths.emplace_back(argv[3]); }
+        catch (...) { LocalFree(argv); return 5; }
+        LocalFree(argv);
+        return lockpeek::RunDiagnosticCli(paths, {}, waitMs);
+    }
     if (argc >= 2 && std::wstring_view(argv[1]) == L"--diagnose-folder") {
         if (argc != 3 || !argv[2][0]) { LocalFree(argv); return 2; }
         std::wstring folder;

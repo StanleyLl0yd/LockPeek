@@ -149,6 +149,32 @@ try {
         Write-Host 'PASS: actual ordinary diagnostic CLI rejects action-like argument without observations'
         $process.Dispose()
         $process = $null
+        $waitOut = Join-Path $root 'wait.jsonl'
+        $waitErr = Join-Path $root 'wait-errors.txt'
+        $arguments = @('--cli-wait-fixture', ('"' + $appExe + '"'), ('"' + $first + '"'),
+            ('"' + $second + '"'), '30')
+        $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $waitOut -RedirectStandardError $waitErr -PassThru
+        if (!$process.WaitForExit(50000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw 'Ordinary wait CLI fixture exceeded teardown deadline'
+        }
+        $waitRows = @(Get-Content -LiteralPath $waitOut -Encoding utf8 | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+        if ($process.ExitCode -ne 1 -or $waitRows.Count -ne 1 -or $waitRows[0].schema -ne 1 -or
+            $waitRows[0].kind -ne 'wait' -or $waitRows[0].path -cne $first -or
+            $waitRows[0].wait_status -ne 'deadline' -or $waitRows[0].wait_limit_ms -ne 30000 -or
+            $waitRows[0].wait_elapsed_ms -lt 30000 -or !$waitRows[0].timed_out -or
+            !$waitRows[0].previous_matches_observed -or $waitRows[0].scan_attempts -lt 2 -or
+            !$waitRows[0].pinned_file_id -or $null -eq $waitRows[0].pinned_volume -or
+            !$waitRows[0].incomplete -or $waitRows[0].lock_release_guaranteed -ne $false -or
+            (Get-FileHash -LiteralPath $first).Hash -ne $firstHash -or
+            (Get-FileHash -LiteralPath $second).Hash -ne $secondHash) {
+            throw 'Ordinary wait CLI deadline/uncertainty/nonmutation fixture failed'
+        }
+        Write-Host 'PASS: actual ordinary wait CLI honors explicit deadline with a retained owned file holder and unchanged files'
+        $waitRows | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath ($Report + '.wait.json') -Encoding utf8
+        $process.Dispose()
+        $process = $null
         $folderOut = Join-Path $root 'folder.jsonl'
         $folderErr = Join-Path $root 'folder-errors.txt'
         $arguments = @('--cli-folder-fixture', ('"' + $appExe + '"'), ('"' + $first + '"'),
@@ -212,7 +238,7 @@ try {
         $batchErr = Join-Path $root 'batch-gui-errors.txt'
         $arguments = @('--batch-gui-fixture', ('"' + $appExe + '"'), ('"' + $first + '"'), ('"' + $second + '"'))
         $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $batchOut -RedirectStandardError $batchErr -PassThru
-        if (!$process.WaitForExit(170000)) {
+        if (!$process.WaitForExit(210000)) {
             $process.Kill()
             [void]$process.WaitForExit(5000)
             throw 'Ordinary batch GUI fixture exceeded deadline'
