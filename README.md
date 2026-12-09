@@ -2,6 +2,8 @@
 
 **A lightweight, portable Windows utility to identify processes with open handles to a selected file.**
 
+[Official project page](https://stanleyll0yd.github.io/en/apps/lockpeek/)
+
 LockPeek is a diagnostic tool. An open file handle **does not prove** that a process is preventing deletion, moving or renaming. Inaccessible processes, driver handles, share flags, remote filesystems and permissions may make the result incomplete.
 
 ## Features
