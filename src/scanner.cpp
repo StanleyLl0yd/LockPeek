@@ -1015,8 +1015,17 @@ struct D3TokenFacts {
     D3Sid user{}, integrity{};
     DWORD session = 0;
     TOKEN_ELEVATION_TYPE elevationType = TokenElevationTypeDefault;
-    LUID logon{};
+    LUID logon{}, tokenId{}, modifiedId{};
 };
+bool D3SameLuid(const LUID& a, const LUID& b) noexcept {
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+bool D3TokenUnchanged(HANDLE token, const D3TokenFacts& facts) noexcept {
+    TOKEN_STATISTICS statistics{};
+    return ReadD3Token(token, TokenStatistics, statistics) && statistics.TokenType == TokenPrimary &&
+        D3SameLuid(statistics.AuthenticationId, facts.logon) &&
+        D3SameLuid(statistics.TokenId, facts.tokenId) && D3SameLuid(statistics.ModifiedId, facts.modifiedId);
+}
 bool ObserveD3Token(HANDLE token, D3TokenFacts& facts) noexcept {
     TOKEN_ELEVATION elevation{};
     TOKEN_STATISTICS statistics{};
@@ -1031,6 +1040,8 @@ bool ObserveD3Token(HANDLE token, D3TokenFacts& facts) noexcept {
         !ReadD3Sid(token, TokenUser, facts.user) || !ReadD3Sid(token, TokenIntegrityLevel, facts.integrity))
         return false;
     facts.logon = statistics.AuthenticationId;
+    facts.tokenId = statistics.TokenId;
+    facts.modifiedId = statistics.ModifiedId;
     // Restricted SID configurations are outside this first ordinary-mode observation.
     // This does not interpret historical TokenHasRestrictions or assert all effective rights.
     alignas(TOKEN_GROUPS) std::array<std::byte, 4096> restrictions{};
@@ -1055,12 +1066,15 @@ bool ObserveD3Token(HANDLE token, D3TokenFacts& facts) noexcept {
         if (entry.Luid.LowPart == debug.LowPart && entry.Luid.HighPart == debug.HighPart &&
             (entry.Attributes & SE_PRIVILEGE_ENABLED)) return false;
     }
-    return true;
+    return D3TokenUnchanged(token, facts);
 }
 bool D3SameContext(const D3TokenFacts& a, const D3TokenFacts& b) noexcept {
-    return a.session == b.session && a.logon.LowPart == b.logon.LowPart && a.logon.HighPart == b.logon.HighPart &&
+    return a.session == b.session && D3SameLuid(a.logon, b.logon) &&
         a.user.size && a.user == b.user && a.integrity.size && a.integrity == b.integrity &&
         a.elevationType == b.elevationType;
+}
+bool D3SameTokenObservation(const D3TokenFacts& a, const D3TokenFacts& b) noexcept {
+    return D3SameContext(a, b) && D3SameLuid(a.tokenId, b.tokenId) && D3SameLuid(a.modifiedId, b.modifiedId);
 }
 D3ReviewResult D3ProcessIdentity(HANDLE process, const ServiceIdentity& expected) noexcept {
     const DWORD pid = GetProcessId(process);
@@ -1121,7 +1135,7 @@ bool D3InteractiveToken(HANDLE token, const D3TokenFacts& facts) {
         if (IsWellKnownSid(group.Sid, WinInteractiveSid) && (group.Attributes & SE_GROUP_ENABLED) &&
             !(group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY)) interactive = true;
     }
-    return interactive;
+    return interactive && D3TokenUnchanged(token, facts);
 }
 std::wstring D3Image(HANDLE process) {
     std::wstring image(32768, L'\0');
@@ -1334,8 +1348,8 @@ WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& 
         return fail(D3ReviewStatus::ContextUnsupported, GetLastError());
     const Handle currentTarget(raw);
     if (!D3NoThreadToken() || !ObserveD3Token(currentCaller.get(), freshCaller) ||
-        !ObserveD3Token(currentTarget.get(), freshTarget) || !D3SameContext(callerFacts, freshCaller) ||
-        !D3SameContext(targetFacts, freshTarget))
+        !ObserveD3Token(currentTarget.get(), freshTarget) || !D3SameTokenObservation(callerFacts, freshCaller) ||
+        !D3SameTokenObservation(targetFacts, freshTarget))
         return fail(D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED);
     const auto freshProtection = D3ProcessProtection(process.get());
     if (freshProtection.status != D3ReviewStatus::IdentityOnly) return fail(freshProtection.status, freshProtection.error);
@@ -1847,7 +1861,10 @@ bool D3Fresh(ULONGLONG at, ULONGLONG maxAge) noexcept {
     const auto now = GetTickCount64();
     return at && now >= at && now - at <= maxAge;
 }
-bool D3CurrentActionContext(HANDLE target, const D3Selection& selection) {
+struct D3ActionContext {
+    D3TokenFacts caller{}, target{};
+};
+bool D3CurrentActionContext(HANDLE target, const D3Selection& selection, D3ActionContext& facts) {
     if (!D3NoThreadToken()) return false;
     HANDLE raw = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) return false;
@@ -1855,16 +1872,17 @@ bool D3CurrentActionContext(HANDLE target, const D3Selection& selection) {
     raw = nullptr;
     if (!OpenProcessToken(target, TOKEN_QUERY, &raw)) return false;
     const Handle token(raw);
-    D3TokenFacts a{}, b{};
+    auto& a = facts.caller;
+    auto& b = facts.target;
     DWORD callerSession = 0, targetSession = 0;
     return ObserveD3Token(caller.get(), a) && ObserveD3Token(token.get(), b) &&
         D3SameContext(a, b) && D3InteractiveToken(caller.get(), a) && D3InteractiveToken(token.get(), b) &&
         ProcessIdToSessionId(GetCurrentProcessId(), &callerSession) && callerSession == a.session &&
         ProcessIdToSessionId(selection.process.pid, &targetSession) && targetSession == b.session;
 }
-// The caller's background thread owns the retained action process reference.
-// The isolated worker has no destructive command. There is no PID-only execution
-// after the read-only response; the retained object is checked again before use.
+// The caller's background thread retains the query object across the isolated
+// read-only worker. Acquire actual termination access only after that review;
+// the new reference must denote the same still-live process object.
 D3ReviewResult D3ExecuteConfirmed(const std::wstring& filename, const D3Selection& selection,
     const std::wstring& image, ULONGLONG confirmedFrom, const volatile LONG* cancel, HANDLE ownedFixture) {
     const auto authorized = [&] {
@@ -1884,21 +1902,39 @@ D3ReviewResult D3ExecuteConfirmed(const std::wstring& filename, const D3Selectio
     if (identity.status != D3ReviewStatus::IdentityOnly) return identity;
     auto protection = D3ProcessProtection(query.get());
     if (protection.status != D3ReviewStatus::IdentityOnly) return protection;
-    if (!D3CurrentActionContext(query.get(), selection)) return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
-    if (D3Image(query.get()) != image) return {D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA};
+    D3ActionContext initial{};
+    if (!D3CurrentActionContext(query.get(), selection, initial))
+        return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+    if (D3Image(query.get()) != image ||
+        (ownedFixture && !D3SameProcessObject(ownedFixture, query.get())))
+        return {D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA};
+    const auto ready = RunD3ReviewTransport(filename, selection, image, cancel);
+    if (ready.status != D3ReviewStatus::ForceReady) return ready;
+    if (!authorized() || D3Canceled(cancel) || !D3Fresh(confirmedFrom, 30000) ||
+        !D3Fresh(ready.observedAt, kD3PreflightFreshMs))
+        return {D3ReviewStatus::Canceled, ERROR_CANCELLED};
+    // Reacquire actual rights under the current effective context after the
+    // isolated check. A previous successful open is not carried as authority.
+    D3ActionContext beforeOpen{};
+    if (!D3CurrentActionContext(query.get(), selection, beforeOpen) ||
+        !D3SameTokenObservation(initial.caller, beforeOpen.caller) ||
+        !D3SameTokenObservation(initial.target, beforeOpen.target))
+        return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
     const Handle action(OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
                                     FALSE, selection.process.pid));
     if (!action.valid()) return {D3ReviewStatus::ActionDenied, GetLastError()};
     if (!D3SameProcessObject(query.get(), action.get()) ||
         (ownedFixture && !D3SameProcessObject(ownedFixture, action.get())))
         return {D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA};
-    const auto ready = RunD3ReviewTransport(filename, selection, image, cancel);
-    if (ready.status != D3ReviewStatus::ForceReady) return ready;
     identity = D3ProcessIdentity(action.get(), selection.process);
     if (identity.status != D3ReviewStatus::IdentityOnly) return identity;
     protection = D3ProcessProtection(action.get());
     if (protection.status != D3ReviewStatus::IdentityOnly) return protection;
-    if (!D3CurrentActionContext(action.get(), selection)) return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+    D3ActionContext final{};
+    if (!D3CurrentActionContext(action.get(), selection, final) ||
+        !D3SameTokenObservation(beforeOpen.caller, final.caller) ||
+        !D3SameTokenObservation(beforeOpen.target, final.target))
+        return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
     if (D3Image(action.get()) != image) return {D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA};
     if (!authorized() || D3Canceled(cancel) || !D3Fresh(confirmedFrom, 30000) || !D3Fresh(ready.observedAt, kD3PreflightFreshMs))
         return {D3ReviewStatus::Canceled, ERROR_CANCELLED};
