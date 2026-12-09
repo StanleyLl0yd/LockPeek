@@ -1707,20 +1707,30 @@ class App {
             return;
         }
         if (app->regressionD3Stage_ == 3 && app->regressionD3Warning_ &&
-            app->d3Executing_ && GetDlgItem(dialog, IDOK)) {
+            app->d3Executing_ && RegressionTextIs(dialog, L"LockPeek")) {
             DWORD code = 0;
             std::wstring message;
             EnumChildWindows(dialog, ReadD3ModalText, reinterpret_cast<LPARAM>(&message));
             const auto expected = D3ExecutionDescription({D3ReviewStatus::Terminated, ERROR_SUCCESS}, app->english_);
+            // The MB_OK dialog may be visible with its static text before
+            // GetDlgItem(IDOK) is available. Match the actual result and
+            // rescan sentences independently of native line wrapping.
+            const auto split = expected.find(L"\r\n");
+            const bool resultText = split != std::wstring::npos &&
+                message.find(expected.substr(0, split)) != std::wstring::npos &&
+                message.find(expected.substr(split + 2)) != std::wstring::npos;
+            if (message.empty() && GetTickCount64() < app->regressionModalDeadline_) return;
             const bool exited = WaitForSingleObject(app->regressionD3Owned_, 0) == WAIT_OBJECT_0 &&
                 GetExitCodeProcess(app->regressionD3Owned_, &code) && code == ERROR_CANCELLED &&
-                message.find(expected) != std::wstring::npos;
+                resultText;
             app->regressionD3Result_ = exited;
             check(exited, "D3 actual native result reports observed owned termination");
             app->Select(L"fixture:blocked-result-selection");
             check(app->selected_ == app->regressionD3Path_,
                   "D3 result acknowledgment cannot redirect same-file rescan");
             KillTimer(window, id);
+            // Closing a verified MB_OK result is acknowledgment, not a
+            // synthetic destructive confirmation. Never send Yes here.
             click(IDOK);
             return;
         }
