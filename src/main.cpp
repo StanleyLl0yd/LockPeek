@@ -3,6 +3,7 @@
 #include "app.h"
 #include "scanner.h"
 #include "diagnostic_cli.h"
+#include "batch_ui.h"
 #include "folder_diagnostics.h"
 #include "shell_integration.h"
 #include <shellapi.h>
@@ -32,6 +33,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         catch (...) { LocalFree(argv); return 5; }
         LocalFree(argv);
         return lockpeek::RunFolderWorker(folder);
+    }
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"--files") {
+        if (argc < 4 || argc > static_cast<int>(lockpeek::kDiagnosticMaxFiles) + 2) {
+            LocalFree(argv); return 2;
+        }
+        std::vector<std::wstring> paths;
+        try { paths.assign(argv + 2, argv + argc); }
+        catch (...) { LocalFree(argv); return 5; }
+        LocalFree(argv);
+        return lockpeek::RunBatchDialog(paths);
     }
     if (argc >= 2 && std::wstring_view(argv[1]) == L"--diagnose") {
         if (argc < 3 || argc > static_cast<int>(lockpeek::kDiagnosticMaxFiles) + 2) {

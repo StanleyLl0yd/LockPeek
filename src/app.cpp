@@ -8,10 +8,12 @@
 #include "placement.h"
 #include "wait_observation.h"
 #include "diagnostics.h"
+#include "batch_ui.h"
 #include "completion_slot.h"
 #include <cstdio>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <cderr.h>
 #include <shellapi.h>
 #include <algorithm>
 #include <array>
@@ -1020,8 +1022,47 @@ class App {
         ListView_DeleteAllItems(list_);
         Start();
     }
+    void BatchSelectionError() {
+        settingsOpen_ = true;
+        MessageBoxW(window_, Text(
+            L"Select two to eight supported absolute drive-letter file paths in ordinary mode.",
+            L"Выберите от двух до восьми файлов с поддерживаемыми абсолютными путями в обычном режиме."),
+            L"LockPeek", MB_OK | MB_ICONWARNING);
+        settingsOpen_ = false;
+    }
+    void OpenSelectedPaths(const std::vector<std::wstring>& paths) {
+        if (d3Executing_ || d3Confirming_ || settingsOpen_) return;
+        if (paths.size() == 1) { Select(paths.front()); return; }
+        if (!Ordinary() || RequireOrdinaryToken() != ERROR_SUCCESS ||
+            paths.size() < 2 || !ValidDiagnosticPaths(paths)) {
+            BatchSelectionError();
+            return;
+        }
+        // Separate nonresident diagnostic window; never transfer single-file
+        // action state, credentials or inheritable handles to the new process.
+        std::wstring exe(32768, L'\0');
+        const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+        if (!length || length >= exe.size()) { BatchSelectionError(); return; }
+        exe.resize(length);
+        std::wstring command = QuoteArgument(exe) + L" --files";
+        for (const auto& path : paths) command += L" " + QuoteArgument(path);
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+                            nullptr, nullptr, &si, &pi)) {
+            settingsOpen_ = true;
+            MessageBoxW(window_, Text(L"Could not open multi-file diagnostics.",
+                                      L"Не удалось открыть диагностику нескольких файлов."),
+                        L"LockPeek", MB_OK | MB_ICONERROR);
+            settingsOpen_ = false;
+            return;
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
     void Choose() {
-        if (d3Executing_ || settingsOpen_) return;
+        if (d3Executing_ || d3Confirming_ || settingsOpen_) return;
         std::wstring name(32768, L'\0');
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
@@ -1030,7 +1071,14 @@ class App {
         ofn.nMaxFile = static_cast<DWORD>(name.size());
         ofn.lpstrFilter = Text(L"All files\0*.*\0\0", L"Все файлы\0*.*\0\0");
         ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if (GetOpenFileNameW(&ofn)) Select(name.c_str());
+        if (Ordinary()) ofn.Flags |= OFN_ALLOWMULTISELECT;
+        if (GetOpenFileNameW(&ofn)) {
+            try {
+                if (ofn.Flags & OFN_ALLOWMULTISELECT) OpenSelectedPaths(DecodeFileSelection(name));
+                else Select(name.c_str());
+            } catch (...) { BatchSelectionError(); }
+        }
+        else if (CommDlgExtendedError() == FNERR_BUFFERTOOSMALL) BatchSelectionError();
     }
     void ToggleWait() {
         if (probeBusy_ || d3Busy_) return;
@@ -1418,7 +1466,7 @@ class App {
             SetWindowTextW(settings_, Text(L"Settings", L"Настройки"));
             SetWindowTextW(hint_, Text(L"Find processes that have a file open", L"Найдите процессы, открывшие выбранный файл"));
             SetWindowTextW(fileLabel_, Text(L"Selected file", L"Выбранный файл"));
-            SetWindowTextW(choose_, Text(L"Choose file", L"Выбрать файл"));
+            SetWindowTextW(choose_, (Ordinary() ? Text(L"Choose files", L"Выбрать файлы") : Text(L"Choose file", L"Выбрать файл")));
             SetWindowTextW(section_, Text(L"Detected processes", L"Обнаруженные процессы"));
             SetWindowTextW(retry_, Text(L"Scan again", L"Проверить снова"));
             KillTimer(window_, kCopyFeedbackTimer);
@@ -1480,7 +1528,7 @@ class App {
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
         AppendMenuW(menu, MF_STRING, kTrayOpen, Text(L"Open LockPeek", L"Открыть LockPeek"));
-        AppendMenuW(menu, MF_STRING, kTrayChoose, Text(L"Choose file…", L"Выбрать файл…"));
+        AppendMenuW(menu, MF_STRING, kTrayChoose, (Ordinary() ? Text(L"Choose files…", L"Выбрать файлы…") : Text(L"Choose file…", L"Выбрать файл…")));
         AppendMenuW(menu, MF_STRING, kTraySettings, Text(L"Settings…", L"Настройки…"));
         AppendMenuW(menu, MF_STRING, kTrayAbout, Text(L"About / help…", L"О программе / справка…"));
         SetMenuDefaultItem(menu, kTrayOpen, FALSE);
@@ -2272,7 +2320,7 @@ private:
                                           L"Найдите процессы, открывшие выбранный файл"), SS_LEFT);
             fileLabel_ = Make(L"STATIC", Text(L"Selected file", L"Выбранный файл"), SS_LEFT);
             file_ = Make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY, kFileField);
-            choose_ = Make(L"BUTTON", Text(L"Choose file", L"Выбрать файл"), WS_TABSTOP | BS_OWNERDRAW, kChoose);
+            choose_ = Make(L"BUTTON", (Ordinary() ? Text(L"Choose files", L"Выбрать файлы") : Text(L"Choose file", L"Выбрать файл")), WS_TABSTOP | BS_OWNERDRAW, kChoose);
             section_ = Make(L"STATIC", Text(L"Detected processes", L"Обнаруженные процессы"), SS_LEFT);
             metrics_ = Make(L"STATIC", L"", SS_RIGHT | SS_NOPREFIX);
             list_ = Make(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, kProcessList);
@@ -2342,16 +2390,28 @@ private:
         case WM_DROPFILES: {
             const auto drop = reinterpret_cast<HDROP>(w);
             const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-            if (count) {
-                const UINT length = DragQueryFileW(drop, 0, nullptr, 0);
-                if (length && length < 32767) {
-                    std::wstring name(length + 1, L'\0');
-                    DragQueryFileW(drop, 0, name.data(), static_cast<UINT>(name.size()));
-                    name.resize(length);
-                    Select(name);
-                }
+            if (count && d3Confirming_) d3ConfirmationChanged_ = true;
+            std::vector<std::wstring> paths;
+            if (!d3Executing_ && !d3Confirming_ && !settingsOpen_ &&
+                count && count <= kDiagnosticMaxFiles) {
+                try {
+                    for (UINT i = 0; i < count; ++i) {
+                        const UINT length = DragQueryFileW(drop, i, nullptr, 0);
+                        if (!length || length >= 32767) { paths.clear(); break; }
+                        std::wstring name(length + 1, L'\0');
+                        if (DragQueryFileW(drop, i, name.data(), static_cast<UINT>(name.size())) != length) {
+                            paths.clear(); break;
+                        }
+                        name.resize(length);
+                        paths.push_back(std::move(name));
+                    }
+                } catch (...) { paths.clear(); }
             }
             DragFinish(drop);
+            if (count && !d3Executing_ && !d3Confirming_ && !settingsOpen_) {
+                try { OpenSelectedPaths(paths); }
+                catch (...) { BatchSelectionError(); }
+            }
             return 0;
         }
         case WM_SETTINGCHANGE:
