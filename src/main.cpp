@@ -27,7 +27,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return lockpeek::RunDiagnosticCli({}, folder);
     }
     if (argc == 3 && std::wstring_view(argv[1]) == L"--folder-worker") {
-        const std::wstring folder = argv[2];
+        std::wstring folder;
+        try { folder = argv[2]; }
+        catch (...) { LocalFree(argv); return 5; }
         LocalFree(argv);
         return lockpeek::RunFolderWorker(folder);
     }

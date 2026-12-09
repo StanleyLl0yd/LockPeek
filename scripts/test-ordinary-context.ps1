@@ -182,6 +182,30 @@ try {
         }
         Write-Host 'PASS: actual ordinary folder CLI enumerates direct children, excludes nested scope and identifies held files/alias'
         $folderRows | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath ($Report + '.folder.json') -Encoding utf8
+        $limitedFolder = Join-Path $temp 'bounded enumeration'
+        $emptyFolder = Join-Path $temp 'empty enumeration'
+        $missingFolder = Join-Path $temp 'missing enumeration'
+        New-Item -ItemType Directory -Path $limitedFolder,$emptyFolder | Out-Null
+        for ($i=0; $i -lt 15; $i++) {
+            Set-Content -LiteralPath (Join-Path $limitedFolder "file-$i.txt") -Value 'owned bound fixture'
+        }
+        $process.Dispose()
+        $process = $null
+        $enumerationOut = Join-Path $root 'enumeration.txt'
+        $enumerationErr = Join-Path $root 'enumeration-errors.txt'
+        $arguments = @('--folder-enumeration-fixture', ('"' + $limitedFolder + '"'),
+            ('"' + $emptyFolder + '"'), ('"' + $missingFolder + '"'))
+        $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $enumerationOut -RedirectStandardError $enumerationErr -PassThru
+        if (!$process.WaitForExit(45000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw 'Folder enumeration boundary fixture exceeded deadline'
+        }
+        $enumeration = Get-Content -LiteralPath $enumerationOut
+        $enumeration | Write-Host
+        if ($process.ExitCode -ne 0 -or $enumeration -notcontains 'FOLDER ENUMERATION FAILURES: 0') {
+            throw 'Actual ordinary folder enumeration boundary fixture failed'
+        }
     }
 } finally {
     if ($process) {

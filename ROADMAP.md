@@ -35,7 +35,7 @@ Direction adopted 2026-12-09. The existing M1–M6 milestones, completed evidenc
 | P3 | Deferred features | Reboot-time deletion and other higher-risk or low-value additions are not planned unless a demonstrated user need and a separate safety decision justify them. |
 | M6 | 1.0 and maintenance | Complete mandatory M4/M5 dispositions, real client acceptance, normal qualified release, explicit license/signing decisions and concise user documentation. Do not invent further milestones after the intended product is mature. |
 
-### Active delivery batch: folder diagnostics
+### Active v0.5.1 delivery batch: folder diagnostics
 
 The first multi-file CLI was integrated in #56: 1–8 explicit files, schema-1 JSON Lines, verified identity aliases, ordinary EXE fixture PASS, protected CI PASS. Next add `--diagnose-folder` with bounded nonrecursive enumeration on a retained directory object, 128-bit child identity reconciliation, explicit omissions/limits and the existing shared scan budget. GUI multi-selection, shared-snapshot efficiency and explicit bounded waiting remain next work. #54 is integrated; prior short GUI resource failures are retained and their exact origin is unproven. Client compatibility and final M5 acceptance remain open.
 

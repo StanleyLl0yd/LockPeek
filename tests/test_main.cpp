@@ -2669,6 +2669,30 @@ void D3ClientUiFixture(const std::wstring& exe, bool hosted = false) {
     std::puts("D3 UI: record manual warning, consent and automatic-rescan observations separately.");
     finishApp();
 }
+int FolderEnumerationFixture(wchar_t** argv) {
+    using namespace lockpeek;
+    if (RequireOrdinaryToken() != ERROR_SUCCESS) return 20;
+    const auto limited = RunIsolatedFolder(argv[2], nullptr);
+    Check(!limited.canceled && !limited.timeout && !limited.wire.error &&
+          limited.wire.flags == 1 && limited.wire.count == kFolderMaxFiles &&
+          limited.wire.visited == kFolderMaxFiles + 1 &&
+          !limited.wire.subdirectories && !limited.wire.skipped,
+          "actual ordinary folder enumeration reports file limit instead of full coverage");
+    const auto empty = RunIsolatedFolder(argv[3], nullptr);
+    Check(!empty.wire.error && !empty.canceled && !empty.timeout &&
+          !empty.wire.flags && !empty.wire.count && !empty.wire.visited,
+          "actual ordinary empty folder enumeration has no direct children");
+    const auto missing = RunIsolatedFolder(argv[4], nullptr);
+    Check(missing.wire.error && !missing.wire.count,
+          "actual ordinary missing directory fails without child evidence");
+    volatile LONG canceled = 1;
+    const auto stopped = RunIsolatedFolder(argv[2], &canceled);
+    Check(stopped.canceled && stopped.wire.error && !stopped.wire.count,
+          "actual ordinary folder worker cancellation refuses child evidence");
+    std::printf("FOLDER ENUMERATION FAILURES: %d\n", failures);
+    return failures ? 1 : 0;
+}
+
 int DiagnosticOwnedFixture(wchar_t** argv) {
     using namespace lockpeek;
     if (RequireOrdinaryToken() != ERROR_SUCCESS) return 20;
@@ -2726,6 +2750,8 @@ int wmain(int argc, wchar_t** argv) {
         return DiagnosticOwnedFixture(argv);
     if (argc == 3 && std::wstring_view(argv[1]) == L"--folder-worker")
         return lockpeek::RunFolderWorker(argv[2]);
+    if (argc == 5 && std::wstring_view(argv[1]) == L"--folder-enumeration-fixture")
+        return FolderEnumerationFixture(argv);
     if (argc == 7 && std::wstring_view(argv[1]) == L"--m4c-owned-c1") return M4CScopedChild(argv);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--m4c-ci") {
         failures += M4CScopedEvidenceTests(true);
