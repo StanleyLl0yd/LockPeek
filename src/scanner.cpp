@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "scanner.h"
+#include "folder_diagnostics.h"
 #include "diagnostics.h"
 #include "settings.h"
 #include <algorithm>
@@ -1455,6 +1456,152 @@ int RunD3ReviewWorker(const std::wstring& filename, std::wstring_view identity, 
     } catch (...) { return 5; }
 }
 
+namespace {
+DWORD CheckFolderPath(const std::wstring& path) {
+    if (!RevealPathEligible(path) || GetDriveTypeW(path.substr(0, 3).c_str()) != DRIVE_FIXED)
+        return ERROR_NOT_SUPPORTED;
+    for (size_t end = path.find(L'\\', 3); ; end = path.find(L'\\', end + 1)) {
+        const DWORD attributes = GetFileAttributesW(path.substr(0, end).c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            const DWORD error = GetLastError();
+            return error ? error : ERROR_GEN_FAILURE;
+        }
+        if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            return ERROR_NOT_SUPPORTED;
+        if (end == std::wstring::npos) return ERROR_SUCCESS;
+    }
+}
+bool FolderNameEligible(const std::wstring& folder, std::wstring_view name) {
+    return !name.empty() && name.find_first_of(L"\\/") == std::wstring_view::npos &&
+        name.find(L'\0') == std::wstring_view::npos &&
+        RevealPathEligible(folder + L"\\" + std::wstring(name));
+}
+bool FolderHandleIdentity(HANDLE handle, const std::wstring& folder, FILE_ID_INFO& id) {
+    FILE_ATTRIBUTE_TAG_INFO attributes{};
+    return GetFileType(handle) == FILE_TYPE_DISK &&
+        GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &attributes, sizeof(attributes)) &&
+        (attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        !(attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        FileIdentity(handle, id) && UsableIdentity(IdentityValue(id)) &&
+        SamePath(NormalizePath(folder), NormalizePath(FinalPath(handle)));
+}
+WireFolder FolderFailure(DWORD error) {
+    WireFolder out{};
+    out.size = sizeof(out);
+    out.error = error ? error : ERROR_GEN_FAILURE;
+    return out;
+}
+WireFolder EnumerateFolder(const std::wstring& folder) {
+    if (RequireOrdinaryToken() != ERROR_SUCCESS) return FolderFailure(ERROR_ACCESS_DENIED);
+    const auto pathError = CheckFolderPath(folder);
+    if (pathError) return FolderFailure(pathError);
+    const Handle directory(CreateFileW(folder.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+        kAllFileShares, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!directory.valid()) return FolderFailure(GetLastError());
+    FILE_ID_INFO rootId{};
+    if (!FolderHandleIdentity(directory.get(), folder, rootId))
+        return FolderFailure(ERROR_NOT_SUPPORTED);
+
+    WireFolder out{};
+    out.size = sizeof(out);
+    out.volume = rootId.VolumeSerialNumber;
+    // The documented FileIdExtdDirectoryInfo record supplies 128-bit IDs.
+    // Read only the pinned directory, never descend into child directories.
+    alignas(8) std::array<std::byte, 32768> buffer{};
+    constexpr size_t headerSize = offsetof(FILE_ID_EXTD_DIR_INFO, FileName);
+    bool first = true, finished = false;
+    while (!finished) {
+        buffer.fill(std::byte{});
+        const auto infoClass = first ? FileIdExtdDirectoryRestartInfo : FileIdExtdDirectoryInfo;
+        first = false;
+        if (!GetFileInformationByHandleEx(directory.get(), infoClass,
+            buffer.data(), static_cast<DWORD>(buffer.size()))) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_NO_MORE_FILES) break;
+            return FolderFailure(error);
+        }
+        size_t offset = 0;
+        for (;;) {
+            if (offset > buffer.size() - headerSize) return FolderFailure(ERROR_INVALID_DATA);
+            FILE_ID_EXTD_DIR_INFO entry{};
+            std::memcpy(&entry, buffer.data() + offset, headerSize);
+            const size_t remaining = buffer.size() - offset;
+            const size_t length = entry.FileNameLength;
+            const size_t next = entry.NextEntryOffset;
+            if (!length || length % sizeof(wchar_t) || length > remaining - headerSize ||
+                (next && (next % 8 || next < headerSize + length || next > remaining - headerSize)))
+                return FolderFailure(ERROR_INVALID_DATA);
+            std::wstring name(length / sizeof(wchar_t), L'\0');
+            std::memcpy(name.data(), buffer.data() + offset + headerSize, length);
+            if (name != L"." && name != L"..") {
+                if (out.visited == kFolderMaxEntries) { out.flags = 1; finished = true; break; }
+                ++out.visited;
+                std::array<uint8_t, 16> fileId{};
+                std::memcpy(fileId.data(), entry.FileId.Identifier, fileId.size());
+                if (entry.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_DEVICE)) {
+                    ++out.skipped;
+                } else if (entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    ++out.subdirectories;
+                } else if (!FolderNameEligible(folder, name) ||
+                           std::all_of(fileId.begin(), fileId.end(), [](uint8_t b) { return b == 0; })) {
+                    ++out.skipped;
+                } else {
+                    if (out.count == kFolderMaxFiles) { out.flags = 1; finished = true; break; }
+                    auto& target = out.entries[out.count++];
+                    target.fileId = fileId;
+                    std::copy(name.begin(), name.end(), target.name);
+                }
+            }
+            if (!next) break;
+            offset += next;
+        }
+    }
+    const auto finalError = CheckFolderPath(folder);
+    if (finalError) return FolderFailure(finalError);
+    const Handle fresh(CreateFileW(folder.c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    FILE_ID_INFO freshId{};
+    if (!fresh.valid() || !FolderHandleIdentity(fresh.get(), folder, freshId) ||
+        !SameIdentity(rootId, freshId)) return FolderFailure(ERROR_INVALID_DATA);
+    return out;
+}
+} // namespace
+
+bool ValidFolderWire(const WireFolder& wire, const std::wstring& folder) {
+    if (wire.magic != kFolderMagic || wire.size != sizeof(wire) || wire.flags > 1 ||
+        wire.count > kFolderMaxFiles || wire.visited > kFolderMaxEntries) return false;
+    if (wire.error && (wire.flags || wire.count || wire.visited || wire.subdirectories ||
+                       wire.skipped || wire.volume)) return false;
+    const auto accounted = static_cast<uint64_t>(wire.count) + wire.subdirectories + wire.skipped;
+    if (accounted > wire.visited || wire.visited - accounted > (wire.flags ? 1u : 0u)) return false;
+    if (wire.flags && wire.count != kFolderMaxFiles && wire.visited != kFolderMaxEntries) return false;
+    for (size_t i = 0; i < kFolderMaxFiles; ++i) {
+        const auto& entry = wire.entries[i];
+        const auto end = std::find(std::begin(entry.name), std::end(entry.name), L'\0');
+        const bool known = std::any_of(entry.fileId.begin(), entry.fileId.end(), [](uint8_t b) { return b != 0; });
+        if (i >= wire.count) {
+            if (known || std::any_of(std::begin(entry.name), std::end(entry.name), [](wchar_t c) { return c != 0; }))
+                return false;
+            continue;
+        }
+        if (!known || end == std::end(entry.name)) return false;
+        const std::wstring_view name(entry.name, static_cast<size_t>(end - std::begin(entry.name)));
+        if (!FolderNameEligible(folder, name) ||
+            std::any_of(end, std::end(entry.name), [](wchar_t c) { return c != 0; })) return false;
+        for (size_t j = 0; j < i; ++j)
+            if (name == wire.entries[j].name) return false;
+    }
+    return true;
+}
+int RunFolderWorker(const std::wstring& folder) {
+    WireFolder wire{};
+    try { wire = EnumerateFolder(folder); }
+    catch (const std::bad_alloc&) { wire = FolderFailure(ERROR_NOT_ENOUGH_MEMORY); }
+    catch (...) { wire = FolderFailure(ERROR_GEN_FAILURE); }
+    return WriteAll(GetStdHandle(STD_OUTPUT_HANDLE), &wire, sizeof(wire)) ? 0 : 6;
+}
+
 int RunScanWorker(const std::wstring& filename) {
     ScanResult result{};
     try {
@@ -2082,6 +2229,25 @@ D3ReviewResult RunOwnedD3CloseFixture(HANDLE owned, const std::wstring& filename
     return D3ExecuteConfirmed(filename, selection, image, confirmedFrom, cancel, owned, beforeFinalFile, fixtureContext);
 }
 #endif
+
+FolderResult RunIsolatedFolder(const std::wstring& folder, const volatile LONG* cancel) {
+    FolderResult result{};
+    if (!RevealPathEligible(folder)) {
+        result.wire = FolderFailure(ERROR_INVALID_NAME);
+        return result;
+    }
+    const auto transport = RunWorkerTransport(L" --folder-worker " + QuoteArgument(folder),
+                                              cancel, result.wire, kFolderDeadlineMs);
+    result.canceled = transport.canceled;
+    result.timeout = transport.timeout;
+    if (result.canceled || result.timeout || transport.win32Error) {
+        result.wire = FolderFailure(transport.win32Error ? transport.win32Error :
+            (result.timeout ? ERROR_TIMEOUT : ERROR_CANCELLED));
+    } else if (!ValidFolderWire(result.wire, folder)) {
+        result.wire = FolderFailure(ERROR_INVALID_DATA);
+    }
+    return result;
+}
 
 ScanResult RunIsolatedScan(const std::wstring& filename, const volatile LONG* cancel) {
     WireResult wire{};

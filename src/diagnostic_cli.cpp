@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "diagnostic_cli.h"
+#include "folder_diagnostics.h"
 #include "diagnostics.h"
 #include "settings.h"
 #include "version.h"
@@ -163,8 +164,9 @@ std::string DiagnosticJsonLine(size_t index, std::wstring_view path,
     return out;
 }
 
-int RunDiagnosticCli(std::span<const std::wstring> paths) {
-    if (!ValidDiagnosticPaths(paths)) return 2;
+int RunDiagnosticCli(std::span<const std::wstring> paths, const std::wstring& folder) {
+    if (folder.empty() ? !ValidDiagnosticPaths(paths) :
+        (!paths.empty() || !RevealPathEligible(folder))) return 2;
     if (RequireOrdinaryToken() != ERROR_SUCCESS) return 3;
     HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
     if (!OutputValid(output)) {
@@ -178,9 +180,37 @@ int RunDiagnosticCli(std::span<const std::wstring> paths) {
     Budget budget;
     if (!budget.ready()) return 5;
     try {
+        FolderResult enumeration{};
+        std::vector<std::wstring> folderPaths;
+        bool complete = true;
+        if (!folder.empty()) {
+            enumeration = RunIsolatedFolder(folder, &cliCancel);
+            if (Canceled()) enumeration.canceled = true;
+            if (enumeration.canceled && TimedOut()) enumeration.timeout = true;
+            const auto& wire = enumeration.wire;
+            complete = !wire.error && !wire.flags && !wire.skipped &&
+                !enumeration.canceled && !enumeration.timeout;
+            std::string summary = "{\"schema\":1,\"version\":\"" LOCKPEEK_VERSION_TEXT "\",\"kind\":\"folder\",\"path\":";
+            JsonString(summary, folder);
+            summary += ",\"enumeration_incomplete\":"; Bool(summary, !complete);
+            summary += ",\"win32_error\":" + std::to_string(wire.error);
+            summary += ",\"timed_out\":"; Bool(summary, enumeration.timeout);
+            summary += ",\"canceled\":"; Bool(summary, enumeration.canceled);
+            summary += ",\"limit_reached\":"; Bool(summary, wire.flags != 0);
+            summary += ",\"files_selected\":" + std::to_string(wire.count);
+            summary += ",\"entries_visited\":" + std::to_string(wire.visited);
+            summary += ",\"subdirectories_excluded\":" + std::to_string(wire.subdirectories);
+            summary += ",\"unsupported_entries_skipped\":" + std::to_string(wire.skipped);
+            summary += ",\"recursive\":false,\"directory_handles_inspected\":false,\"lock_release_guaranteed\":false}\n";
+            if (!WriteLine(output, summary)) return 4;
+            if (wire.error || enumeration.canceled || enumeration.timeout) return 1;
+            folderPaths.reserve(wire.count);
+            for (size_t i = 0; i < wire.count; ++i)
+                folderPaths.push_back(folder + L"\\" + wire.entries[i].name);
+            paths = std::span<const std::wstring>(folderPaths);
+        }
         struct Seen { TargetIdentity id; size_t index; };
         std::vector<Seen> seen;
-        bool complete = true;
         for (size_t index = 0; index < paths.size(); ++index) {
             ScanResult result{};
             if (!Canceled()) result = RunIsolatedScan(paths[index], &cliCancel);
@@ -189,6 +219,19 @@ int RunDiagnosticCli(std::span<const std::wstring> paths) {
             // be represented as a complete observation.
             if (Canceled()) { result.canceled = true; result.partial = true; }
             if (result.canceled && TimedOut()) result.timeout = true;
+            // Do not attribute a later scan of a replaced pathname to the
+            // enumerated child. A file ID is still only point-in-time evidence.
+            if (!folder.empty() && !result.canceled && !result.timeout &&
+                !result.win32Error && !result.ntstatus &&
+                (!DiagnosticIdentityKnown(result) || result.targetVolume != enumeration.wire.volume ||
+                 result.targetFileId != enumeration.wire.entries[index].fileId)) {
+                result.hits.clear();
+                result.targetIdentityAvailable = false;
+                result.targetVolume = 0;
+                result.targetFileId = {};
+                result.win32Error = ERROR_INVALID_DATA;
+                result.partial = true;
+            }
             int duplicateOf = -1;
             if (DiagnosticIdentityKnown(result) && !result.win32Error && !result.ntstatus &&
                 !result.timeout && !result.canceled) {

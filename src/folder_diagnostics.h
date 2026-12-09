@@ -1,0 +1,36 @@
+#pragma once
+#include "scanner.h"
+
+namespace lockpeek {
+// Bounded direct-child enumeration; no directory traversal or action authority.
+// The fixed reply fits the existing isolated worker pipe.
+inline constexpr uint32_t kFolderMagic = 0x31464b4c; // LKF1
+inline constexpr unsigned kFolderMaxFiles = 14;
+inline constexpr unsigned kFolderMaxEntries = 2048;
+inline constexpr DWORD kFolderDeadlineMs = 8000;
+struct FolderEntry {
+    std::array<uint8_t, 16> fileId{};
+    wchar_t name[MAX_PATH]{};
+};
+struct WireFolder {
+    uint32_t magic = kFolderMagic;
+    uint32_t size = 0;
+    uint32_t error = ERROR_SUCCESS;
+    uint32_t flags = 0; // bit 0: enumeration limit reached
+    uint32_t count = 0;
+    uint32_t visited = 0;
+    uint32_t subdirectories = 0;
+    uint32_t skipped = 0; // reparse, unsupported path/identity, offline
+    uint64_t volume = 0;
+    FolderEntry entries[kFolderMaxFiles]{};
+};
+static_assert(sizeof(WireFolder) <= 8192);
+bool ValidFolderWire(const WireFolder& wire, const std::wstring& folder);
+int RunFolderWorker(const std::wstring& folder);
+struct FolderResult {
+    WireFolder wire{};
+    bool canceled = false;
+    bool timeout = false;
+};
+FolderResult RunIsolatedFolder(const std::wstring& folder, const volatile LONG* cancel);
+}

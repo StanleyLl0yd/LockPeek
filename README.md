@@ -32,7 +32,7 @@ After a completed scan with verified target identity, select **DELETE access** t
 
 First save work and try closing the recognized ordinary application normally. In standard mode, the row menu provides **Review application close…** for read-only identity/holder observations. To request **Force close…**, explicitly enable it in Settings (off by default). Only one selected eligible current-user/session application can be terminated; the default response to the warning is No. System, protected, critical, reported service, own-image and incompatible-token targets are refused; unavailable identity, role, access or holder evidence refuses. The user must recognize the exact ordinary application and rule out security/service roles. Windows cannot classify every role automatically. The executor rechecks process, actual ordinary access, current token, selected-file identity and recent positive holder evidence immediately before action. These observations cannot atomically freeze the file namespace or process state. Forced termination can lose data and corrupt files; it is not guaranteed to release a lock. The result is reported and the same file rescanned. No elevation, automatic or bulk action, or forced foreign-handle closure. See [limitations](docs/LIMITATIONS.md).
 
-### Read-only multi-file diagnostic CLI (v0.5.0 candidate)
+### Read-only multi-file diagnostic CLI (introduced in v0.5.0)
 
 Use the same portable EXE with redirected stdout and explicit, absolute drive-letter file paths (1–8, no wildcards, directories, device aliases, UNC or alternate data streams). The standard-user CLI never invokes GUI, elevation, DELETE-access, D3 or D4. Each input receives a separate JSON Lines schema-1 observation, including verified file identity when obtainable, PID/creation identity and match method, optional process metadata, incomplete/error/canceled/timeout state and no lock-release guarantee. Repeated verified file identities (including hard links) reference the earlier zero-based input index via duplicate_of; observations remain separate and time-dependent. Numeric 64-bit identities are strings. Long metadata is explicitly marked truncated. The initial implementation uses one existing isolated scan per path, not one shared system snapshot.
 
@@ -44,7 +44,16 @@ Get-Content .\result.jsonl -Encoding utf8 | ForEach-Object { ConvertFrom-Json $_
 $p.ExitCode
 ~~~
 
-Exit codes: 0 = all observations complete (not proof of release); 1 = at least one incomplete/error/canceled/timeout observation; 2 = invalid input; 3 = nonordinary or unverified token; 4 = unavailable or failed stdout; 5 = internal failure. Scan work has a shared 120-second cancellation budget plus bounded worker teardown; an output consumer must drain stdout. Remaining inputs are reported canceled after cancellation. Ctrl+C/Break is supported when a console is attached; otherwise use the fixed budget. These are point-in-time observations, not live monitoring or action authority. Folder enumeration, GUI multi-selection, shared snapshot optimization and explicit bounded waiting remain planned.
+Exit codes: 0 = all observations complete (not proof of release); 1 = at least one incomplete/error/canceled/timeout observation; 2 = invalid input; 3 = nonordinary or unverified token; 4 = unavailable or failed stdout; 5 = internal failure. Scan work has a shared 120-second cancellation budget plus bounded worker teardown; an output consumer must drain stdout. Remaining inputs are reported canceled after cancellation. Ctrl+C/Break is supported when a console is attached; otherwise use the fixed budget. These are point-in-time observations, not live monitoring or action authority. GUI multi-selection, shared snapshot optimization and explicit bounded waiting remain planned.
+
+### Direct folder diagnostic CLI (v0.5.1 candidate)
+
+~~~powershell
+$p = Start-Process -FilePath .\LockPeek.exe -ArgumentList '--diagnose-folder "C:\Data"' -RedirectStandardOutput .\folder.jsonl -Wait -PassThru
+Get-Content .\folder.jsonl -Encoding utf8 | ForEach-Object { ConvertFrom-Json $_ }
+~~~
+
+A separate isolated worker enumerates the immediate children of an explicitly selected local fixed-drive directory (absolute supported path, no trailing slash, no drive root, no known reparse ancestors). Up to 14 regular files and 2048 directory entries, with the same shared scan budget. A schema-1 folder summary precedes individual file observations; it states enumeration errors, omitted subdirectories, skipped unsupported entries and limits. Subdirectories are outside this nonrecursive scope; handles to the directory itself are not inspected. Each selected file is scanned through the existing scanner and must match its enumerated volume and 128-bit File ID before holder evidence is attributed. Changed/unverifiable identity is an incomplete error. Enumeration and file observations are not atomic; file IDs may be reused, paths may change and directory entries can appear/disappear. Files beyond bounds or with unsupported identities are not silently reported as clear. No directory mutations or destructive actions. Exit 0 requires complete enumeration within the stated scope and complete per-file observations; exit 1 indicates incompleteness, error or cancellation. The explicit-file CLI remains unchanged.
 
 ## About, relocation and removal
 

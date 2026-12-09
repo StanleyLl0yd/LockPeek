@@ -7,6 +7,7 @@
 #include "../src/wait_observation.h"
 #include "../src/diagnostics.h"
 #include "../src/diagnostic_cli.h"
+#include "../src/folder_diagnostics.h"
 #include "../src/completion_slot.h"
 #include "../src/app.h"
 #include "../src/integration_lock.h"
@@ -357,6 +358,40 @@ void ServiceWireTests() {
     Check(!ValidServiceWire(wire, request), "reject SCM reply size mismatch");
 }
 
+void FolderWireTests() {
+    using namespace lockpeek;
+    const std::wstring folder = L"C:\\Data";
+    WireFolder valid{};
+    valid.size = sizeof(valid);
+    valid.volume = 1;
+    valid.count = 1;
+    valid.visited = 3;
+    valid.subdirectories = 1;
+    valid.skipped = 1;
+    valid.entries[0].fileId[0] = 9;
+    wcscpy_s(valid.entries[0].name, L"file.txt");
+    Check(ValidFolderWire(valid, folder), "folder worker accepts bounded direct child and counts");
+    auto bad = valid;
+    wcscpy_s(bad.entries[0].name, L"..\\file.txt");
+    Check(!ValidFolderWire(bad, folder), "folder worker rejects escaping child path");
+    bad = valid;
+    bad.entries[0].fileId = {};
+    Check(!ValidFolderWire(bad, folder), "folder worker rejects unknown child identity");
+    bad = valid;
+    bad.count = kFolderMaxFiles + 1;
+    Check(!ValidFolderWire(bad, folder), "folder worker rejects excess count");
+    bad = valid;
+    bad.visited = 2;
+    Check(!ValidFolderWire(bad, folder), "folder worker rejects inconsistent enumeration counts");
+    bad = valid;
+    bad.entries[1] = valid.entries[0];
+    ++bad.count; ++bad.visited;
+    Check(!ValidFolderWire(bad, folder), "folder worker rejects duplicate child name");
+    bad = valid;
+    bad.flags = 1;
+    Check(!ValidFolderWire(bad, folder), "folder worker rejects invented limit crossing");
+}
+
 void DiagnosticCliTests() {
     using namespace lockpeek;
     const std::vector<std::wstring> paths{L"C:\\file.txt", L"C:\\два файла.txt"};
@@ -398,6 +433,7 @@ void DiagnosticCliTests() {
 
 void UnitTests() {
     DiagnosticCliTests();
+    FolderWireTests();
     ServiceWireTests();
     {
         const lockpeek::IntegrationLock owner;
@@ -2633,6 +2669,30 @@ void D3ClientUiFixture(const std::wstring& exe, bool hosted = false) {
     std::puts("D3 UI: record manual warning, consent and automatic-rescan observations separately.");
     finishApp();
 }
+int FolderEnumerationFixture(wchar_t** argv) {
+    using namespace lockpeek;
+    if (RequireOrdinaryToken() != ERROR_SUCCESS) return 20;
+    const auto limited = RunIsolatedFolder(argv[2], nullptr);
+    Check(!limited.canceled && !limited.timeout && !limited.wire.error &&
+          limited.wire.flags == 1 && limited.wire.count == kFolderMaxFiles &&
+          limited.wire.visited == kFolderMaxFiles + 1 &&
+          !limited.wire.subdirectories && !limited.wire.skipped,
+          "actual ordinary folder enumeration reports file limit instead of full coverage");
+    const auto empty = RunIsolatedFolder(argv[3], nullptr);
+    Check(!empty.wire.error && !empty.canceled && !empty.timeout &&
+          !empty.wire.flags && !empty.wire.count && !empty.wire.visited,
+          "actual ordinary empty folder enumeration has no direct children");
+    const auto missing = RunIsolatedFolder(argv[4], nullptr);
+    Check(missing.wire.error && !missing.wire.count,
+          "actual ordinary missing directory fails without child evidence");
+    volatile LONG canceled = 1;
+    const auto stopped = RunIsolatedFolder(argv[2], &canceled);
+    Check(stopped.canceled && stopped.wire.error && !stopped.wire.count,
+          "actual ordinary folder worker cancellation refuses child evidence");
+    std::printf("FOLDER ENUMERATION FAILURES: %d\n", failures);
+    return failures ? 1 : 0;
+}
+
 int DiagnosticOwnedFixture(wchar_t** argv) {
     using namespace lockpeek;
     if (RequireOrdinaryToken() != ERROR_SUCCESS) return 20;
@@ -2667,8 +2727,10 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
     si.StartupInfo.hStdInput = input.get();
     si.StartupInfo.hStdError = error.get();
     si.lpAttributeList = attributes;
-    std::wstring command = QuoteArgument(argv[2]) + L" --diagnose";
-    for (int i = 3; i <= 6; ++i) command += L" " + QuoteArgument(argv[i]);
+    const bool folder = std::wstring_view(argv[1]) == L"--cli-folder-fixture";
+    std::wstring command = QuoteArgument(argv[2]) + (folder ? L" --diagnose-folder" : L" --diagnose");
+    if (folder) command += L" " + QuoteArgument(argv[5]);
+    else for (int i = 3; i <= 6; ++i) command += L" " + QuoteArgument(argv[i]);
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(argv[2], command.data(), nullptr, nullptr, TRUE,
                         CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
@@ -2683,8 +2745,13 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc == 7 && std::wstring_view(argv[1]) == L"--cli-owned-fixture")
+    if ((argc == 7 && std::wstring_view(argv[1]) == L"--cli-owned-fixture") ||
+        (argc == 6 && std::wstring_view(argv[1]) == L"--cli-folder-fixture"))
         return DiagnosticOwnedFixture(argv);
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--folder-worker")
+        return lockpeek::RunFolderWorker(argv[2]);
+    if (argc == 5 && std::wstring_view(argv[1]) == L"--folder-enumeration-fixture")
+        return FolderEnumerationFixture(argv);
     if (argc == 7 && std::wstring_view(argv[1]) == L"--m4c-owned-c1") return M4CScopedChild(argv);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--m4c-ci") {
         failures += M4CScopedEvidenceTests(true);
