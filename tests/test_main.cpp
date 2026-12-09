@@ -1887,6 +1887,27 @@ bool RecheckOwnedFile(HWND window, const Child& child) {
         SendMessageTimeoutW(list, LVM_GETITEMCOUNT, 0, 0,
             SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &rows) && rows > 0;
 }
+bool SnapshotOwnedGui(const Child& child, bool live, DWORD& threads, DWORD& childEntries);
+bool ReportOwnedGuiHandleTypes(HWND window, const Child& child, const char* label, unsigned scans);
+bool ReportOwnedGuiThreadCount(HWND window, const Child& child, const char* stage,
+                               unsigned scans, DWORD observed);
+
+// Diagnostic-only observations of the retained test child. They never turn a
+// failed resource bound into a pass or select a different baseline.
+void ReportShortGuiResources(HWND window, const Child& child, const char* stage, unsigned scans) {
+    GuiResources sample{};
+    DWORD threads = 0, children = 0;
+    if (!SampleGuiResources(child, window, sample) ||
+        !SnapshotOwnedGui(child, true, threads, children)) {
+        std::printf("RESOURCE diagnostic unavailable stage=%s scans=%u\n", stage, scans);
+        return;
+    }
+    std::printf("RESOURCE diagnostic stage=%s scans=%u handles=%lu GDI=%lu USER=%lu threads=%lu child_entries=%lu\n",
+        stage, scans, sample.handles, sample.gdi, sample.user, threads, children);
+    ReportOwnedGuiHandleTypes(window, child, stage, scans);
+    ReportOwnedGuiThreadCount(window, child, stage, scans, threads);
+    std::fflush(stdout);
+}
 void GuiResourceGrowthSmoke(HWND window, const Child& child) {
     const auto scan = [&]() { return RecheckOwnedFile(window, child); };
     GuiResources baseline{};
@@ -1895,6 +1916,7 @@ void GuiResourceGrowthSmoke(HWND window, const Child& child) {
     if (!warmed) return;
     std::printf("RESOURCE baseline: handles=%lu GDI=%lu USER=%lu\n",
         baseline.handles, baseline.gdi, baseline.user);
+    ReportShortGuiResources(window, child, "short-baseline", 0);
     bool bounded = true;
     for (unsigned i = 1; i <= 8; ++i) {
         GuiResources sample{};
@@ -1903,12 +1925,22 @@ void GuiResourceGrowthSmoke(HWND window, const Child& child) {
         if (!ok) return;
         std::printf("RESOURCE scan %u: handles=%lu GDI=%lu USER=%lu\n",
             i, sample.handles, sample.gdi, sample.user);
-        bounded = bounded &&
+        const bool within =
             static_cast<unsigned long long>(sample.handles) <= baseline.handles + 2ULL &&
             static_cast<unsigned long long>(sample.gdi) <= baseline.gdi + 2ULL &&
             static_cast<unsigned long long>(sample.user) <= baseline.user + 2ULL;
+        if (bounded && !within)
+            ReportShortGuiResources(window, child, "short-first-crossing", i);
+        bounded = bounded && within;
     }
     Check(bounded, "owned GUI kernel/GDI/USER resource growth stays within two objects");
+    if (!bounded) {
+        ReportShortGuiResources(window, child, "short-final", 8);
+        Sleep(1000);
+        ReportShortGuiResources(window, child, "short-idle1", 8);
+        Sleep(9000);
+        ReportShortGuiResources(window, child, "short-idle10", 8);
+    }
 }
 enum class ResourceSoak { None, Smoke, Sustained, FailureFixture };
 struct GuiSoakSample {
