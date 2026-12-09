@@ -1254,7 +1254,15 @@ WireDeleteProbe ObserveD3FinalFile(const std::wstring& filename, const TargetIde
     if (!fresh.valid()) return PreflightError(GetLastError());
     const auto verified = CheckProbeHandle(fresh.get(), expected);
     if (verified.error) return verified;
-    if (!D3NoThreadToken() || !D3TokenUnchanged(caller.get(), facts))
+    const auto freshResolved = NormalizePath(FinalPath(fresh.get()));
+    if (freshResolved.empty() || !SamePath(NormalizePath(filename), freshResolved))
+        return ValidationFailure(ERROR_NOT_SUPPORTED);
+    const auto finalPathError = CheckProbePath(filename);
+    if (finalPathError) return ValidationFailure(finalPathError);
+    raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) return PreflightError(GetLastError());
+    const Handle currentCaller(raw);
+    if (!D3NoThreadToken() || !D3TokenUnchanged(currentCaller.get(), facts))
         return PreflightError(ERROR_ACCESS_DENIED);
     return verified;
 }
@@ -2037,6 +2045,7 @@ D3ReviewResult D3ExecuteConfirmed(const std::wstring& filename, const D3Selectio
         !D3SameTokenObservation(final.caller, atAction.caller) ||
         !D3SameTokenObservation(final.target, atAction.target))
         return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+    if (D3Image(action.get()) != image) return {D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA};
     if (!authorized() || D3Canceled(cancel) || !D3Fresh(confirmedFrom, 30000) || !D3Fresh(ready.observedAt, kD3PreflightFreshMs))
         return {D3ReviewStatus::Canceled, ERROR_CANCELLED};
     // Point-in-time file/holder/role checks cannot freeze the namespace.

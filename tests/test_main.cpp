@@ -250,11 +250,13 @@ void D3OwnedExecutionFixture(bool requireOrdinary, bool replacementCase) {
           WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "D3 changed file refuses actual request");
     // A real unrelated file with its own valid ID is not a holder observation.
     const std::wstring other = files.data + L"-not-held";
+    bool createdOther = false;
     {
         const Handle data(CreateFileW(other.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
             FILE_SHARE_DELETE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        createdOther = data.good();
         FILE_ID_INFO native{};
-        const bool captured = data.good() && GetFileInformationByHandleEx(data.get(), FileIdInfo, &native, sizeof(native));
+        const bool captured = createdOther && GetFileInformationByHandleEx(data.get(), FileIdInfo, &native, sizeof(native));
         Check(captured, "create independent owned non-held file identity");
         if (captured) {
             auto unrelated = selection;
@@ -266,7 +268,8 @@ void D3OwnedExecutionFixture(bool requireOrdinary, bool replacementCase) {
                   "D3 actual executor refuses absent positive selected holder");
         }
     }
-    Check(DeleteFileW(other.c_str()) != FALSE, "remove independent owned non-held file");
+    if (createdOther) Check(DeleteFileW(other.c_str()) != FALSE, "remove independent owned non-held file");
+    else return; // a pre-existing path is not ours to delete
     const auto outcome = RunOwnedD3CloseFixture(child.p, files.data, selection, image, nullptr);
     DWORD code = 0;
     const bool exited = WaitForSingleObject(child.p, 0) == WAIT_OBJECT_0 &&
