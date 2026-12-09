@@ -30,7 +30,6 @@ if ($root -notmatch '^[A-Za-z]:\\' -or $root.Length -gt 200) { throw 'Unsupporte
 New-Item -ItemType Directory -Path $root | Out-Null
 $streams = [System.Collections.Generic.List[System.IO.FileStream]]::new()
 $records = [System.Collections.Generic.List[object]]::new()
-$sequence = 0
 $ownedFiles = [System.Collections.Generic.List[string]]::new()
 $ownedDirectories = [System.Collections.Generic.List[string]]::new()
 function PlainDirectory([string]$Path) {
@@ -48,33 +47,57 @@ function PlainAncestors([string]$Path) {
 }
 
 function Invoke-Observation([string]$Mode, [string[]]$Paths, [string]$Directory) {
-    $script:sequence++
-    $stdout = Join-Path $root ("out-$script:sequence.jsonl")
-    $stderr = Join-Path $root ("err-$script:sequence.txt")
     PlainAncestors $root
-    if (Test-Path -LiteralPath $stdout) { throw 'Unexpected output path collision' }
-    if (Test-Path -LiteralPath $stderr) { throw 'Unexpected error path collision' }
-    $ownedFiles.Add($stdout)
-    $ownedFiles.Add($stderr)
     if ($Mode -eq 'folder') {
         $argument = '--diagnose-folder "' + $Directory + '"'
     } else {
         $argument = '--diagnose ' + (($Paths | ForEach-Object { '"' + $_ + '"' }) -join ' ')
     }
+    # Own the process reference directly. Windows PowerShell 5.1
+    # Start-Process -PassThru can lose the exit-code observation.
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $exePath
+    $start.Arguments = $argument
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $start
+    $started = $false
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    $process = Start-Process -FilePath $exePath -ArgumentList $argument -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
     try {
-        if (!$process.WaitForExit(150000)) {
-            # Only the retained Process instance launched by this fixture.
-            $process.Kill()
-            [void]$process.WaitForExit(5000)
-            throw 'Observation exceeded process deadline'
-        }
+        $started = $process.Start()
+        if (!$started) { throw 'Observation process not started' }
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit(150000)) { throw 'Observation exceeded process deadline' }
+        if (!$output.Wait(5000) -or !$errors.Wait(5000)) { throw 'Observation output drain exceeded deadline' }
         $clock.Stop()
-        if ($process.ExitCode -notin @(0,1)) { throw "Observation failed: exit $($process.ExitCode)" }
         $exitCode = $process.ExitCode
-    } finally { $process.Dispose() }
-    $rows = @(Get-Content -LiteralPath $stdout -Encoding utf8 | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+        if ($null -eq $exitCode -or $exitCode -notin @(0,1)) {
+            $detail = $errors.Result
+            if ($detail.Length -gt 1024) { $detail = $detail.Substring(0,1024) }
+            throw "Observation failed: mode=$Mode exit=$exitCode stderr=$detail"
+        }
+        $jsonLines = $output.Result
+    } finally {
+        try {
+            if ($started -and !$process.HasExited) {
+                # Only the retained process created by this fixture.
+                $process.Kill()
+                [void]$process.WaitForExit(5000)
+            }
+        } finally { $process.Dispose() }
+    }
+    $reader = [IO.StringReader]::new($jsonLines)
+    try {
+        $rows = @(while ($null -ne ($line = $reader.ReadLine())) {
+            ConvertFrom-Json -InputObject $line
+        })
+    } finally { $reader.Dispose() }
     if ($Mode -eq 'folder') {
         if ($rows.Count -ne ($Paths.Count + 1) -or $rows[0].kind -ne 'folder' -or
             $rows[0].path -cne $Directory -or $rows[0].files_selected -ne $Paths.Count -or

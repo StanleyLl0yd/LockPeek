@@ -291,6 +291,24 @@ try {
             (Get-FileHash -LiteralPath $second).Hash -ne $secondHash) {
             throw 'Actual ordinary folder GUI fixture failed or changed files'
         }
+        $process.Dispose()
+        $process = $null
+        $menuOut = Join-Path $root 'menu-stdout.txt'
+        $menuErr = Join-Path $root 'menu-stderr.txt'
+        $arguments = @('--explorer-menu-fixture', ('"' + $appExe + '"'))
+        $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $menuOut -RedirectStandardError $menuErr -PassThru
+        if (!$process.WaitForExit(90000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw 'Ordinary Explorer menu fixture exceeded deadline'
+        }
+        $menuResults = @(Get-Content -LiteralPath $menuOut)
+        $menuResults | Write-Host
+        Get-Content -LiteralPath $menuErr | Write-Host
+        $menuResults | Set-Content -LiteralPath ($Report + '.menu.txt') -Encoding utf8
+        if ($process.ExitCode -ne 0 -or $menuResults -notcontains 'EXPLORER MENU FAILURES: 0') {
+            throw 'Actual ordinary Explorer menu fixture failed'
+        }
         # Exercise the optional benchmark on the exact built application,
         # in the existing disposable ordinary account. No performance gate.
         $process.Dispose()
@@ -332,24 +350,6 @@ try {
         }
         Copy-Item -LiteralPath $benchmarkReport -Destination ($Report + '.benchmark.json')
         Write-Host 'PASS: actual ordinary benchmark records same-binary three-file comparison'
-        $process.Dispose()
-        $process = $null
-        $menuOut = Join-Path $root 'menu-stdout.txt'
-        $menuErr = Join-Path $root 'menu-stderr.txt'
-        $arguments = @('--explorer-menu-fixture', ('"' + $appExe + '"'))
-        $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $menuOut -RedirectStandardError $menuErr -PassThru
-        if (!$process.WaitForExit(90000)) {
-            $process.Kill()
-            [void]$process.WaitForExit(5000)
-            throw 'Ordinary Explorer menu fixture exceeded deadline'
-        }
-        $menuResults = @(Get-Content -LiteralPath $menuOut)
-        $menuResults | Write-Host
-        Get-Content -LiteralPath $menuErr | Write-Host
-        $menuResults | Set-Content -LiteralPath ($Report + '.menu.txt') -Encoding utf8
-        if ($process.ExitCode -ne 0 -or $menuResults -notcontains 'EXPLORER MENU FAILURES: 0') {
-            throw 'Actual ordinary Explorer menu fixture failed'
-        }
     }
 } finally {
     if ($process) {
