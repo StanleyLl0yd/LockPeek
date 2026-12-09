@@ -73,6 +73,23 @@ try {
         if ($output -notcontains $marker) { throw "Missing required ordinary result: $marker" }
     }
     Write-Host 'Ordinary owned-target D3 backend and native UI PASS (hosted Windows Server; clean Win10/11 client matrix not tested)'
+    $process.Dispose()
+    $process = $null
+    $d4Out = Join-Path $root 'd4-owned.txt'
+    $d4Err = Join-Path $root 'd4-owned-errors.txt'
+    $process = Start-Process -FilePath $exe -ArgumentList '--m4d-owned-baseline' -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $d4Out -RedirectStandardError $d4Err -PassThru
+    if (!$process.WaitForExit(100000)) {
+        $process.Kill()
+        [void]$process.WaitForExit(5000)
+        throw 'D4 owned baseline exceeded deadline'
+    }
+    $d4Results = @(Get-Content -LiteralPath $d4Out)
+    $d4Results | Write-Host
+    Get-Content -LiteralPath $d4Err | Write-Host
+    $d4Results | Set-Content -LiteralPath ($Report + '.d4-owned.txt') -Encoding utf8
+    if ($process.ExitCode -ne 0 -or $d4Results -notcontains 'D4 OWNED BASELINE FAILURES: 0') {
+        throw 'D4 owned baseline did not qualify'
+    }
     if ($App) {
         $appExe = Join-Path $root 'LockPeek.exe'
         Copy-Item -LiteralPath (Resolve-Path -LiteralPath $App).Path -Destination $appExe
