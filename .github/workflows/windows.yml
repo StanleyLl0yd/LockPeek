@@ -81,6 +81,10 @@ jobs:
           New-Item -Force -ItemType Directory '.artifacts' | Out-Null
           & .\x64\Release\LockPeekTests.exe 2>&1 | Tee-Object -FilePath '.artifacts/tests.txt'
           if ($LASTEXITCODE -ne 0) { throw "LockPeekTests failed: $LASTEXITCODE" }
+      - name: Ordinary local-account native D3 backend and UI (owned fixtures only)
+        shell: pwsh
+        run: |
+          ./scripts/test-ordinary-context.ps1 -Runner './x64/Release/LockPeekTests.exe' -Report '.artifacts/ordinary-d3.txt'
       - name: Hosted runner GUI startup and idle footprint (not clean Win10/11 QA)
         shell: pwsh
         run: |
@@ -167,7 +171,7 @@ jobs:
           ./scripts/test-release-verification.ps1
           ./scripts/test-owned-process.ps1 -Exe (Resolve-Path './x64/Release/LockPeek.exe').Path
       - name: Publish unsigned build and diagnostics (not a GitHub Release)
-        if: ${{ always() && steps.build.outcome == 'success' }}
+        if: ${{ success() && steps.build.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: LockPeek-Windows-x64-unsigned

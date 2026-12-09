@@ -1,13 +1,13 @@
 # LockPeek roadmap
 
-Status: 2026-12-08. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. No forced termination/handle closure in existing releases; M4-C is the explicitly authorized, opt-in research and staged implementation exception subject to separate production safety gates. File ownership evidence is not proof of a deletion lock.
+Status: 2026-12-09. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. v0.3.5 remains the published baseline; v0.4.0 is the candidate for default-off confirmed D3. D4 foreign-handle closure remains NO-GO. File ownership evidence is not proof of a deletion lock.
 
 | Milestone | Target | Status |
 | --- | --- | --- |
 | M1 | 0.1.0–0.1.7 | Core scanner, privilege handling and performance: accepted on owner workload |
 | M2 | 0.1.8–0.1.11 | Native UI, tray, Explorer integration: core client acceptance passed; remaining client matrix in #2 |
 | M3 | 0.2.x | Development published through 0.2.3; client acceptance pending in #2 |
-| M4 | 0.3.x | A/B published through 0.3.1; 0.3.3 integrates M5 remediation and client UI/report fixes; v0.3.3 ordinary release published and publicly byte-verified; v0.3.4 published with SCM isolation; v0.3.5 candidate adds manual-close guidance (#51); client acceptance pending; M4-C staged implementation authorized, test-only C0/C1 research in draft #46, production NO-GO (#22, #28, #32) |
+| M4 | 0.3.x | A/B published through 0.3.1; 0.3.3 integrates M5 remediation and client UI/report fixes; v0.3.3 ordinary release published and publicly byte-verified; v0.3.4 published with SCM isolation; v0.3.5 published with manual-close guidance (#51); v0.4.0 confirmed D3 candidate in #46 with actual ordinary-account tests; D4 remains NO-GO (#22, #28, #32) |
 | M5 | 0.9.x | Static code/security passes and initial remediation integrated; SCM isolation integrated after two successful hosted sustained screens; exact predecessor binaries passed hosted sustained qualification; v0.3.4 exact published binary sustained hosted qualification PASS; historical thread-screen FAIL, client qualification and final acceptance remain open (#31) |
 | M6 | 1.0.0 | Blocked on mandatory M4/M5 disposition and acceptance; license and signing decision pending |
 
@@ -26,14 +26,14 @@ Tracked in [#22](https://github.com/StanleyLl0yd/LockPeek/issues/22).
 
 - [x] M4-A (0.3.0 published; client acceptance pending in #2): diagnostic reason reporting, process details, copy path, ordinary-user Explorer location selection and report usability.
 - [ ] M4-B (0.3.1 published, #28): separate explicit non-mutating DELETE-access diagnostic; isolated worker, pinned identity and separate path-level failure observations. Engineering qualification and publication complete; actual client acceptance remains pending.
-- [ ] M4-C (#32): evaluate optional manual process termination and individual file-handle closure. Owner authorized staged implementation on 2026-12-04; C0/C1 remain open after separate-session technical reviews. D3 process termination and D4 handle closure are separately NO-GO for production until their applicable review, target-class, implementation and release gates pass. Mandatory safety requirements:
+- [ ] M4-C (#32): implement and qualify optional confirmed process termination (D3) for the next ordinary release; D4 foreign-handle closure remains a distinct unresolved safety gate. Mandatory safety requirements:
   - Off by default; separate explicit opt-in in Settings and confirmation for every action with data-loss and instability warnings.
   - Revalidate process and selected file/handle identity immediately before acting; refuse stale or ambiguous targets. Document residual races; do not ship handle closure if the safety gate cannot be met.
   - Refuse critical, protected, system and security-service targets. Respect Windows access restrictions; no bypass of protection or privilege boundaries.
   - No automatic destructive actions or bulk closure/termination. Re-scan and report actual outcome, retaining uncertainty.
-  - Dedicated negative tests, isolated disposable-process tests, security review and explicit client acceptance before publication.
+  - Dedicated negative tests, real isolated disposable-process tests in ordinary context, actual native confirmation-to-rescan regression and protected release qualification. Keep client-platform evidence distinct; do not claim clean client acceptance from hosted runs.
 
-M4-C is not an implemented production feature. [Owner-ratified D3 policy](https://github.com/StanleyLl0yd/LockPeek/issues/32#issuecomment-7482041338) supports eligible same-user/session applications without name/version allowlists, with explicit exclusions, no new privileges, normal close first and separate global/selected-target evidence. Draft #46 contains only a test specification and owned read-only fixtures. Separate-session technical reviews found synthetic E05 fidelity PASS but real E05 OPEN. Historical exact runner at `1047cacc5b7b717cacfaa93f587e92fd2588bc0f`: Windows 11 ordinary-context owner-supplied 32/32 PASS with matching manifest/runner hash; Windows 10 owner-reported PASS without documentary verification. No approved production target class, ordinary action-context contract, complete selected-target evidence or actual confirmation lifecycle; C0/C1 OPEN, C2 not started. D4 requires a distinct lifetime/risk decision. Keep this work separate from ordinary releases. Current exact HEAD/checks are tracked in #46 and the #32 checkpoint.
+The [owner-ratified D3 policy](https://github.com/StanleyLl0yd/LockPeek/issues/32#issuecomment-7541999302) admits eligible ordinary same-user/session applications without a name/version allowlist. It requires informed human role recognition plus machine exclusions and fail-closed technical checks, never user consent alone. #46 implements real selected-holder review, final-file revalidation, explicit default-off single-target operation, outcome and rescan. The [simplified release direction](https://github.com/StanleyLl0yd/LockPeek/issues/32#issuecomment-7545968149) replaces separate reviewer rounds and special encrypted delivery with normal implementation, testing and numbered releases. Actual ordinary backend and native UI tests are required in normal CI. Clean Windows 10/11 client results and final M5 acceptance remain separate; D4 is not included. Historical reviews and evidence remain in #32/#46 and M4C_IMPLEMENTATION.md.
 
 ## M5 — Repository assurance and runtime verification (0.9.x)
 
@@ -55,3 +55,8 @@ Tracked in [#31](https://github.com/StanleyLl0yd/LockPeek/issues/31). Separate s
 ## Gates
 
 Protected squash merge only after exact-head Windows and stable MSVC C++23 checks. Qualify release artifacts and source tree before publishing a full numeric release. Record actual client evidence in #2; never infer PASS from a hosted runner or release alone. Preserve scanner/IPC behavior unless a separately scoped diagnostic change requires it.
+
+
+### v0.4.0 release qualification update
+
+The owner superseded separate independent-review rounds, encrypted packages and repeated routine approvals (#32 comment 7545968149). Normal protected CI and numbered GitHub Releases apply. The actual ordinary-context D3 backend on 3b6f087 (Windows native 48268298800/job 148179254028) demonstrated owned exit, final-boundary file replacement refusal, canceled/expired/stale/no-holder refusals and exact-file rescan. The overall run failed three retired PSS experimental discovery checks (ERROR_ACCESS_DENIED); PSS is not used by D3. Replace those assertions with the actual production selected-holder observation and retain the independent known-slot and denied-right checks. The current candidate enables D3 only for a normal release that passes actual ordinary-account C1/backend and native confirmation-to-rescan regression, plus existing protected CI and publisher gates. The automated test drives only the same-thread native dialogs for a disposable retained owned child; no product bypass or fake scan/action. A clean Windows 10/11 physical client matrix remains distinct and must not be reported as passed by hosted Windows Server. D4 and unsupported/elevated/ambiguous targets remain excluded. No new classifier research or special delivery.

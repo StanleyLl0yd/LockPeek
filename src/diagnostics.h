@@ -2,6 +2,8 @@
 #include "scanner.h"
 #include <string_view>
 #include <iterator>
+#include <optional>
+#include <algorithm>
 
 namespace lockpeek {
 // Report the same uncertainty for every presentation, including counter-only
@@ -112,7 +114,100 @@ inline std::wstring DeleteProbeDescription(const DeleteProbeResult& probe, bool 
     return detail;
 }
 
-inline std::wstring ProcessDetails(const Hit& hit, bool english) {
+inline std::optional<D3Selection> D3SelectionFor(const ScanResult& result, size_t index,
+                                                  uint64_t generation, DWORD self) noexcept {
+    if (!generation || index >= result.hits.size() || !result.targetIdentityAvailable ||
+        result.win32Error || result.ntstatus || result.timeout || result.canceled ||
+        !std::any_of(result.targetFileId.begin(), result.targetFileId.end(), [](uint8_t b) { return b != 0; }))
+        return {};
+    const auto& hit = result.hits[index];
+    if (!hit.pid || hit.pid == self || !hit.creation || hit.match != Match::FileId ||
+        !hit.service.empty() || !RecordedImageAvailable(hit)) return {};
+    if (std::count_if(result.hits.begin(), result.hits.end(),
+            [&](const Hit& other) { return other.pid == hit.pid; }) != 1) return {};
+    return D3Selection{{hit.pid, hit.creation}, {result.targetVolume, result.targetFileId}, generation};
+}
+inline bool D3ConfirmationCurrent(const D3Selection& confirmed, const D3Selection& current,
+                                  ULONGLONG started, ULONGLONG now, bool optedIn) noexcept {
+    return optedIn && confirmed.generation != 0 && confirmed == current &&
+        now >= started && now - started <= 30000;
+}
+inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool english) {
+    const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
+    std::wstring detail;
+    switch (review.status) {
+    case D3ReviewStatus::HolderObserved:
+        detail = text(L"A matching file handle was observed in the selected process during this read-only review.",
+                      L"При проверке без изменений в выбранном процессе наблюдался совпадающий файловый дескриптор."); break;
+    case D3ReviewStatus::ForceReady:
+        detail = text(L"Technical preflight passed at the time of observation; user role recognition is still required.",
+                      L"Техническая проверка пройдена на момент наблюдения; требуется распознавание приложения пользователем."); break;
+    case D3ReviewStatus::RoleUnavailable:
+        detail = text(L"Required application exclusion evidence is unavailable.", L"Необходимые сведения об исключениях недоступны."); break;
+    case D3ReviewStatus::ActionDenied:
+        detail = text(L"Required process termination access is unavailable.", L"Необходимое право завершения процесса недоступно."); break;
+    case D3ReviewStatus::HolderNotObserved:
+        detail = text(L"No matching file handle was observed. The file may still be held.",
+                      L"Совпадающий дескриптор не наблюдался. Файл может всё ещё удерживаться."); break;
+    case D3ReviewStatus::FileChanged:
+        detail = text(L"The selected file has changed.", L"Выбранный файл изменился."); break;
+    case D3ReviewStatus::ProcessChanged:
+        detail = text(L"The recorded process has exited or changed.", L"Зафиксированный процесс завершился или изменился."); break;
+    case D3ReviewStatus::Excluded:
+        detail = text(L"The process failed a mandatory exclusion check.", L"Процесс не прошёл обязательную проверку исключений."); break;
+    case D3ReviewStatus::ContextUnsupported:
+        detail = text(L"The current user, session or token context could not be admitted.",
+                      L"Текущий пользователь, сеанс или контекст токена не допущен."); break;
+    case D3ReviewStatus::Canceled:
+        detail = text(L"Review canceled.", L"Проверка отменена."); break;
+    case D3ReviewStatus::TimedOut:
+        detail = text(L"Review timed out.", L"Время проверки истекло."); break;
+    default:
+        detail = text(L"Required identity evidence is unavailable.", L"Необходимые сведения об идентичности недоступны."); break;
+    }
+    if (review.error) detail += text(L" (Win32: ", L" (Win32: ") + std::to_wstring(review.error) + L")";
+    if (review.status == D3ReviewStatus::Excluded || review.status == D3ReviewStatus::ContextUnsupported ||
+        review.status == D3ReviewStatus::RoleUnavailable || review.status == D3ReviewStatus::ActionDenied)
+        detail += text(L"\r\n\r\nLeave this process running.", L"\r\n\r\nОставьте этот процесс запущенным.");
+    else if (review.status == D3ReviewStatus::HolderObserved)
+        detail += text(L"\r\n\r\nIf you recognize an ordinary application you are using, save your work and close it normally first. "
+                       L"If unsure, leave it running.",
+                       L"\r\n\r\nЕсли вы узнали обычное приложение, с которым работаете, сохраните данные и штатно закройте его. "
+                       L"Если не уверены, оставьте его запущенным.");
+    else
+        detail += text(L"\r\n\r\nScan the file again before considering any action.", L"\r\n\r\nПовторите проверку файла перед любыми действиями.");
+    detail += text(L"\r\nForced termination can lose data, corrupt files or destabilize an application. "
+                   L"Application-role eligibility, complete coverage and continuing file ownership are not established. "
+                   L"No process was closed by this request. This observation is not permission to terminate a process.",
+                   L"\r\nПринудительное завершение может привести к потере данных, повреждению файлов или сбою приложения. "
+                   L"Допустимость роли приложения, полнота проверки и дальнейшее удержание файла не установлены. "
+                   L"Этот запрос не завершил ни один процесс. Наблюдение не является разрешением на завершение.");
+    return detail;
+}
+
+inline std::wstring D3ExecutionDescription(const D3ReviewResult& result, bool english) {
+    const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
+    std::wstring message;
+    switch (result.status) {
+    case D3ReviewStatus::Terminated:
+        message = text(L"The selected process was observed to exit.", L"Завершение выбранного процесса подтверждено."); break;
+    case D3ReviewStatus::TerminationFailed:
+        message = text(L"The termination request failed. It was not retried.",
+                       L"Запрос завершения не выполнен. Повторный запрос не отправлялся."); break;
+    case D3ReviewStatus::TerminationUnconfirmed:
+        message = text(L"The termination request was sent, but process exit was not confirmed.",
+                       L"Запрос завершения отправлен, но выход процесса не подтверждён."); break;
+    default:
+        message = D3ReviewDescription(result, english);
+        message += text(L"\r\nThe file will be scanned again.", L"\r\nФайл будет проверен повторно.");
+        return message;
+    }
+    if (result.error) message += L" (Win32: " + std::to_wstring(result.error) + L")";
+    message += text(L"\r\nThe file will be scanned again. Other holders may remain; deletion is not guaranteed.",
+                    L"\r\nФайл будет проверен повторно. Другие процессы могут удерживать его; удаление не гарантировано.");
+    return message;
+}
+inline std::wstring ProcessDetails(const Hit& hit, bool english, bool advice = true) {
     const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
     std::wstring detail = text(L"Recorded scan evidence (not a live process query)\r\n\r\n",
                                L"Данные проверки (не текущий запрос к процессу)\r\n\r\n");
@@ -136,6 +231,7 @@ inline std::wstring ProcessDetails(const Hit& hit, bool english) {
     }
     detail += text(L"\r\nThe process may have exited or changed since inspection. An open handle does not prove a deletion lock.",
                    L"\r\nПосле проверки процесс мог завершиться или измениться. Открытый дескриптор не доказывает блокировку удаления.");
+    if (!advice) return detail;
     detail += text(L"\r\n\r\nWhat you can do:\r\n", L"\r\n\r\nЧто можно сделать:\r\n");
     if (RecordedImageAvailable(hit) && !hit.service.empty()) {
         detail += text(L"A service was reported. Do not stop services to release this file.",

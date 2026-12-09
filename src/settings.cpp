@@ -13,15 +13,16 @@
 namespace lockpeek {
 namespace {
 constexpr wchar_t kSettings[] = L"Software\\StanleyLl0yd\\LockPeek";
-constexpr wchar_t kPreferences[] = L"UiPreferencesV2";
-constexpr wchar_t kPreviousPreferences[] = L"UiPreferencesV1";
+constexpr wchar_t kPreferences[] = L"UiPreferencesV3";
+constexpr wchar_t kPreviousPreferences[] = L"UiPreferencesV2";
+constexpr wchar_t kOriginalPreferences[] = L"UiPreferencesV1";
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"StanleyLl0yd.LockPeek";
 constexpr int kDialog = 301, kLanguageLabel = 310, kLanguage = 311,
               kThemeLabel = 312, kTheme = 313, kPreferenceNote = 314,
               kMenuLabel = 315, kMenuAdd = 316, kMenuRemove = 317,
               kStartupLabel = 318, kStartupToggle = 319, kIntegrationNote = 320,
-              kAbout = 321, kWaitNotifications = 322, kHelp = 323;
+              kAbout = 321, kWaitNotifications = 322, kHelp = 323, kForceClose = 325;
 constexpr int kAboutDialog = 302, kAboutText = 324;
 
 class Key {
@@ -122,7 +123,7 @@ void PaintDarkControl(HWND child, HDC dc, const DialogPalette& palette) {
     GetClientRect(child, &rect);
     const int id = GetDlgCtrlID(child);
     const bool combo = id == kLanguage || id == kTheme;
-    const bool checkbox = id == kWaitNotifications;
+    const bool checkbox = id == kWaitNotifications || id == kForceClose;
     const bool enabled = IsWindowEnabled(child) != FALSE;
     const LRESULT state = combo ? 0 : SendMessageW(child, BM_GETSTATE, 0, 0);
     const bool pressed = (state & BST_PUSHED) != 0;
@@ -275,6 +276,11 @@ void LocalizeSettings(HWND dialog, DialogState& state) {
         state.Text(L"Notify when previously found handles are no longer visible",
                     L"Уведомлять, если ранее найденные дескрипторы больше не видны"));
     EnableWindow(GetDlgItem(dialog, kWaitNotifications), !state.readOnly);
+    SetDlgItemTextW(dialog, kForceClose, kD3ForceUiAvailable ?
+        state.Text(L"Allow forced application close after confirmation (risk of data loss)",
+                   L"Разрешить принудительное завершение после подтверждения (риск потери данных)") :
+        state.Text(L"Forced application close (not available)", L"Принудительное завершение приложения (недоступно)"));
+    EnableWindow(GetDlgItem(dialog, kForceClose), !state.readOnly && kD3ForceUiAvailable);
     SetDlgItemTextW(dialog, kMenuAdd, state.Text(L"Add / refresh", L"Добавить / обновить"));
     SetDlgItemTextW(dialog, kMenuRemove, state.Text(L"Remove", L"Удалить"));
     SetDlgItemTextW(dialog, kIntegrationNote,
@@ -296,7 +302,8 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
         LocalizeSettings(dialog, *state);
         CheckDlgButton(dialog, kWaitNotifications, state->initial.waitNotifications ? BST_CHECKED : BST_UNCHECKED);
-        for (const int id : {kLanguage, kTheme, kWaitNotifications, kMenuAdd, kMenuRemove, kStartupToggle, kHelp, IDOK, IDCANCEL})
+        CheckDlgButton(dialog, kForceClose, kD3ForceUiAvailable && state->initial.forceClose ? BST_CHECKED : BST_UNCHECKED);
+        for (const int id : {kLanguage, kTheme, kWaitNotifications, kForceClose, kMenuAdd, kMenuRemove, kStartupToggle, kHelp, IDOK, IDCANCEL})
             InstallDarkControl(dialog, id, state->palette);
         state->palette.Refresh(dialog, state->preview.theme);
         return TRUE;
@@ -352,7 +359,8 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
             return TRUE;
         }
         const Preferences next{static_cast<Language>(language), static_cast<Theme>(theme),
-            IsDlgButtonChecked(dialog, kWaitNotifications) == BST_CHECKED};
+            IsDlgButtonChecked(dialog, kWaitNotifications) == BST_CHECKED,
+             kD3ForceUiAvailable && IsDlgButtonChecked(dialog, kForceClose) == BST_CHECKED};
         const DWORD error = next == state->initial ? ERROR_SUCCESS : SavePreferences(next);
         if (error) ErrorBox(dialog, *state, error);
         else EndDialog(dialog, IDOK);
@@ -399,18 +407,27 @@ Preferences LoadPreferences() {
     DWORD value = 0, bytes = sizeof(value);
     LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, kSettings, kPreferences,
         RRF_RT_REG_DWORD, nullptr, &value, &bytes);
-    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
-        bytes = sizeof(value);
-        status = RegGetValueW(HKEY_CURRENT_USER, kSettings, kPreviousPreferences,
-            RRF_RT_REG_DWORD, nullptr, &value, &bytes);
-        if (status == ERROR_SUCCESS && (value & 0xFFFF0000u)) return {};
+    if (status == ERROR_SUCCESS && bytes == sizeof(value)) {
+        auto preferences = DecodePreferences(value);
+        if (!kD3ForceUiAvailable) preferences.forceClose = false;
+        return preferences;
     }
-    return status == ERROR_SUCCESS ? DecodePreferences(value) : Preferences{};
+    if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND) return {};
+    bytes = sizeof(value);
+    status = RegGetValueW(HKEY_CURRENT_USER, kSettings, kPreviousPreferences,
+        RRF_RT_REG_DWORD, nullptr, &value, &bytes);
+    if (status == ERROR_SUCCESS && bytes == sizeof(value)) return DecodeLegacyPreferences(value, true);
+    if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND) return {};
+    bytes = sizeof(value);
+    status = RegGetValueW(HKEY_CURRENT_USER, kSettings, kOriginalPreferences,
+        RRF_RT_REG_DWORD, nullptr, &value, &bytes);
+    return status == ERROR_SUCCESS && bytes == sizeof(value) ? DecodeLegacyPreferences(value, false) : Preferences{};
 }
 
 DWORD SavePreferences(Preferences preferences) {
     const DWORD token = RequireOrdinaryToken();
     if (token) return token;
+    if (preferences.forceClose && !kD3ForceUiAvailable) return ERROR_NOT_SUPPORTED;
     const DWORD value = EncodePreferences(preferences);
     if (DecodePreferences(value) != preferences) return ERROR_INVALID_DATA;
     Key settings;
@@ -514,7 +531,10 @@ void ShowAboutDialog(HWND owner, bool english, Theme theme) {
         L"and remove the Explorer menu. Close separate windows and Exit from the tray. "
         L"After moving, explicitly enable integrations again if wanted. Preferences may remain.\r\n\r\n"
         L"No application telemetry, dedicated network client, service or driver. Windows may access remote files "
-        L"or authenticate when resolving selected UNC or redirected paths. No forced handle closure or termination of other programs.";
+        L"or authenticate when resolving selected UNC or redirected paths. No forced foreign-handle closure. "
+        L"Optional forced termination is off by default, ordinary mode only, and requires one recognized "
+        L"eligible application, a separate confirmation and fresh checks. Save work and try normal closure first; "
+        L"forced termination risks data loss and does not guarantee deletion.";
     constexpr wchar_t ru[] =
         L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
         L"Windows 10/11 x64 · Win32 / C++23\r\n"
@@ -527,7 +547,10 @@ void ShowAboutDialog(HWND owner, bool english, Theme theme) {
         L"После переноса включите интеграции снова, если нужны. Настройки могут сохраниться.\r\n\r\n"
         L"Без телеметрии приложения, отдельного сетевого клиента, служб и драйверов. Windows может обращаться "
         L"к удалённым файлам или выполнять аутентификацию для выбранных UNC или перенаправленных путей. "
-        L"Нет принудительного закрытия чужих дескрипторов или завершения чужих процессов.";
+        L"Нет принудительного закрытия чужих дескрипторов. Принудительное завершение отключено по умолчанию, "
+        L"доступно только в обычном режиме для одного распознанного допустимого приложения после отдельного "
+        L"подтверждения и повторных проверок. Сохраните данные и сначала попробуйте штатное закрытие; "
+        L"принудительное завершение грозит потерей данных и не гарантирует удаление файла.";
     ShowReadOnlyTextDialog(owner, english, theme, english ? L"LockPeek - About / help" : L"LockPeek - О программе / справка",
         english ? en : ru);
 }

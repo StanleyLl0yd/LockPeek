@@ -2,9 +2,11 @@
 #define NOMINMAX
 #include "scanner.h"
 #include "diagnostics.h"
+#include "settings.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <winsvc.h>
 #include <cstring>
@@ -933,6 +935,526 @@ int RunDeleteProbeWorker(const std::wstring& filename, const std::wstring& ident
     return WriteAll(stdoutHandle, &out, sizeof(out)) ? 0 : 4;
 }
 
+namespace {
+constexpr uint32_t kD3ReviewMagic = 0x3252444C; // LDR2
+constexpr DWORD kD3ReviewDeadlineMs = 8000;
+struct WireD3Review {
+    uint32_t magic = kD3ReviewMagic, size = 0, status = 0, error = ERROR_GEN_FAILURE;
+    TargetIdentity file{};
+    uint64_t creation = 0;
+    uint32_t pid = 0, reserved = 0;
+    ULONGLONG observedAt = 0;
+};
+static_assert(sizeof(WireD3Review) == 64);
+WireD3Review D3Reply(D3ReviewStatus status, DWORD error, const D3Selection* verified = nullptr) noexcept {
+    WireD3Review out{};
+    out.size = sizeof(out);
+    out.status = static_cast<uint32_t>(status);
+    out.error = error;
+    if (verified) {
+        out.file = verified->file;
+        out.pid = verified->process.pid;
+        out.creation = verified->process.creation;
+        out.observedAt = GetTickCount64();
+    }
+    return out;
+}
+bool ValidD3Review(const WireD3Review& w, const D3Selection& expected, bool force) noexcept {
+    if (w.magic != kD3ReviewMagic || w.size != sizeof(w) || w.reserved) return false;
+    const auto status = static_cast<D3ReviewStatus>(w.status);
+    if (status == D3ReviewStatus::HolderObserved || status == D3ReviewStatus::HolderNotObserved ||
+        status == D3ReviewStatus::ForceReady)
+        return !w.error && w.observedAt && w.observedAt <= GetTickCount64() &&
+            (status != D3ReviewStatus::ForceReady || force) &&
+            (status != D3ReviewStatus::HolderObserved || !force) &&
+            w.file == expected.file && w.pid == expected.process.pid && w.creation == expected.process.creation;
+    if (!w.error || w.file != TargetIdentity{} || w.pid || w.creation || w.observedAt) return false;
+    return status == D3ReviewStatus::Unavailable || status == D3ReviewStatus::FileChanged ||
+           status == D3ReviewStatus::ProcessChanged || status == D3ReviewStatus::Excluded ||
+           status == D3ReviewStatus::ContextUnsupported ||
+           (force && (status == D3ReviewStatus::RoleUnavailable || status == D3ReviewStatus::ActionDenied));
+}
+template<class T>
+bool ReadD3Token(HANDLE token, TOKEN_INFORMATION_CLASS type, T& value) noexcept {
+    DWORD used = 0;
+    return GetTokenInformation(token, type, &value, static_cast<DWORD>(sizeof(value)), &used) &&
+           used == sizeof(value);
+}
+bool D3NoThreadToken() noexcept {
+    HANDLE raw = nullptr;
+    const BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw);
+    const DWORD error = opened ? ERROR_SUCCESS : GetLastError();
+    const Handle thread(raw);
+    return !opened && error == ERROR_NO_TOKEN;
+}
+struct D3Sid {
+    alignas(DWORD) std::array<std::byte, SECURITY_MAX_SID_SIZE> bytes{};
+    DWORD size = 0;
+    bool operator==(const D3Sid&) const = default;
+};
+bool ReadD3Sid(HANDLE token, TOKEN_INFORMATION_CLASS type, D3Sid& value) noexcept {
+    alignas(SID_AND_ATTRIBUTES) std::array<std::byte, sizeof(SID_AND_ATTRIBUTES) + SECURITY_MAX_SID_SIZE> buffer{};
+    DWORD used = 0;
+    if (!GetTokenInformation(token, type, buffer.data(), static_cast<DWORD>(buffer.size()), &used) ||
+        used < sizeof(SID_AND_ATTRIBUTES) || used > buffer.size()) return false;
+    SID_AND_ATTRIBUTES record{};
+    std::memcpy(&record, buffer.data(), sizeof(record));
+    const auto start = reinterpret_cast<uintptr_t>(buffer.data());
+    const auto address = reinterpret_cast<uintptr_t>(record.Sid);
+    if (address < start || address - start < sizeof(record) || address - start > used ||
+        used - (address - start) < 8 || address % alignof(DWORD)) return false;
+    const size_t offset = address - start;
+    const auto sub = std::to_integer<unsigned>(buffer[offset + 1]);
+    if (sub > SID_MAX_SUB_AUTHORITIES || 8u + 4u * sub > used - offset || !IsValidSid(record.Sid)) return false;
+    value.size = GetLengthSid(record.Sid);
+    if (!value.size || value.size > value.bytes.size() || value.size > used - offset) return false;
+    std::memcpy(value.bytes.data(), record.Sid, value.size);
+    return true;
+}
+struct D3TokenFacts {
+    D3Sid user{}, integrity{};
+    DWORD session = 0;
+    TOKEN_ELEVATION_TYPE elevationType = TokenElevationTypeDefault;
+    LUID logon{}, tokenId{}, modifiedId{};
+};
+bool D3SameLuid(const LUID& a, const LUID& b) noexcept {
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+bool D3TokenUnchanged(HANDLE token, const D3TokenFacts& facts) noexcept {
+    TOKEN_STATISTICS statistics{};
+    return ReadD3Token(token, TokenStatistics, statistics) && statistics.TokenType == TokenPrimary &&
+        D3SameLuid(statistics.AuthenticationId, facts.logon) &&
+        D3SameLuid(statistics.TokenId, facts.tokenId) && D3SameLuid(statistics.ModifiedId, facts.modifiedId);
+}
+bool ObserveD3Token(HANDLE token, D3TokenFacts& facts) noexcept {
+    TOKEN_ELEVATION elevation{};
+    TOKEN_STATISTICS statistics{};
+    DWORD appContainer = 0, uiAccess = 0;
+    if (!ReadD3Token(token, TokenElevation, elevation) || elevation.TokenIsElevated != 0 ||
+        !ReadD3Token(token, TokenElevationType, facts.elevationType) ||
+        (facts.elevationType != TokenElevationTypeDefault && facts.elevationType != TokenElevationTypeLimited) ||
+        !ReadD3Token(token, TokenStatistics, statistics) || statistics.TokenType != TokenPrimary ||
+        !ReadD3Token(token, TokenSessionId, facts.session) || !facts.session ||
+        !ReadD3Token(token, TokenIsAppContainer, appContainer) || appContainer ||
+        !ReadD3Token(token, TokenUIAccess, uiAccess) || uiAccess ||
+        !ReadD3Sid(token, TokenUser, facts.user) || !ReadD3Sid(token, TokenIntegrityLevel, facts.integrity))
+        return false;
+    facts.logon = statistics.AuthenticationId;
+    facts.tokenId = statistics.TokenId;
+    facts.modifiedId = statistics.ModifiedId;
+    // Restricted SID configurations are outside this first ordinary-mode observation.
+    // This does not interpret historical TokenHasRestrictions or assert all effective rights.
+    alignas(TOKEN_GROUPS) std::array<std::byte, 4096> restrictions{};
+    DWORD restrictedBytes = 0, restrictedCount = 0;
+    if (!GetTokenInformation(token, TokenRestrictedSids, restrictions.data(),
+            static_cast<DWORD>(restrictions.size()), &restrictedBytes) ||
+        restrictedBytes < sizeof(restrictedCount) || restrictedBytes > restrictions.size()) return false;
+    std::memcpy(&restrictedCount, restrictions.data(), sizeof(restrictedCount));
+    if (restrictedCount) return false;
+    LUID debug{};
+    if (!LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &debug)) return false;
+    alignas(TOKEN_PRIVILEGES) std::array<std::byte, 4096> privileges{};
+    DWORD used = 0, count = 0;
+    constexpr size_t offset = offsetof(TOKEN_PRIVILEGES, Privileges);
+    if (!GetTokenInformation(token, TokenPrivileges, privileges.data(), static_cast<DWORD>(privileges.size()), &used) ||
+        used < offset || used > privileges.size()) return false;
+    std::memcpy(&count, privileges.data(), sizeof(count));
+    if (count > (used - offset) / sizeof(LUID_AND_ATTRIBUTES)) return false;
+    for (DWORD i = 0; i < count; ++i) {
+        LUID_AND_ATTRIBUTES entry{};
+        std::memcpy(&entry, privileges.data() + offset + i * sizeof(entry), sizeof(entry));
+        if (entry.Luid.LowPart == debug.LowPart && entry.Luid.HighPart == debug.HighPart &&
+            (entry.Attributes & SE_PRIVILEGE_ENABLED)) return false;
+    }
+    return D3TokenUnchanged(token, facts);
+}
+bool D3SameContext(const D3TokenFacts& a, const D3TokenFacts& b) noexcept {
+    return a.session == b.session && D3SameLuid(a.logon, b.logon) &&
+        a.user.size && a.user == b.user && a.integrity.size && a.integrity == b.integrity &&
+        a.elevationType == b.elevationType;
+}
+bool D3SameTokenObservation(const D3TokenFacts& a, const D3TokenFacts& b) noexcept {
+    return D3SameContext(a, b) && D3SameLuid(a.tokenId, b.tokenId) && D3SameLuid(a.modifiedId, b.modifiedId);
+}
+D3ReviewResult D3ProcessIdentity(HANDLE process, const ServiceIdentity& expected) noexcept {
+    const DWORD pid = GetProcessId(process);
+    if (!pid) return {D3ReviewStatus::Unavailable, GetLastError()};
+    const uint64_t creation = CreationTime(process);
+    if (!creation) return {D3ReviewStatus::Unavailable, GetLastError()};
+    const DWORD wait = WaitForSingleObject(process, 0);
+    if (wait != WAIT_TIMEOUT && wait != WAIT_OBJECT_0)
+        return {D3ReviewStatus::Unavailable, wait == WAIT_FAILED ? GetLastError() : ERROR_INVALID_DATA};
+    if (pid != expected.pid || creation != expected.creation || wait == WAIT_OBJECT_0)
+        return {D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA};
+    return {D3ReviewStatus::IdentityOnly, ERROR_SUCCESS};
+}
+D3ReviewResult D3ProcessProtection(HANDLE process) noexcept {
+    BOOL critical = TRUE;
+    PROCESS_PROTECTION_LEVEL_INFORMATION protection{};
+    if (!IsProcessCritical(process, &critical) ||
+        !GetProcessInformation(process, ProcessProtectionLevelInfo, &protection, static_cast<DWORD>(sizeof(protection))))
+        return {D3ReviewStatus::Unavailable, GetLastError()};
+    if (critical || protection.ProtectionLevel != PROTECTION_LEVEL_NONE)
+        return {D3ReviewStatus::Excluded, ERROR_ACCESS_DENIED};
+    return {D3ReviewStatus::IdentityOnly, ERROR_SUCCESS};
+}
+bool D3InteractiveToken(HANDLE token, const D3TokenFacts& facts) {
+    if (IsWellKnownSid(const_cast<std::byte*>(facts.user.bytes.data()), WinLocalSystemSid) ||
+        IsWellKnownSid(const_cast<std::byte*>(facts.user.bytes.data()), WinLocalServiceSid) ||
+        IsWellKnownSid(const_cast<std::byte*>(facts.user.bytes.data()), WinNetworkServiceSid) ||
+        !IsWellKnownSid(const_cast<std::byte*>(facts.integrity.bytes.data()), WinMediumLabelSid)) return false;
+    DWORD bytes = 0;
+    if (GetTokenInformation(token, TokenGroups, nullptr, 0, &bytes) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes < offsetof(TOKEN_GROUPS, Groups) || bytes > 65536)
+        return false;
+    std::vector<std::byte> storage(bytes);
+    DWORD used = 0;
+    if (!GetTokenInformation(token, TokenGroups, storage.data(), bytes, &used) ||
+        used > storage.size() || used < offsetof(TOKEN_GROUPS, Groups)) return false;
+    DWORD count = 0;
+    std::memcpy(&count, storage.data(), sizeof(count));
+    constexpr size_t offset = offsetof(TOKEN_GROUPS, Groups);
+    if (count > (used - offset) / sizeof(SID_AND_ATTRIBUTES)) return false;
+    const size_t recordsEnd = offset + size_t{count} * sizeof(SID_AND_ATTRIBUTES);
+    const auto start = reinterpret_cast<uintptr_t>(storage.data());
+    bool interactive = false;
+    const SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+    for (DWORD i = 0; i < count; ++i) {
+        SID_AND_ATTRIBUTES group{};
+        std::memcpy(&group, storage.data() + offset + size_t{i} * sizeof(group), sizeof(group));
+        const auto address = reinterpret_cast<uintptr_t>(group.Sid);
+        if (address < start || address - start < recordsEnd || address - start > used ||
+            used - (address - start) < 8 || address % alignof(DWORD)) return false;
+        const size_t sidOffset = address - start;
+        const auto sub = std::to_integer<unsigned>(storage[sidOffset + 1]);
+        if (sub > SID_MAX_SUB_AUTHORITIES || 8u + 4u * sub > used - sidOffset || !IsValidSid(group.Sid))
+            return false;
+        if (IsWellKnownSid(group.Sid, WinServiceSid) ||
+            (sub && std::memcmp(GetSidIdentifierAuthority(group.Sid), &ntAuthority, sizeof(ntAuthority)) == 0 &&
+             *GetSidSubAuthority(group.Sid, 0) == SECURITY_SERVICE_ID_BASE_RID)) return false;
+        if (IsWellKnownSid(group.Sid, WinInteractiveSid) && (group.Attributes & SE_GROUP_ENABLED) &&
+            !(group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY)) interactive = true;
+    }
+    return interactive && D3TokenUnchanged(token, facts);
+}
+std::wstring D3Image(HANDLE process) {
+    std::wstring image(32768, L'\0');
+    DWORD count = static_cast<DWORD>(image.size());
+    if (!QueryFullProcessImageNameW(process, 0, image.data(), &count) || !count || count >= image.size()) return {};
+    image.resize(count);
+    return image;
+}
+bool D3PlainImage(const std::wstring& image) noexcept {
+    if (!RevealPathEligible(image)) return false;
+    for (const wchar_t c : image) {
+        if (c < 32 || (c >= 127 && c <= 159) || c == 0x061c || c == 0x200e || c == 0x200f ||
+            (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)) return false;
+    }
+    return true;
+}
+bool D3Inside(const std::wstring& root, const std::wstring& path) noexcept {
+    return path.size() >= root.size() && !root.empty() &&
+        CompareStringOrdinal(root.c_str(), static_cast<int>(root.size()), path.c_str(),
+                             static_cast<int>(root.size()), TRUE) == CSTR_EQUAL &&
+        (path.size() == root.size() || root.back() == L'\\' || path[root.size()] == L'\\');
+}
+D3ReviewResult D3MachineRole(HANDLE process, const D3Selection& selection, const std::wstring& expectedImage) {
+    const auto unavailable = [](DWORD error) {
+        return D3ReviewResult{D3ReviewStatus::RoleUnavailable, error ? error : ERROR_GEN_FAILURE};
+    };
+    const auto excluded = D3ReviewResult{D3ReviewStatus::Excluded, ERROR_ACCESS_DENIED};
+    const auto image = D3Image(process);
+    if (image.empty()) return unavailable(ERROR_INVALID_DATA);
+    if (image != expectedImage) return {D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA};
+    if (!D3PlainImage(image)) return unavailable(ERROR_NOT_SUPPORTED);
+    const DWORD pathError = CheckProbePath(image);
+    if (pathError) return unavailable(pathError);
+    const Handle executable(CreateFileW(image.c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!executable.valid()) return unavailable(GetLastError());
+    FILE_ATTRIBUTE_TAG_INFO attributes{};
+    if (GetFileType(executable.get()) != FILE_TYPE_DISK ||
+        !GetFileInformationByHandleEx(executable.get(), FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
+        (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return unavailable(ERROR_NOT_SUPPORTED);
+    const auto physical = NormalizePath(FinalPath(executable.get()));
+    if (physical.empty() || !SamePath(physical, NormalizePath(image))) return unavailable(ERROR_INVALID_DATA);
+    FILE_ID_INFO imageId{}, selfId{};
+    const Handle self(CreateFileW(ModuleName().c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (physical.empty() || !self.valid() || !FileIdentity(executable.get(), imageId) ||
+        !FileIdentity(self.get(), selfId)) return unavailable(ERROR_INVALID_DATA);
+    if (SameIdentity(imageId, selfId)) return excluded;
+    wchar_t windows[32768]{};
+    const UINT length = GetSystemWindowsDirectoryW(windows, static_cast<UINT>(std::size(windows)));
+    if (!length || length >= std::size(windows)) return unavailable(ERROR_INVALID_DATA);
+    const Handle root(CreateFileW(windows, FILE_READ_ATTRIBUTES, kAllFileShares, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    if (!root.valid()) return unavailable(GetLastError());
+    const auto systemRoot = NormalizePath(FinalPath(root.get()));
+    if (systemRoot.empty()) return unavailable(ERROR_INVALID_DATA);
+    if (D3Inside(systemRoot, physical) || D3Inside(NormalizePath(windows), image)) return excluded;
+    if (const HWND shell = GetShellWindow()) {
+        DWORD shellPid = 0;
+        if (!GetWindowThreadProcessId(shell, &shellPid) || !shellPid) return unavailable(ERROR_INVALID_DATA);
+        if (shellPid == selection.process.pid) return excluded;
+    }
+    // A successful SCM enumeration can omit services without query access.
+    // This is a mandatory exclusion observation, not positive role proof.
+    const SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
+    if (!scm) return unavailable(GetLastError());
+    const ServiceHandle closeScm(scm);
+    DWORD bytes = 0, count = 0, resume = 0;
+    if (EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL,
+                             nullptr, 0, &bytes, &count, &resume, nullptr) ||
+        GetLastError() != ERROR_MORE_DATA || !bytes || bytes > 4u * 1024u * 1024u)
+        return unavailable(ERROR_INVALID_DATA);
+    std::vector<std::byte> storage(bytes);
+    const DWORD capacity = bytes;
+    count = resume = 0;
+    if (!EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL,
+        reinterpret_cast<LPBYTE>(storage.data()), capacity, &bytes, &count, &resume, nullptr))
+        return unavailable(GetLastError());
+    if (resume || count > storage.size() / sizeof(ENUM_SERVICE_STATUS_PROCESSW))
+        return unavailable(ERROR_INVALID_DATA);
+    const auto* entries = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(storage.data());
+    for (DWORD i = 0; i < count; ++i)
+        if (entries[i].ServiceStatusProcess.dwProcessId == selection.process.pid) return excluded;
+    return {D3ReviewStatus::IdentityOnly, ERROR_SUCCESS};
+}
+// A distinct reply magic prevents treating a DELETE-access probe as final
+// action-path evidence. This worker performs attribute reads only.
+constexpr uint32_t kD3FinalFileMagic = 0x3146444C; // LDF1
+WireDeleteProbe ObserveD3FinalFile(const std::wstring& filename, const TargetIdentity& expected) {
+    if (!D3NoThreadToken()) return PreflightError(ERROR_ACCESS_DENIED);
+    HANDLE raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) return PreflightError(GetLastError());
+    const Handle caller(raw);
+    D3TokenFacts facts{};
+    DWORD session = 0;
+    if (!ObserveD3Token(caller.get(), facts) || !D3InteractiveToken(caller.get(), facts) ||
+        !ProcessIdToSessionId(GetCurrentProcessId(), &session) || session != facts.session)
+        return PreflightError(ERROR_ACCESS_DENIED);
+    const auto error = CheckProbePath(filename);
+    if (error) return ValidationFailure(error);
+    const Handle pinned(CreateFileW(filename.c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
+                                   nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!pinned.valid()) return PreflightError(GetLastError());
+    const auto initial = CheckProbeHandle(pinned.get(), expected);
+    if (initial.error) return initial;
+    const auto resolved = NormalizePath(FinalPath(pinned.get()));
+    if (resolved.empty() || !SamePath(NormalizePath(filename), resolved))
+        return ValidationFailure(ERROR_NOT_SUPPORTED);
+    // Reopen the selected spelling after resolution; the retained first handle
+    // alone would not detect a name replacement.
+    const auto pathError = CheckProbePath(filename);
+    if (pathError) return ValidationFailure(pathError);
+    const Handle fresh(CreateFileW(filename.c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!fresh.valid()) return PreflightError(GetLastError());
+    const auto verified = CheckProbeHandle(fresh.get(), expected);
+    if (verified.error) return verified;
+    const auto freshResolved = NormalizePath(FinalPath(fresh.get()));
+    if (freshResolved.empty() || !SamePath(NormalizePath(filename), freshResolved))
+        return ValidationFailure(ERROR_NOT_SUPPORTED);
+    const auto finalPathError = CheckProbePath(filename);
+    if (finalPathError) return ValidationFailure(finalPathError);
+    raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) return PreflightError(GetLastError());
+    const Handle currentCaller(raw);
+    if (!D3NoThreadToken() || !D3TokenUnchanged(currentCaller.get(), facts))
+        return PreflightError(ERROR_ACCESS_DENIED);
+    return verified;
+}
+bool D3SameProcessObject(HANDLE first, HANDLE second) noexcept {
+    const auto system = GetModuleHandleW(L"KernelBase.dll");
+    const auto compare = system ?
+        std::bit_cast<decltype(&CompareObjectHandles)>(GetProcAddress(system, "CompareObjectHandles")) : nullptr;
+    return compare && compare(first, second);
+}
+// Scope the existing scanner primitive to one independently bound process.
+// No names, contents, source closure, global negative cache or privilege fallback.
+D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection& selection) {
+    const Handle duplicateAccess(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
+        PROCESS_DUP_HANDLE, FALSE, selection.process.pid));
+    if (!duplicateAccess.valid()) return {D3ReviewStatus::Unavailable, GetLastError()};
+    const auto identity = D3ProcessIdentity(duplicateAccess.get(), selection.process);
+    if (identity.status != D3ReviewStatus::IdentityOnly) return identity;
+    if (!D3SameProcessObject(process, duplicateAccess.get()))
+        return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+
+    Snapshot snapshot;
+    if (!TakeSnapshot(snapshot)) return {D3ReviewStatus::Unavailable, ToWin32(snapshot.status)};
+    const auto self = static_cast<ULONG_PTR>(GetCurrentProcessId());
+    const auto localSlot = reinterpret_cast<ULONG_PTR>(pinned);
+    USHORT fileType = 0;
+    for (size_t i = 0; i < snapshot.count; ++i) {
+        const auto& item = snapshot.handles[i];
+        if (item.pid == self && item.handle == localSlot) {
+            fileType = item.typeIndex;
+            break;
+        }
+    }
+    if (!fileType) return {D3ReviewStatus::Unavailable, ERROR_NOT_SUPPORTED};
+    for (size_t i = 0; i < snapshot.count; ++i) {
+        const auto& item = snapshot.handles[i];
+        if (item.pid != selection.process.pid || item.typeIndex != fileType ||
+            !item.handle || reinterpret_cast<intptr_t>(reinterpret_cast<HANDLE>(item.handle)) <= 0) continue;
+        HANDLE raw = nullptr;
+        if (!DuplicateHandle(duplicateAccess.get(), reinterpret_cast<HANDLE>(item.handle),
+                             GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS)) continue;
+        const Handle copy(raw);
+        if (!copy.valid() || GetFileType(copy.get()) != FILE_TYPE_DISK) continue;
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        FILE_ID_INFO actual{};
+        if (!GetFileInformationByHandleEx(copy.get(), FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
+            (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            !FileIdentity(copy.get(), actual) || IdentityValue(actual) != selection.file) continue;
+        // A successful live duplicate is a positive observation at that instant.
+        // The source slot can subsequently change; nothing is retained or authorized.
+        return {D3ReviewStatus::HolderObserved, ERROR_SUCCESS};
+    }
+    // Skipped/unknown candidates and changing handles forbid an absence claim.
+    return {D3ReviewStatus::HolderNotObserved, ERROR_SUCCESS};
+}
+WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& selection,
+                              const std::wstring& expectedImage) {
+    const bool force = !expectedImage.empty();
+    const auto fail = [](D3ReviewStatus status, DWORD error) {
+        return D3Reply(status, error ? error : ERROR_GEN_FAILURE);
+    };
+    if (!selection.process.pid || !selection.process.creation ||
+        selection.process.pid == GetCurrentProcessId() || !UsableIdentity(selection.file))
+        return fail(D3ReviewStatus::Excluded, ERROR_INVALID_DATA);
+    if (!D3NoThreadToken()) return fail(D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED);
+    HANDLE raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw))
+        return fail(D3ReviewStatus::ContextUnsupported, GetLastError());
+    const Handle caller(raw);
+    D3TokenFacts callerFacts{};
+    if (!ObserveD3Token(caller.get(), callerFacts))
+        return fail(D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED);
+    DWORD actualSession = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &actualSession) || actualSession != callerFacts.session)
+        return fail(D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED);
+    DWORD error = CheckProbePath(filename);
+    if (error) return fail(MissingPath(error) ? D3ReviewStatus::FileChanged : D3ReviewStatus::Unavailable, error);
+    const Handle pinned(CreateFileW(filename.c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
+                                   nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!pinned.valid()) {
+        error = GetLastError();
+        return fail(MissingPath(error) ? D3ReviewStatus::FileChanged : D3ReviewStatus::Unavailable, error);
+    }
+    const auto fileCheck = CheckProbeHandle(pinned.get(), selection.file);
+    if (fileCheck.error) return fail(static_cast<DeleteProbeStatus>(fileCheck.status) == DeleteProbeStatus::Changed ?
+        D3ReviewStatus::FileChanged : D3ReviewStatus::Unavailable, fileCheck.error);
+    const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, selection.process.pid));
+    if (!process.valid()) {
+        error = GetLastError();
+        return fail(error == ERROR_INVALID_PARAMETER ? D3ReviewStatus::ProcessChanged : D3ReviewStatus::Unavailable, error);
+    }
+    const auto initialIdentity = D3ProcessIdentity(process.get(), selection.process);
+    if (initialIdentity.status != D3ReviewStatus::IdentityOnly) return fail(initialIdentity.status, initialIdentity.error);
+    const auto initialProtection = D3ProcessProtection(process.get());
+    if (initialProtection.status != D3ReviewStatus::IdentityOnly) return fail(initialProtection.status, initialProtection.error);
+    raw = nullptr;
+    if (!OpenProcessToken(process.get(), TOKEN_QUERY, &raw))
+        return fail(D3ReviewStatus::ContextUnsupported, GetLastError());
+    const Handle target(raw);
+    D3TokenFacts targetFacts{};
+    if (!ObserveD3Token(target.get(), targetFacts) || !D3SameContext(callerFacts, targetFacts) ||
+        !ProcessIdToSessionId(selection.process.pid, &actualSession) || actualSession != targetFacts.session)
+        return fail(D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED);
+    if (force && (!D3InteractiveToken(caller.get(), callerFacts) || !D3InteractiveToken(target.get(), targetFacts)))
+        return fail(D3ReviewStatus::Excluded, ERROR_ACCESS_DENIED);
+    const ULONGLONG evidenceStarted = GetTickCount64();
+    const auto holder = ObserveD3Holder(process.get(), pinned.get(), selection);
+    if (holder.status != D3ReviewStatus::HolderObserved && holder.status != D3ReviewStatus::HolderNotObserved)
+        return fail(holder.status, holder.error);
+    error = CheckProbePath(filename);
+    if (error) return fail(MissingPath(error) ? D3ReviewStatus::FileChanged : D3ReviewStatus::Unavailable, error);
+    const Handle fresh(CreateFileW(filename.c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!fresh.valid()) {
+        error = GetLastError();
+        return fail(MissingPath(error) ? D3ReviewStatus::FileChanged : D3ReviewStatus::Unavailable, error);
+    }
+    const auto freshCheck = CheckProbeHandle(fresh.get(), selection.file);
+    if (freshCheck.error) return fail(static_cast<DeleteProbeStatus>(freshCheck.status) == DeleteProbeStatus::Changed ?
+        D3ReviewStatus::FileChanged : D3ReviewStatus::Unavailable, freshCheck.error);
+    D3TokenFacts freshCaller{}, freshTarget{};
+    raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw))
+        return fail(D3ReviewStatus::ContextUnsupported, GetLastError());
+    const Handle currentCaller(raw);
+    raw = nullptr;
+    if (!OpenProcessToken(process.get(), TOKEN_QUERY, &raw))
+        return fail(D3ReviewStatus::ContextUnsupported, GetLastError());
+    const Handle currentTarget(raw);
+    if (!D3NoThreadToken() || !ObserveD3Token(currentCaller.get(), freshCaller) ||
+        !ObserveD3Token(currentTarget.get(), freshTarget) || !D3SameTokenObservation(callerFacts, freshCaller) ||
+        !D3SameTokenObservation(targetFacts, freshTarget))
+        return fail(D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED);
+    const auto freshProtection = D3ProcessProtection(process.get());
+    if (freshProtection.status != D3ReviewStatus::IdentityOnly) return fail(freshProtection.status, freshProtection.error);
+    const auto freshIdentity = D3ProcessIdentity(process.get(), selection.process);
+    if (freshIdentity.status != D3ReviewStatus::IdentityOnly) return fail(freshIdentity.status, freshIdentity.error);
+    if (!force || holder.status != D3ReviewStatus::HolderObserved)
+        return D3Reply(holder.status, ERROR_SUCCESS, &selection);
+    if (!D3InteractiveToken(currentCaller.get(), freshCaller) ||
+        !D3InteractiveToken(currentTarget.get(), freshTarget))
+        return fail(D3ReviewStatus::Excluded, ERROR_ACCESS_DENIED);
+    const auto role = D3MachineRole(process.get(), selection, expectedImage);
+    if (role.status != D3ReviewStatus::IdentityOnly) return fail(role.status, role.error);
+    const Handle action(OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+        FALSE, selection.process.pid));
+    if (!action.valid()) return fail(D3ReviewStatus::ActionDenied, GetLastError());
+    if (!D3SameProcessObject(process.get(), action.get()))
+        return fail(D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA);
+    const auto finalIdentity = D3ProcessIdentity(action.get(), selection.process);
+    if (finalIdentity.status != D3ReviewStatus::IdentityOnly) return fail(finalIdentity.status, finalIdentity.error);
+    const auto finalProtection = D3ProcessProtection(action.get());
+    if (finalProtection.status != D3ReviewStatus::IdentityOnly) return fail(finalProtection.status, finalProtection.error);
+    if (D3Image(action.get()) != expectedImage) return fail(D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA);
+    // No authority crosses the worker boundary. ForceReady is a short-lived
+    // technical observation, still requiring explicit human role recognition.
+    const auto now = GetTickCount64();
+    if (!evidenceStarted || now < evidenceStarted || now - evidenceStarted > kD3PreflightFreshMs)
+        return fail(D3ReviewStatus::Unavailable, ERROR_TIMEOUT);
+    auto ready = D3Reply(D3ReviewStatus::ForceReady, ERROR_SUCCESS, &selection);
+    // Age is measured from the beginning of the holder/role sample, not the
+    // serialization time; slow evidence collection consumes the budget.
+    ready.observedAt = evidenceStarted;
+    return ready;
+}
+} // namespace
+
+int RunD3FinalFileWorker(const std::wstring& filename, std::wstring_view identity) {
+    try {
+        TargetIdentity expected{};
+        if (!ParseIdentity(identity, expected)) return 2;
+        auto out = ObserveD3FinalFile(filename, expected);
+        out.magic = kD3FinalFileMagic;
+        const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!output || output == INVALID_HANDLE_VALUE) return 3;
+        return WriteAll(output, &out, sizeof(out)) ? 0 : 4;
+    } catch (...) { return 5; }
+}
+int RunD3ReviewWorker(const std::wstring& filename, std::wstring_view identity, std::wstring_view process,
+                      const std::wstring& expectedImage) {
+    try {
+        TargetIdentity expected{};
+        std::vector<ServiceIdentity> request;
+        if (!ParseIdentity(identity, expected) || process.size() != 24 ||
+            !DecodeServiceRequest(process, request) || request.size() != 1) return 2;
+        if (!expectedImage.empty() && !D3PlainImage(expectedImage)) return 2;
+        const auto out = ObserveD3Identity(filename, {request.front(), expected, 0}, expectedImage);
+        const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!output || output == INVALID_HANDLE_VALUE) return 3;
+        return WriteAll(output, &out, sizeof(out)) ? 0 : 4;
+    } catch (...) { return 5; }
+}
+
 int RunScanWorker(const std::wstring& filename) {
     ScanResult result{};
     try {
@@ -1361,6 +1883,205 @@ DeleteProbeResult RunIsolatedDeleteProbe(const std::wstring& filename, const Tar
     if (!ValidDeleteProbeWire(wire, expected)) return {DeleteProbeStatus::Unavailable, ERROR_INVALID_DATA};
     return {static_cast<DeleteProbeStatus>(wire.status), wire.error};
 }
+
+namespace {
+D3ReviewResult RunD3ReviewTransport(const std::wstring& filename, const D3Selection& selection,
+                                  const std::wstring& expectedImage, const volatile LONG* cancel) {
+    if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0))
+        return {D3ReviewStatus::Canceled, ERROR_CANCELLED};
+    if (!selection.generation || !selection.process.pid || selection.process.pid == GetCurrentProcessId() ||
+        !selection.process.creation || !UsableIdentity(selection.file) || !RevealPathEligible(filename))
+        return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+    if (!D3NoThreadToken()) return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+    const std::array request{selection.process};
+    WireD3Review wire{};
+    const bool force = !expectedImage.empty();
+    std::wstring command = force ? L" --d3-preflight-worker " : L" --d3-review-worker ";
+    command += QuoteArgument(filename) + L" " + EncodeIdentity(selection.file) + L" " + EncodeServiceRequest(request);
+    if (force) {
+        if (!D3PlainImage(expectedImage)) return {D3ReviewStatus::RoleUnavailable, ERROR_NOT_SUPPORTED};
+        command += L" " + QuoteArgument(expectedImage);
+    }
+    const auto transport = RunWorkerTransport(command, cancel, wire, kD3ReviewDeadlineMs);
+    if (transport.canceled) return {D3ReviewStatus::Canceled, ERROR_CANCELLED};
+    if (transport.timeout) return {D3ReviewStatus::TimedOut, ERROR_TIMEOUT};
+    if (transport.win32Error) return {D3ReviewStatus::Unavailable, transport.win32Error};
+    if (!ValidD3Review(wire, selection, force)) return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+    return {static_cast<D3ReviewStatus>(wire.status), wire.error, wire.observedAt};
+}
+bool D3Canceled(const volatile LONG* cancel) noexcept {
+    return cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0);
+}
+bool D3Fresh(ULONGLONG at, ULONGLONG maxAge) noexcept {
+    const auto now = GetTickCount64();
+    return at && now >= at && now - at <= maxAge;
+}
+// The file check runs in a newly launched ordinary worker inheriting the
+// current primary context, never the elevated diagnostic scanner. Bound its
+// runtime by the remaining confirmation and scoped evidence budgets; any
+// transport uncertainty is a refusal, not a successful identity observation.
+D3ReviewResult D3FinalFileCheck(const std::wstring& filename, const D3Selection& selection,
+    ULONGLONG confirmedFrom, ULONGLONG observedAt, const volatile LONG* cancel) {
+    const auto now = GetTickCount64();
+    if (D3Canceled(cancel) || !confirmedFrom || !observedAt || now < confirmedFrom || now < observedAt ||
+        now - confirmedFrom >= 30000 || now - observedAt >= kD3PreflightFreshMs)
+        return {D3ReviewStatus::Canceled, ERROR_CANCELLED};
+    if (!D3NoThreadToken()) return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+    const auto remaining = static_cast<DWORD>(std::min(30000ULL - (now - confirmedFrom),
+        kD3PreflightFreshMs - (now - observedAt)));
+    WireDeleteProbe wire{};
+    const auto transport = RunWorkerTransport(L" --d3-final-file-worker " + QuoteArgument(filename) +
+        L" " + EncodeIdentity(selection.file), cancel, wire, remaining);
+    if (transport.canceled) return {D3ReviewStatus::Canceled, ERROR_CANCELLED};
+    if (transport.timeout) return {D3ReviewStatus::TimedOut, ERROR_TIMEOUT};
+    if (transport.win32Error) return {D3ReviewStatus::Unavailable, transport.win32Error};
+    if (wire.magic != kD3FinalFileMagic) return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+    wire.magic = kDeleteProbeMagic; // reuse the strict common attribute reply validator
+    if (!ValidDeleteProbeWire(wire, selection.file)) return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+    switch (static_cast<DeleteProbeStatus>(wire.status)) {
+    case DeleteProbeStatus::Opened: return {D3ReviewStatus::IdentityOnly, ERROR_SUCCESS};
+    case DeleteProbeStatus::Changed:
+    case DeleteProbeStatus::Missing: return {D3ReviewStatus::FileChanged, wire.error};
+    case DeleteProbeStatus::Unsupported:
+    case DeleteProbeStatus::PreflightFailed: return {D3ReviewStatus::Unavailable, wire.error};
+    default: return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+    }
+}
+struct D3ActionContext {
+    D3TokenFacts caller{}, target{};
+};
+bool D3CurrentActionContext(HANDLE target, const D3Selection& selection, D3ActionContext& facts) {
+    if (!D3NoThreadToken()) return false;
+    HANDLE raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) return false;
+    const Handle caller(raw);
+    raw = nullptr;
+    if (!OpenProcessToken(target, TOKEN_QUERY, &raw)) return false;
+    const Handle token(raw);
+    auto& a = facts.caller;
+    auto& b = facts.target;
+    DWORD callerSession = 0, targetSession = 0;
+    return ObserveD3Token(caller.get(), a) && ObserveD3Token(token.get(), b) &&
+        D3SameContext(a, b) && D3InteractiveToken(caller.get(), a) && D3InteractiveToken(token.get(), b) &&
+        ProcessIdToSessionId(GetCurrentProcessId(), &callerSession) && callerSession == a.session &&
+        ProcessIdToSessionId(selection.process.pid, &targetSession) && targetSession == b.session;
+}
+// The caller's background thread retains the query object across the isolated
+// read-only worker. Acquire actual termination access only after that review;
+// the new reference must denote the same still-live process object.
+D3ReviewResult D3ExecuteConfirmed(const std::wstring& filename, const D3Selection& selection,
+    const std::wstring& image, ULONGLONG confirmedFrom, const volatile LONG* cancel, HANDLE ownedFixture
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+    , bool (*beforeFinalFile)(void*) = nullptr, void* fixtureContext = nullptr
+#endif
+    ) {
+    const auto authorized = [&] {
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+        if (ownedFixture) return true;
+#endif
+        return kD3ForceUiAvailable && LoadPreferences().forceClose;
+    };
+    if (!authorized()) return {D3ReviewStatus::ActionDenied, ERROR_ACCESS_DENIED};
+    if (D3Canceled(cancel) || !D3Fresh(confirmedFrom, 30000)) return {D3ReviewStatus::Canceled, ERROR_CANCELLED};
+    if (!selection.generation || !selection.process.pid || selection.process.pid == GetCurrentProcessId() ||
+        !selection.process.creation || !UsableIdentity(selection.file) || !D3PlainImage(image))
+        return {D3ReviewStatus::Excluded, ERROR_INVALID_DATA};
+    const Handle query(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, selection.process.pid));
+    if (!query.valid()) return {D3ReviewStatus::Unavailable, GetLastError()};
+    auto identity = D3ProcessIdentity(query.get(), selection.process);
+    if (identity.status != D3ReviewStatus::IdentityOnly) return identity;
+    auto protection = D3ProcessProtection(query.get());
+    if (protection.status != D3ReviewStatus::IdentityOnly) return protection;
+    D3ActionContext initial{};
+    if (!D3CurrentActionContext(query.get(), selection, initial))
+        return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+    if (D3Image(query.get()) != image ||
+        (ownedFixture && !D3SameProcessObject(ownedFixture, query.get())))
+        return {D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA};
+    const auto ready = RunD3ReviewTransport(filename, selection, image, cancel);
+    if (ready.status != D3ReviewStatus::ForceReady) return ready;
+    if (!authorized() || D3Canceled(cancel) || !D3Fresh(confirmedFrom, 30000) ||
+        !D3Fresh(ready.observedAt, kD3PreflightFreshMs))
+        return {D3ReviewStatus::Canceled, ERROR_CANCELLED};
+    // Reacquire actual rights under the current effective context after the
+    // isolated check. A previous successful open is not carried as authority.
+    D3ActionContext beforeOpen{};
+    if (!D3CurrentActionContext(query.get(), selection, beforeOpen) ||
+        !D3SameTokenObservation(initial.caller, beforeOpen.caller) ||
+        !D3SameTokenObservation(initial.target, beforeOpen.target))
+        return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+    const Handle action(OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                                    FALSE, selection.process.pid));
+    if (!action.valid()) return {D3ReviewStatus::ActionDenied, GetLastError()};
+    if (!D3SameProcessObject(query.get(), action.get()) ||
+        (ownedFixture && !D3SameProcessObject(ownedFixture, action.get())))
+        return {D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA};
+    identity = D3ProcessIdentity(action.get(), selection.process);
+    if (identity.status != D3ReviewStatus::IdentityOnly) return identity;
+    protection = D3ProcessProtection(action.get());
+    if (protection.status != D3ReviewStatus::IdentityOnly) return protection;
+    D3ActionContext final{};
+    if (!D3CurrentActionContext(action.get(), selection, final) ||
+        !D3SameTokenObservation(beforeOpen.caller, final.caller) ||
+        !D3SameTokenObservation(beforeOpen.target, final.target))
+        return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+    if (D3Image(action.get()) != image) return {D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA};
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+    // Test-only deterministic interleaving: the owned fixture may replace
+    // its own pathname after ForceReady and after process/rights validation.
+    if (ownedFixture && beforeFinalFile && !beforeFinalFile(fixtureContext))
+        return {D3ReviewStatus::Unavailable, ERROR_GEN_FAILURE};
+#endif
+    const auto file = D3FinalFileCheck(filename, selection, confirmedFrom, ready.observedAt, cancel);
+    if (file.status != D3ReviewStatus::IdentityOnly || file.error) return file;
+    // The final attribute worker has no action rights. Recheck the retained
+    // process and unchanged effective context after its bounded observation.
+    identity = D3ProcessIdentity(action.get(), selection.process);
+    if (identity.status != D3ReviewStatus::IdentityOnly) return identity;
+    protection = D3ProcessProtection(action.get());
+    if (protection.status != D3ReviewStatus::IdentityOnly) return protection;
+    D3ActionContext atAction{};
+    if (!D3CurrentActionContext(action.get(), selection, atAction) ||
+        !D3SameTokenObservation(final.caller, atAction.caller) ||
+        !D3SameTokenObservation(final.target, atAction.target))
+        return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+    if (D3Image(action.get()) != image) return {D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA};
+    if (!authorized() || D3Canceled(cancel) || !D3Fresh(confirmedFrom, 30000) || !D3Fresh(ready.observedAt, kD3PreflightFreshMs))
+        return {D3ReviewStatus::Canceled, ERROR_CANCELLED};
+    // Point-in-time file/holder/role checks cannot freeze the namespace.
+    // Exactly one call, to the independently acquired retained object. Never
+    // retry on error; an asynchronous request alone is not observed termination.
+    if (!TerminateProcess(action.get(), ERROR_CANCELLED))
+        return {D3ReviewStatus::TerminationFailed, GetLastError()};
+    const DWORD wait = WaitForSingleObject(action.get(), 3000);
+    if (wait == WAIT_OBJECT_0) return {D3ReviewStatus::Terminated, ERROR_SUCCESS};
+    return {D3ReviewStatus::TerminationUnconfirmed, wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError()};
+}
+} // namespace
+
+D3ReviewResult RunIsolatedD3Review(const std::wstring& filename, const D3Selection& selection,
+                                  const volatile LONG* cancel) {
+    return RunD3ReviewTransport(filename, selection, {}, cancel);
+}
+D3ReviewResult RunIsolatedD3Preflight(const std::wstring& filename, const D3Selection& selection,
+                                     const std::wstring& image, const volatile LONG* cancel) {
+    if (image.empty()) return {D3ReviewStatus::RoleUnavailable, ERROR_INVALID_DATA};
+    return RunD3ReviewTransport(filename, selection, image, cancel);
+}
+D3ReviewResult RunConfirmedD3Close(const std::wstring& filename, const D3Selection& selection,
+                                  const std::wstring& image, ULONGLONG confirmedFrom, const volatile LONG* cancel) {
+    return D3ExecuteConfirmed(filename, selection, image, confirmedFrom, cancel, nullptr);
+}
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+D3ReviewResult RunOwnedD3CloseFixture(HANDLE owned, const std::wstring& filename,
+                                    const D3Selection& selection, const std::wstring& image, const volatile LONG* cancel,
+                                    ULONGLONG confirmedFrom, bool (*beforeFinalFile)(void*), void* fixtureContext) {
+    if (!owned || owned == INVALID_HANDLE_VALUE || GetProcessId(owned) != selection.process.pid ||
+        CreationTime(owned) != selection.process.creation || WaitForSingleObject(owned, 0) != WAIT_TIMEOUT)
+        return {D3ReviewStatus::Excluded, ERROR_INVALID_DATA};
+    return D3ExecuteConfirmed(filename, selection, image, confirmedFrom, cancel, owned, beforeFinalFile, fixtureContext);
+}
+#endif
 
 ScanResult RunIsolatedScan(const std::wstring& filename, const volatile LONG* cancel) {
     WireResult wire{};

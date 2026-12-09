@@ -37,6 +37,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         }
         else if (arg == L"--file" && argv[2][0]) { mode = Mode::Window; path = argv[2]; }
     }
+    if (argc == 6 && std::wstring_view(argv[1]) == L"--d3-preflight-worker" && argv[5][0]) {
+        const std::wstring filename = argv[2], identity = argv[3], process = argv[4], image = argv[5];
+        LocalFree(argv);
+        return lockpeek::RunD3ReviewWorker(filename, identity, process, image);
+    }
+    if (argc == 5 && std::wstring_view(argv[1]) == L"--d3-review-worker") {
+        const std::wstring filename = argv[2], identity = argv[3], process = argv[4];
+        LocalFree(argv);
+        return lockpeek::RunD3ReviewWorker(filename, identity, process);
+    }
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--d3-final-file-worker") {
+        const std::wstring filename = argv[2], identity = argv[3];
+        LocalFree(argv);
+        return lockpeek::RunD3FinalFileWorker(filename, identity);
+    }
     if (argc == 4 && std::wstring(argv[1]) == L"--delete-probe-worker") {
         const std::wstring filename = argv[2], identity = argv[3];
         LocalFree(argv);

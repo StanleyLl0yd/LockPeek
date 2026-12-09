@@ -195,4 +195,41 @@ bool DecodeServiceRequest(std::wstring_view encoded, std::vector<ServiceIdentity
 bool ValidServiceWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request) noexcept;
 int RunServiceWorker(std::wstring_view encoded);
 void PopulateProcessNames(ScanResult& result, const volatile LONG* cancellation = nullptr);
+// D3 technical observations are not action authority; only the confirmed GUI lifecycle can act.
+constexpr ULONGLONG kD3PreflightFreshMs = 3000;
+struct D3Selection {
+    ServiceIdentity process{};
+    TargetIdentity file{};
+    uint64_t generation = 0;
+    bool operator==(const D3Selection&) const = default;
+};
+enum class D3ReviewStatus : uint32_t {
+    Unavailable, IdentityOnly, FileChanged, ProcessChanged, Excluded,
+    ContextUnsupported, Canceled, TimedOut, HolderObserved, HolderNotObserved,
+    ForceReady, RoleUnavailable, ActionDenied, Terminated, TerminationFailed, TerminationUnconfirmed
+};
+struct D3ReviewResult {
+    D3ReviewStatus status = D3ReviewStatus::Unavailable;
+    DWORD error = ERROR_GEN_FAILURE;
+    ULONGLONG observedAt = 0;
+};
+int RunD3ReviewWorker(const std::wstring& filename, std::wstring_view identity, std::wstring_view process,
+                      const std::wstring& expectedImage = {});
+// Internal read-only attribute worker; never takes process-operation rights.
+int RunD3FinalFileWorker(const std::wstring& filename, std::wstring_view identity);
+D3ReviewResult RunIsolatedD3Preflight(const std::wstring& filename, const D3Selection& selection,
+                                     const std::wstring& expectedImage, const volatile LONG* cancellation);
+D3ReviewResult RunConfirmedD3Close(const std::wstring& filename, const D3Selection& selection,
+                                  const std::wstring& expectedImage, ULONGLONG confirmedFrom,
+                                  const volatile LONG* cancellation);
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+// Only the test harness calls this with its retained CreateProcess reference.
+D3ReviewResult RunOwnedD3CloseFixture(HANDLE owned, const std::wstring& filename,
+                                    const D3Selection& selection, const std::wstring& expectedImage,
+                                    const volatile LONG* cancellation,
+                                    ULONGLONG confirmedFrom = GetTickCount64(),
+                                    bool (*beforeFinalFile)(void*) = nullptr, void* fixtureContext = nullptr);
+#endif
+D3ReviewResult RunIsolatedD3Review(const std::wstring& filename, const D3Selection& selection,
+                                  const volatile LONG* cancellation);
 } // namespace lockpeek

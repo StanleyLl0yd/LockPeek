@@ -27,6 +27,6 @@
     </ClCompile>
     <Link><SubSystem>Console</SubSystem><GenerateManifest>false</GenerateManifest><AdditionalOptions>/MANIFEST:NO %(AdditionalOptions)</AdditionalOptions><AdditionalDependencies>kernel32.lib;user32.lib;gdi32.lib;comctl32.lib;comdlg32.lib;shell32.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
-  <ItemGroup><ClCompile Include="tests\test_main.cpp"/><ClCompile Include="src\scanner.cpp"/><ClCompile Include="src\app.cpp"/><ClCompile Include="src\settings.cpp"/><ClCompile Include="src\shell_integration.cpp"/><ClCompile Include="src\placement.cpp"/><ResourceCompile Include="src\resources.rc"/></ItemGroup>
+  <ItemGroup><ClCompile Include="tests\test_main.cpp"/><ClCompile Include="tests\m4c_policy_model.cpp"/><ClCompile Include="src\scanner.cpp"/><ClCompile Include="src\app.cpp"/><ClCompile Include="src\settings.cpp"/><ClCompile Include="src\shell_integration.cpp"/><ClCompile Include="src\placement.cpp"/><ResourceCompile Include="src\resources.rc"/></ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
