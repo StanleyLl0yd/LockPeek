@@ -21,7 +21,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         if (argc < 3 || argc > static_cast<int>(lockpeek::kDiagnosticMaxFiles) + 2) {
             LocalFree(argv); return 2;
         }
-        std::vector<std::wstring> paths(argv + 2, argv + argc);
+        std::vector<std::wstring> paths;
+        try { paths.assign(argv + 2, argv + argc); }
+        catch (...) { LocalFree(argv); return 5; }
         LocalFree(argv);
         return lockpeek::RunDiagnosticCli(paths);
     }

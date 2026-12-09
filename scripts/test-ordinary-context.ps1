@@ -126,6 +126,22 @@ try {
         }
         Write-Host 'PASS: actual ordinary diagnostic CLI reports two owned files, hard-link identity alias and missing file without mutation'
         $rows | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath ($Report + '.cli.json') -Encoding utf8
+        # The production command parser must refuse option-like inputs before
+        # creating a worker, emitting results or opening any GUI.
+        $process.Dispose()
+        $process = $null
+        $invalidOut = Join-Path $root 'cli-invalid.txt'
+        $invalidErr = Join-Path $root 'cli-invalid-errors.txt'
+        $process = Start-Process -FilePath $appExe -ArgumentList @('--diagnose','--force') -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $invalidOut -RedirectStandardError $invalidErr -PassThru
+        if (!$process.WaitForExit(10000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw 'Invalid diagnostic command did not exit promptly'
+        }
+        if ($process.ExitCode -ne 2 -or (Get-Item -LiteralPath $invalidOut).Length -ne 0) {
+            throw 'Diagnostic CLI did not reject option-like path'
+        }
+        Write-Host 'PASS: actual ordinary diagnostic CLI rejects action-like argument without observations'
     }
 } finally {
     if ($process) {

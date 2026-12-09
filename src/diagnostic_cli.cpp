@@ -185,6 +185,9 @@ int RunDiagnosticCli(std::span<const std::wstring> paths) {
             ScanResult result{};
             if (!Canceled()) result = RunIsolatedScan(paths[index], &cliCancel);
             else { result.canceled = true; result.partial = true; }
+            // A cancellation during optional post-scan enrichment must not
+            // be represented as a complete observation.
+            if (Canceled()) { result.canceled = true; result.partial = true; }
             if (result.canceled && TimedOut()) result.timeout = true;
             int duplicateOf = -1;
             if (DiagnosticIdentityKnown(result) && !result.win32Error && !result.ntstatus &&
