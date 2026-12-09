@@ -127,7 +127,7 @@ void CheckHolderExit(const Child& child) {
 }
 // This test has no external PID/path input. The only possible action target
 // is a new, synchronized disposable child launched from our own copied runner.
-void D3OwnedExecutionTests(bool requireOrdinary) {
+void D3OwnedExecutionFixture(bool requireOrdinary, bool replacementCase) {
     using namespace lockpeek;
     if (QueryTokenMode().mode != TokenMode::Ordinary) {
         std::puts("D3 EXECUTION NOT RUN: ordinary context required");
@@ -173,7 +173,7 @@ void D3OwnedExecutionTests(bool requireOrdinary) {
     if (!ready.good() || !stop.good()) { Check(false, "create owned D3 fixture events"); return; }
     Child child;
     struct Release { HANDLE event; ~Release() { SetEvent(event); } } release{stop.get()};
-    if (!LaunchHold(files.data, readyName, stopName, child, false, files.exe) ||
+    if (!LaunchHold(files.data, readyName, stopName, child, replacementCase, files.exe) ||
         WaitForSingleObject(ready.get(), 10000) != WAIT_OBJECT_0) {
         Check(false, "launch owned D3 disposable holder"); return;
     }
@@ -199,9 +199,42 @@ void D3OwnedExecutionTests(bool requireOrdinary) {
     }
     Check(preflight.status == D3ReviewStatus::ForceReady, "D3 actual owned technical preflight");
     if (preflight.status != D3ReviewStatus::ForceReady) return;
+    if (replacementCase) {
+        struct Replacement {
+            std::wstring path, saved;
+            bool attempted = false, moved = false, created = false;
+        } change{files.data, files.data + L"-original"};
+        const auto replaceAtBoundary = [](void* context) -> bool {
+            auto& fixture = *static_cast<Replacement*>(context);
+            fixture.attempted = true;
+            fixture.moved = MoveFileW(fixture.path.c_str(), fixture.saved.c_str()) != FALSE;
+            if (!fixture.moved) return false;
+            const Handle replacement(CreateFileW(fixture.path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+            fixture.created = replacement.good();
+            return fixture.created;
+        };
+        const auto refused = RunOwnedD3CloseFixture(child.p, files.data, selection, image, nullptr,
+            GetTickCount64(), replaceAtBoundary, &change);
+        Check(change.attempted && change.moved && change.created,
+              "D3 replace actual owned pathname after final preflight");
+        Check(refused.status == D3ReviewStatus::FileChanged && WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
+              "D3 final file check refuses replaced pathname after successful holder/rights review");
+        // Restore only the files created/moved by this fixture.
+        if (change.created) Check(DeleteFileW(change.path.c_str()) != FALSE, "remove own D3 replacement");
+        if (change.moved) Check(MoveFileW(change.saved.c_str(), change.path.c_str()) != FALSE,
+                               "restore own D3 original pathname");
+        return; // the replacement holder must still exit cooperatively
+    }
     volatile LONG canceled = 1;
     Check(RunOwnedD3CloseFixture(child.p, files.data, selection, image, &canceled).status == D3ReviewStatus::Canceled &&
           WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "D3 canceled actual request leaves holder alive");
+    Check(RunOwnedD3CloseFixture(child.p, files.data, selection, image, nullptr, 0).status == D3ReviewStatus::Canceled &&
+          WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "D3 expired actual confirmation refuses");
+    auto staleProcess = selection;
+    ++staleProcess.process.creation;
+    Check(RunOwnedD3CloseFixture(child.p, files.data, staleProcess, image, nullptr).status == D3ReviewStatus::Excluded &&
+          WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "D3 stale owned process identity refuses");
     auto stale = selection;
     ++stale.file.volume;
     Check(RunOwnedD3CloseFixture(child.p, files.data, stale, image, nullptr).status == D3ReviewStatus::FileChanged &&
@@ -215,7 +248,26 @@ void D3OwnedExecutionTests(bool requireOrdinary) {
     if (exited) {
         const auto probe = RunIsolatedDeleteProbe(files.data, fileId, nullptr);
         Check(probe.status == DeleteProbeStatus::Opened, "D3 owned file release verified independently");
+        const auto scan = RunIsolatedScan(files.data, nullptr);
+        bool selectedStillObserved = false;
+        for (const auto& hit : scan.hits)
+            if (hit.pid == selection.process.pid && hit.creation == selection.process.creation)
+                selectedStillObserved = true;
+        Check(!scan.win32Error && !scan.ntstatus && !scan.timeout && !scan.canceled &&
+              scan.targetIdentityAvailable && scan.targetVolume == fileId.volume &&
+              scan.targetFileId == fileId.fileId && !selectedStillObserved,
+              "D3 rescan of exact owned file no longer observes terminated instance");
     }
+}
+void D3OwnedExecutionTests(bool requireOrdinary) {
+    if (lockpeek::QueryTokenMode().mode != lockpeek::TokenMode::Ordinary) {
+        std::puts("D3 EXECUTION NOT RUN: ordinary context required");
+        if (requireOrdinary) Check(false, "D3 ordinary acceptance requires ordinary context");
+        return;
+    }
+    const int before = failures;
+    D3OwnedExecutionFixture(requireOrdinary, true);
+    if (failures == before) D3OwnedExecutionFixture(requireOrdinary, false);
 }
 void ServiceWireTests() {
     using namespace lockpeek;
@@ -2392,6 +2444,8 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("GUI LAYOUT SMOKE FAILURES: %d\n", failures);
         return failures ? 9 : 0;
     }
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--d3-final-file-worker")
+        return lockpeek::RunD3FinalFileWorker(argv[2], argv[3]);
     if (argc == 6 && std::wstring_view(argv[1]) == L"--d3-preflight-worker" && argv[5][0])
         return lockpeek::RunD3ReviewWorker(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 5 && std::wstring_view(argv[1]) == L"--d3-review-worker")

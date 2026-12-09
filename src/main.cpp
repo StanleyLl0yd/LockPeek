@@ -47,6 +47,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         LocalFree(argv);
         return lockpeek::RunD3ReviewWorker(filename, identity, process);
     }
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--d3-final-file-worker") {
+        const std::wstring filename = argv[2], identity = argv[3];
+        LocalFree(argv);
+        return lockpeek::RunD3FinalFileWorker(filename, identity);
+    }
     if (argc == 4 && std::wstring(argv[1]) == L"--delete-probe-worker") {
         const std::wstring filename = argv[2], identity = argv[3];
         LocalFree(argv);

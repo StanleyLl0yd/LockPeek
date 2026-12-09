@@ -215,6 +215,8 @@ struct D3ReviewResult {
 };
 int RunD3ReviewWorker(const std::wstring& filename, std::wstring_view identity, std::wstring_view process,
                       const std::wstring& expectedImage = {});
+// Internal read-only attribute worker; never takes process-operation rights.
+int RunD3FinalFileWorker(const std::wstring& filename, std::wstring_view identity);
 D3ReviewResult RunIsolatedD3Preflight(const std::wstring& filename, const D3Selection& selection,
                                      const std::wstring& expectedImage, const volatile LONG* cancellation);
 D3ReviewResult RunConfirmedD3Close(const std::wstring& filename, const D3Selection& selection,
@@ -224,7 +226,9 @@ D3ReviewResult RunConfirmedD3Close(const std::wstring& filename, const D3Selecti
 // Only the test harness calls this with its retained CreateProcess reference.
 D3ReviewResult RunOwnedD3CloseFixture(HANDLE owned, const std::wstring& filename,
                                     const D3Selection& selection, const std::wstring& expectedImage,
-                                    const volatile LONG* cancellation);
+                                    const volatile LONG* cancellation,
+                                    ULONGLONG confirmedFrom = GetTickCount64(),
+                                    bool (*beforeFinalFile)(void*) = nullptr, void* fixtureContext = nullptr);
 #endif
 D3ReviewResult RunIsolatedD3Review(const std::wstring& filename, const D3Selection& selection,
                                   const volatile LONG* cancellation);
