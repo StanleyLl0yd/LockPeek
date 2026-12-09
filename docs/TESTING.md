@@ -230,3 +230,5 @@ Unit tests exercise input bounds, unsupported spellings, Unicode JSON escaping, 
 Folder mode tests: reject malformed bounded LKF1 reply counts, unknown identities, duplicate names, escaping paths and invented limit flags. Actual ordinary EXE fixture enumerates two held direct files and a hard-link alias, excludes a nested directory, validates the folder summary/child identity and unchanged hashes. Folder enumeration coverage is direct only; no physical client acceptance claimed.
 
 The ordinary enumeration boundary fixture runs the real isolated worker on an owned directory with 15 regular files, checks exactly 14 selected plus explicit limit, then checks an empty directory, missing directory and pre-canceled request. It does not scan all 15 files merely to test enumeration limits.
+
+The v0.5.2 candidate adds pure native picker buffer decoding tests and an actual ordinary-account EXE batch-dialog fixture on two owned files. Verify a read-only report, both exact paths and actual holder PID/File ID evidence, normal close and unchanged hashes. Automated tests launch the batch command; physical native chooser/drop interaction and client rendering remain separate.

@@ -4,6 +4,10 @@
 #include "shell_integration.h"
 #include "integration_lock.h"
 #include "scanner.h"
+#include "batch_ui.h"
+#include "diagnostics.h"
+#include <mutex>
+#include <thread>
 #include "version.h"
 #include <commctrl.h>
 #include <algorithm>
@@ -519,6 +523,197 @@ void ShowReadOnlyTextDialog(HWND owner, bool english, Theme theme, const wchar_t
     DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(kAboutDialog), owner,
         TextDialogProc, reinterpret_cast<LPARAM>(&state));
 }
+namespace {
+constexpr int kBatchDialog = 303, kBatchText = 326;
+constexpr UINT_PTR kBatchTimer = 1;
+std::wstring SafeBatchText(std::wstring_view value) {
+    std::wstring text(value.substr(0, 512));
+    for (auto& c : text) {
+        if (c < 32 || (c >= 0x7f && c <= 0x9f) || c == 0x061c ||
+            c == 0x200e || c == 0x200f || c == 0x2028 || c == 0x2029 ||
+            (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069))
+            c = L'\ufffd';
+    }
+    if (value.size() > text.size()) text += L"…";
+    return text;
+}
+struct BatchState {
+    std::span<const std::wstring> paths;
+    bool english;
+    Theme theme;
+    DialogPalette palette;
+    volatile LONG cancel = 0;
+    std::thread worker;
+    std::mutex mutex;
+    std::wstring report;
+    ULONGLONG started = 0;
+    size_t completed = 0, revision = 0, shown = static_cast<size_t>(-1);
+    bool done = false, failed = false, allComplete = true, stopping = false;
+    BatchState(std::span<const std::wstring> input, Preferences p)
+        : paths(input), english(PreferencesEnglish(p)), theme(p.theme) {}
+    ~BatchState() {
+        InterlockedExchange(&cancel, 1);
+        if (worker.joinable()) worker.join();
+    }
+    const wchar_t* Text(const wchar_t* en, const wchar_t* ru) const noexcept {
+        return english ? en : ru;
+    }
+    bool Canceled() noexcept { return InterlockedCompareExchange(&cancel, 0, 0) != 0; }
+    void Run() noexcept {
+        try {
+            std::vector<TargetIdentity> seen;
+            for (size_t i = 0; i < paths.size(); ++i) {
+                if (GetTickCount64() - started >= kDiagnosticBudgetMs)
+                    InterlockedExchange(&cancel, 1);
+                ScanResult result{};
+                if (!Canceled()) result = RunIsolatedScan(paths[i], &cancel);
+                if (Canceled()) { result.canceled = true; result.partial = true; }
+                std::wstring line = L"\r\n" + std::to_wstring(i + 1) + L". " + SafeBatchText(paths[i]) + L"\r\n";
+                const bool complete = DiagnosticComplete(result);
+                if (result.canceled) line += Text(L"Canceled; result incomplete.", L"Отменено; результат неполный.");
+                else if (result.timeout) line += Text(L"Timed out; result incomplete.", L"Лимит времени; результат неполный.");
+                else if (result.win32Error || result.ntstatus) {
+                    line += Text(L"Scan error; result incomplete.", L"Ошибка проверки; результат неполный.");
+                    line += L" (Win32 " + std::to_wstring(result.win32Error) +
+                            L", NTSTATUS " + std::to_wstring(result.ntstatus) + L")";
+                } else {
+                    line += complete ? Text(L"Observation complete", L"Наблюдение завершено") :
+                        Text(L"Incomplete observation", L"Неполное наблюдение");
+                    const auto reasons = DiagnosticReasons(result, english);
+                    if (!reasons.empty()) line += L": " + reasons;
+                    if (!DiagnosticIdentityKnown(result)) line += Text(L"; file identity unknown", L"; идентификатор файла неизвестен");
+                }
+                line += L"\r\n";
+                if (DiagnosticIdentityKnown(result) && !result.win32Error && !result.ntstatus &&
+                    !result.canceled && !result.timeout) {
+                    const TargetIdentity id{result.targetVolume, result.targetFileId};
+                    if (std::find(seen.begin(), seen.end(), id) != seen.end())
+                        line += Text(L"Same file identity as an earlier entry.\r\n", L"Тот же идентификатор файла, что у предыдущей записи.\r\n");
+                    else seen.push_back(id);
+                }
+                line += Text(L"Observed holders: ", L"Наблюдаемые процессы: ") + std::to_wstring(result.hits.size()) + L"\r\n";
+                for (const auto& hit : result.hits) {
+                    line += L"  PID " + std::to_wstring(hit.pid);
+                    if (!hit.creation) line += Text(L" (unverified process identity)", L" (идентичность процесса не подтверждена)");
+                    line += hit.match == Match::FileId ? Text(L" [File ID] ", L" [File ID] ") :
+                        Text(L" [heuristic path] ", L" [путь, эвристика] ");
+                    line += hit.image.empty() ? Text(L"Image unavailable", L"Путь недоступен") : SafeBatchText(hit.image);
+                    if (!hit.service.empty()) line += L" | " + SafeBatchText(hit.service);
+                    if (hit.serviceMetadataUnavailable) line += Text(L" [service information unavailable]", L" [сведения о службах недоступны]");
+                    line += L"\r\n";
+                }
+                std::lock_guard lock(mutex);
+                report += line;
+                allComplete = allComplete && complete;
+                ++completed;
+                ++revision;
+            }
+            std::lock_guard lock(mutex);
+            done = true;
+            ++revision;
+        } catch (...) {
+            std::lock_guard lock(mutex);
+            failed = done = true;
+            allComplete = false;
+            ++revision;
+        }
+    }
+};
+INT_PTR CALLBACK BatchDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
+    if (message == WM_INITDIALOG) {
+        auto& state = *reinterpret_cast<BatchState*>(l);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(&state));
+        SetWindowTextW(dialog, state.Text(L"LockPeek - Multi-file diagnostics", L"LockPeek - Диагностика нескольких файлов"));
+        SetDlgItemTextW(dialog, IDOK, state.Text(L"Cancel", L"Отмена"));
+        InstallDarkControl(dialog, IDOK, state.palette);
+        state.palette.Refresh(dialog, state.theme);
+        SendDlgItemMessageW(dialog, kBatchText, EM_SETLIMITTEXT, 2000000, 0);
+        SetDlgItemTextW(dialog, kBatchText, state.Text(L"Scanning selected files…", L"Проверка выбранных файлов…"));
+        if (!SetTimer(dialog, kBatchTimer, 200, nullptr)) { EndDialog(dialog, 5); return TRUE; }
+        try {
+            state.started = GetTickCount64();
+            state.worker = std::thread([&state] { state.Run(); });
+        } catch (...) { KillTimer(dialog, kBatchTimer); EndDialog(dialog, 5); }
+        return TRUE;
+    }
+    auto* state = reinterpret_cast<BatchState*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (!state) return FALSE;
+    if (message == WM_CTLCOLORDLG || message == WM_CTLCOLORSTATIC ||
+        message == WM_CTLCOLOREDIT || message == WM_CTLCOLORBTN)
+        return state->palette.Color(message, w, l);
+    if (message == WM_SETTINGCHANGE || message == WM_SYSCOLORCHANGE || message == WM_THEMECHANGED) {
+        state->palette.Refresh(dialog, state->theme);
+        return FALSE;
+    }
+    if (message == WM_TIMER && w == kBatchTimer) {
+        try {
+            if (GetTickCount64() - state->started >= kDiagnosticBudgetMs) {
+                InterlockedExchange(&state->cancel, 1);
+            }
+            std::wstring report;
+            bool done = false, failed = false;
+            {
+                std::lock_guard lock(state->mutex);
+                if (state->shown == state->revision) return TRUE;
+                state->shown = state->revision;
+                done = state->done; failed = state->failed;
+                report = done ? state->Text(L"Finished: ", L"Завершено: ") :
+                    state->Text(L"Processed: ", L"Обработано: ");
+                report += std::to_wstring(state->completed) + L" / " + std::to_wstring(state->paths.size());
+                report += state->Text(L"\r\nRead-only observations. Open handles do not prove a deletion lock; no matches do not guarantee release.\r\n",
+                                      L"\r\nНаблюдения без изменений. Дескрипторы не доказывают блокировку удаления; отсутствие совпадений не гарантирует освобождение.\r\n");
+                report += state->report;
+            }
+            if (failed) report += state->Text(L"\r\nInternal failure; remaining files not observed.", L"\r\nВнутренняя ошибка; оставшиеся файлы не проверены.");
+            if (!SetDlgItemTextW(dialog, kBatchText, report.c_str())) {
+                InterlockedExchange(&state->cancel, 1);
+                EndDialog(dialog, 5);
+                return TRUE;
+            }
+            if (done) {
+                KillTimer(dialog, kBatchTimer);
+                SetDlgItemTextW(dialog, IDOK, state->Text(L"Close", L"Закрыть"));
+                EnableWindow(GetDlgItem(dialog, IDOK), TRUE);
+            }
+        } catch (...) { InterlockedExchange(&state->cancel, 1); EndDialog(dialog, 5); }
+        return TRUE;
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && HIWORD(w) == BN_CLICKED &&
+        (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL))) {
+        bool done = false, complete = false, failed = false;
+        {
+            std::lock_guard lock(state->mutex);
+            done = state->done; complete = state->allComplete; failed = state->failed;
+        }
+        if (done) { EndDialog(dialog, failed ? 5 : (complete ? 0 : 1)); return TRUE; }
+        InterlockedExchange(&state->cancel, 1);
+        if (!state->stopping) {
+            state->stopping = true;
+            SetDlgItemTextW(dialog, IDOK, state->Text(L"Canceling…", L"Отмена…"));
+        }
+        return TRUE;
+    }
+    if (message == WM_ENDSESSION && w) {
+        InterlockedExchange(&state->cancel, 1);
+        EndDialog(dialog, 1);
+        return TRUE;
+    }
+    if (message == WM_DESTROY) InterlockedExchange(&state->cancel, 1);
+    return FALSE;
+}
+} // namespace
+
+int RunBatchDialog(std::span<const std::wstring> paths) {
+    if (paths.size() < 2 || !ValidDiagnosticPaths(paths)) return 2;
+    if (RequireOrdinaryToken() != ERROR_SUCCESS) return 3;
+    try {
+        BatchState state(paths, LoadPreferences());
+        const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(kBatchDialog),
+            nullptr, BatchDialogProc, reinterpret_cast<LPARAM>(&state));
+        return result == -1 ? 5 : static_cast<int>(result);
+    } catch (...) { return 5; }
+}
+
 void ShowAboutDialog(HWND owner, bool english, Theme theme) {
     constexpr wchar_t en[] =
         L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"

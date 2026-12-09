@@ -7,6 +7,7 @@
 #include "../src/wait_observation.h"
 #include "../src/diagnostics.h"
 #include "../src/diagnostic_cli.h"
+#include "../src/batch_ui.h"
 #include "../src/folder_diagnostics.h"
 #include "../src/completion_slot.h"
 #include "../src/app.h"
@@ -392,6 +393,20 @@ void FolderWireTests() {
     Check(!ValidFolderWire(bad, folder), "folder worker rejects invented limit crossing");
 }
 
+void BatchSelectionTests() {
+    using namespace lockpeek;
+    constexpr wchar_t single[] = L"C:\\Data\\one.txt\0";
+    constexpr wchar_t multiple[] = L"C:\\Data\0one.txt\0два файла.txt\0";
+    constexpr wchar_t invalid[] = L"C:\\Data\0..\\escape.txt\0two.txt\0";
+    constexpr wchar_t noEnd[]{L'C',L':',L'\\',L'a',L'\0'};
+    Check(DecodeFileSelection(single) == std::vector<std::wstring>{L"C:\\Data\\one.txt"},
+          "batch picker preserves single absolute filename");
+    Check(DecodeFileSelection(multiple) == std::vector<std::wstring>{L"C:\\Data\\one.txt",L"C:\\Data\\два файла.txt"},
+          "batch picker expands two native leaf names");
+    Check(DecodeFileSelection(invalid).empty() && DecodeFileSelection(noEnd).empty(),
+          "batch picker rejects escaped or unterminated selections");
+}
+
 void DiagnosticCliTests() {
     using namespace lockpeek;
     const std::vector<std::wstring> paths{L"C:\\file.txt", L"C:\\два файла.txt"};
@@ -433,6 +448,7 @@ void DiagnosticCliTests() {
 
 void UnitTests() {
     DiagnosticCliTests();
+    BatchSelectionTests();
     FolderWireTests();
     ServiceWireTests();
     {
@@ -2669,6 +2685,73 @@ void D3ClientUiFixture(const std::wstring& exe, bool hosted = false) {
     std::puts("D3 UI: record manual warning, consent and automatic-rescan observations separately.");
     finishApp();
 }
+struct BatchWindowSearch { DWORD pid; HWND window = nullptr; };
+BOOL CALLBACK FindBatchWindow(HWND window, LPARAM data) {
+    auto& search = *reinterpret_cast<BatchWindowSearch*>(data);
+    DWORD pid = 0;
+    if (GetWindowThreadProcessId(window, &pid) && pid == search.pid &&
+        IsWindowVisible(window) && GetDlgItem(window, 326) && GetDlgItem(window, IDOK)) {
+        search.window = window;
+        return FALSE;
+    }
+    return TRUE;
+}
+int BatchGuiFixture(wchar_t** argv) {
+    using namespace lockpeek;
+    if (RequireOrdinaryToken() != ERROR_SUCCESS) return 20;
+    const Handle first(CreateFileW(argv[3], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    const Handle second(CreateFileW(argv[4], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!first.good() || !second.good()) return 21;
+    Child child;
+    if (!LaunchApp(argv[2], L"--files " + QuoteArgument(argv[3]) + L" " + QuoteArgument(argv[4]), child)) return 22;
+    BatchWindowSearch search{child.pid};
+    std::wstring report;
+    const auto started = GetTickCount64();
+    bool finished = false;
+    while (GetTickCount64() - started < 145000 && WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT) {
+        if (!search.window) EnumWindows(FindBatchWindow, reinterpret_cast<LPARAM>(&search));
+        DWORD owner = 0;
+        if (search.window && GetWindowThreadProcessId(search.window, &owner) && owner == child.pid) {
+            const HWND edit = GetDlgItem(search.window, 326);
+            DWORD_PTR length = 0, copied = 0;
+            if (edit && (GetWindowLongPtrW(edit, GWL_STYLE) & ES_READONLY) &&
+                SendMessageTimeoutW(edit, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &length) &&
+                length < 2000000) {
+                std::wstring text(static_cast<size_t>(length) + 1, L'\0');
+                if (SendMessageTimeoutW(edit, WM_GETTEXT, text.size(), reinterpret_cast<LPARAM>(text.data()),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &copied) && copied <= length) {
+                    text.resize(static_cast<size_t>(copied));
+                    if (text.starts_with(L"Finished: 2 / 2") || text.starts_with(L"Завершено: 2 / 2")) {
+                        report = std::move(text);
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+        Sleep(100);
+    }
+    Check(finished, "actual ordinary batch GUI completes both file observations");
+    if (finished) {
+        const auto marker = L"PID " + std::to_wstring(GetCurrentProcessId()) + L" [File ID]";
+        const size_t a = report.find(argv[3]), b = report.find(argv[4]);
+        const size_t firstHit = report.find(marker, a);
+        Check(a != std::wstring::npos && b != std::wstring::npos && a < b &&
+              firstHit != std::wstring::npos && firstHit < b &&
+              report.find(marker, b) != std::wstring::npos,
+              "actual batch GUI reports both exact files and owned holder identity");
+        Check(ClickOwnedButton(search.window, IDOK), "actual ordinary batch report closes");
+    } else if (search.window) PostMessageW(search.window, WM_CLOSE, 0, 0);
+    DWORD code = 0;
+    Check(WaitForSingleObject(child.p, 5000) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(child.p, &code) && (code == 0 || code == 1),
+        "actual ordinary batch GUI exits normally");
+    std::printf("BATCH GUI FAILURES: %d\n", failures);
+    return failures ? 1 : 0;
+}
+
 int FolderEnumerationFixture(wchar_t** argv) {
     using namespace lockpeek;
     if (RequireOrdinaryToken() != ERROR_SUCCESS) return 20;
@@ -2750,6 +2833,8 @@ int wmain(int argc, wchar_t** argv) {
         return DiagnosticOwnedFixture(argv);
     if (argc == 3 && std::wstring_view(argv[1]) == L"--folder-worker")
         return lockpeek::RunFolderWorker(argv[2]);
+    if (argc == 5 && std::wstring_view(argv[1]) == L"--batch-gui-fixture")
+        return BatchGuiFixture(argv);
     if (argc == 5 && std::wstring_view(argv[1]) == L"--folder-enumeration-fixture")
         return FolderEnumerationFixture(argv);
     if (argc == 7 && std::wstring_view(argv[1]) == L"--m4c-owned-c1") return M4CScopedChild(argv);

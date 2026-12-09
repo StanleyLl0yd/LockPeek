@@ -206,6 +206,24 @@ try {
         if ($process.ExitCode -ne 0 -or $enumeration -notcontains 'FOLDER ENUMERATION FAILURES: 0') {
             throw 'Actual ordinary folder enumeration boundary fixture failed'
         }
+        $process.Dispose()
+        $process = $null
+        $batchOut = Join-Path $root 'batch-gui.txt'
+        $batchErr = Join-Path $root 'batch-gui-errors.txt'
+        $arguments = @('--batch-gui-fixture', ('"' + $appExe + '"'), ('"' + $first + '"'), ('"' + $second + '"'))
+        $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $batchOut -RedirectStandardError $batchErr -PassThru
+        if (!$process.WaitForExit(170000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw 'Ordinary batch GUI fixture exceeded deadline'
+        }
+        $batch = Get-Content -LiteralPath $batchOut
+        $batch | Write-Host
+        if ($process.ExitCode -ne 0 -or $batch -notcontains 'BATCH GUI FAILURES: 0' -or
+            (Get-FileHash -LiteralPath $first).Hash -ne $firstHash -or
+            (Get-FileHash -LiteralPath $second).Hash -ne $secondHash) {
+            throw 'Actual ordinary batch GUI fixture failed or changed files'
+        }
     }
 } finally {
     if ($process) {
