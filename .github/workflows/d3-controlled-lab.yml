@@ -1,0 +1,166 @@
+name: D3 controlled private acceptance package
+on:
+  push:
+    branches:
+      - lab/d3-acceptance-98a3e63
+permissions:
+  contents: read
+concurrency:
+  group: lockpeek-d3-lab-98a3e63
+  cancel-in-progress: true
+jobs:
+  build-encrypted-lab:
+    if: github.repository == 'StanleyLl0yd/LockPeek'
+    runs-on: windows-2025
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: 98a3e630d79b95286762f0a6807b83fa935fc041
+      - name: Verify source and build stable private lab binaries (do not execute)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = '98a3e630d79b95286762f0a6807b83fa935fc041'
+          $tree = 'bf814cdf567027c405bfe57c2a896da5a203bfc1'
+          if ((git rev-parse HEAD).Trim() -ne $source -or (git rev-parse 'HEAD^{tree}').Trim() -ne $tree) { throw 'Incorrect reviewed source' }
+          if (git status --porcelain) { throw 'Unclean source checkout' }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $setup = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+          $all = & $vswhere -all -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | Out-String | ConvertFrom-Json
+          $stable = @($all | Where-Object { ([version]$_.installationVersion).Major -eq 18 -and !$_.isPrerelease } | Sort-Object installationVersion -Descending)[0]
+          if (!$stable) { throw 'Stable VS 2026 missing' }
+          $root = $stable.installationPath
+          $vcvars = Join-Path $root 'VC\Auxiliary\Build\vcvars64.bat'
+          . ./scripts/msvc-toolchain.ps1
+          $selected = Get-MsvcToolchain -VcVars $vcvars
+          if ($selected.Minor -lt 52 -or ([version]$stable.installationVersion -lt [version]'18.12')) {
+            $update = Start-Process -FilePath $setup -ArgumentList @('update','--installPath',"`"$root`"",'--quiet','--norestart') -PassThru -Wait -NoNewWindow
+            if ($update.ExitCode -notin @(0,3010)) { throw "Stable update failed: $($update.ExitCode)" }
+            $all = & $vswhere -all -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | Out-String | ConvertFrom-Json
+            $stable = @($all | Where-Object { ([version]$_.installationVersion).Major -eq 18 -and !$_.isPrerelease } | Sort-Object installationVersion -Descending)[0]
+            if (!$stable) { throw 'Updated stable VS missing' }
+            $root = $stable.installationPath
+            $vcvars = Join-Path $root 'VC\Auxiliary\Build\vcvars64.bat'
+            $selected = Get-MsvcToolchain -VcVars $vcvars
+          }
+          if ($selected.Minor -lt 52 -or ([version]$stable.installationVersion -lt [version]'18.12')) { throw 'Stable MSVC 14.52+ required' }
+          $msbuild = Join-Path $root 'MSBuild\Current\Bin\MSBuild.exe'
+          $log = Join-Path $env:RUNNER_TEMP 'lab-msbuild.txt'
+          $options = "/m /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:UsePreviewCxx23=false /p:VCToolsVersion=$($selected.ToolsetVersion) /v:normal"
+          # Runner remains compiled from unchanged reviewed source. Do not execute it.
+          cmd /d /s /c "call `"$vcvars`" >nul && `"$msbuild`" LockPeek.sln /t:LockPeekTests:Rebuild $options" | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { throw "Runner build failed: $LASTEXITCODE" }
+          $runner = (Resolve-Path './x64/Release/LockPeekTests.exe').Path
+          $runnerHash = (Get-FileHash -LiteralPath $runner -Algorithm SHA256).Hash
+          # Exactly one application-only configuration change, not committed.
+          $settings = (Resolve-Path './src/settings.h').Path
+          $old = [IO.File]::ReadAllText($settings)
+          $from = 'inline constexpr bool kD3ForceUiAvailable = false;'
+          $to = 'inline constexpr bool kD3ForceUiAvailable = true;'
+          if ([regex]::Matches($old,[regex]::Escape($from)).Count -ne 1) { throw 'Unexpected production gate' }
+          [IO.File]::WriteAllText($settings,$old.Replace($from,$to),[Text.UTF8Encoding]::new($false))
+          if ((git diff --name-only).Trim() -ne 'src/settings.h') { throw 'Unexpected tracked source changes' }
+          git diff -- src/settings.h
+          cmd /d /s /c "call `"$vcvars`" >nul && `"$msbuild`" LockPeek.sln /t:LockPeek:Rebuild $options" | Tee-Object -FilePath $log -Append
+          if ($LASTEXITCODE -ne 0) { throw "Controlled app build failed: $LASTEXITCODE" }
+          if ((Get-FileHash -LiteralPath $runner -Algorithm SHA256).Hash -ne $runnerHash) { throw 'Runner unexpectedly changed' }
+          $app = (Resolve-Path './x64/Release/LockPeek.exe').Path
+          $report = Join-Path $env:RUNNER_TEMP 'lab-report'
+          ./scripts/verify-release.ps1 -Exe $app -ReportDirectory $report -VcVars $vcvars -BuildLog $log
+          $appHash = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash
+          $package = Join-Path $env:RUNNER_TEMP 'LockPeek-D3-LAB-98a3e63'
+          New-Item -ItemType Directory -Path $package | Out-Null
+          Copy-Item -LiteralPath $app,$runner -Destination $package
+          New-Item -ItemType Directory -Path (Join-Path $package 'scripts') | Out-Null
+          Copy-Item -LiteralPath './scripts/qa-client.ps1','./scripts/owned-process.ps1' -Destination (Join-Path $package 'scripts')
+          Copy-Item -LiteralPath './docs/TESTING.md' -Destination $package
+          Copy-Item -LiteralPath $report -Destination (Join-Path $package 'build-evidence') -Recurse
+          Copy-Item -LiteralPath $log -Destination (Join-Path $package 'build-evidence/msbuild.txt')
+          $files = @(Get-ChildItem -LiteralPath $package -File -Recurse | ForEach-Object {
+            @{ path = $_.FullName.Substring($package.Length + 1).Replace('\','/'); sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+          })
+          [ordered]@{
+            classification = 'CONTROLLED LAB ONLY - NO PUBLIC RELEASE'
+            reviewedSource = $source
+            reviewedTree = $tree
+            independentReview = '6256087868'
+            workflowSha = $env:GITHUB_WORKFLOW_SHA
+            runId = $env:GITHUB_RUN_ID
+            runAttempt = $env:GITHUB_RUN_ATTEMPT
+            sourceVersion = '0.3.5'
+            targetRelease = '0.4.0'
+            appConfiguration = 'Only kD3ForceUiAvailable=true; no committed source change'
+            runnerConfiguration = 'Unchanged reviewed source; owned fixture execution only'
+            compiler = $selected.VersionLine
+            toolset = $selected.ToolsetVersion
+            appSha256 = $appHash.ToLowerInvariant()
+            runnerSha256 = $runnerHash.ToLowerInvariant()
+            qualification = 'BUILD VERIFIED; ordinary client acceptance NOT RUN'
+            files = $files
+          } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $package 'lab-manifest.json') -Encoding utf8
+          Write-Host "LAB application SHA256: $appHash"
+          Write-Host "LAB runner SHA256: $runnerHash"
+          $zip = Join-Path $env:RUNNER_TEMP 'lockpeek-d3-lab.zip'
+          Compress-Archive -Path (Join-Path $package '*') -DestinationPath $zip -CompressionLevel Optimal
+          $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          Write-Host "Plaintext lab package SHA256: $zipHash"
+          # Recipient certificate is PUBLIC. Private key never enters GitHub.
+          $cert = Join-Path $env:RUNNER_TEMP 'lab-recipient.pem'
+          @'
+          -----BEGIN CERTIFICATE-----
+          MIIEWTCCAsGgAwIBAgIUJQLxJBQREy1NPDy+S0OwcdzPRW0wDQYJKoZIhvcNAQEL
+          BQAwNDEyMDAGA1UEAwwpTG9ja1BlZWsgRDMgY29udHJvbGxlZCBhY2NlcHRhbmNl
+          IDk4YTNlNjMwHhcNMjYxMjA5MDc1MTMyWhcNMjcwMTA4MDc1MTMyWjA0MTIwMAYD
+          VQQDDClMb2NrUGVlayBEMyBjb250cm9sbGVkIGFjY2VwdGFuY2UgOThhM2U2MzCC
+          AaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGBAMiksn9rIa3ANSJqPjSY14Dp
+          xmKlPF3t1cFHAEKAhCS4ArtiV6LnTem438kSEpLEO/gnLIMXLN9ESmFE9kW703jf
+          fZXj7lD35X+9vBH3OTLABIvdbSgXjb3Gpyg9WIogW8SlYfoG24vdmfI+BiQVwfwA
+          0a/DOzARIw4Klc7xU244jLJhjwftq1YsVJPIoeNkZblnUwQNietmtMnnWCPxrveY
+          0PSmuZf4RJWLDdzfBvcK9+iqIVOw4y+6Z4AFU1ojxQyEoqG9FptJK1ZZay2tEu0Y
+          XqVLfs9bLeE9NSYaGkJSLEwg4sHWU2d5XC0OQe50/+8/m+pmno7lL9voEJFYz9YN
+          J58Opm8y+YyQYAixBFleBpQFhvoZUYv1kDLBberJyvKtg07tipZMkU3B/k1iDZx3
+          ljRCYAC8j54NeNjXB7GebB8tVZOKrODZ9kE0iWU3JKihxzIQsKsE6LvGfhAJA1MG
+          z5+vvRB/xRZogQMTZAkXIDlQl3defI8c1Vrlr20meQIDAQABo2MwYTAdBgNVHQ4E
+          FgQUFFHzLBmsVMJdF6Gfp0RiEmbS5pQwHwYDVR0jBBgwFoAUFFHzLBmsVMJdF6Gf
+          p0RiEmbS5pQwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCBSAwDQYJKoZI
+          hvcNAQELBQADggGBAFLwfC8Oe/sPrBkOOleOx6QUaf2J+2Vn/dTYytjX4XFBzn5G
+          Va3jaGCe48vH68ItV/2m4VwQAhflnIy2C08ZOruA0lp5DcGIW5SsSPvS0FmBXGmE
+          wYnD7nPRmSxxeN2nYvMFhpWDtraz6yutiQMCTIq8n05SATg1ls0x2RlbciJnd/Ii
+          lm2vY/ne16UeRopoLE9xRZiUxh+LYqlLasWNWWZA6kgoPBA+9bea7zLxaMybG6o4
+          FaLKGSDWdcY9VVWaGnfiFnjk61N3poUa7SG9xdj4x8ZgMzgk7nuaJXD6WVb19NtV
+          zf7GlfIp34JBNpCLrWzL6cJS9OIKRh69NjkyApzV33Clyyk9/ZVdI5Uj9CSEQqXS
+          RKHsKclSs0fE8soHgR9vz5KUMRPLCJM8CA2XVnAX+Al7lEZ4c7x3IRKgHVKNLWYi
+          fso41RC2tN+vMZScyY9pjbS/8G/i/v8A9rFNmui19P1fcUGxR8fz7Jr1kez0/c0l
+          nOuyXPeV5SExqqky7w==
+          -----END CERTIFICATE-----
+          '@ | Set-Content -LiteralPath $cert -Encoding ascii
+          $openssl = Join-Path $env:ProgramFiles 'Git\usr\bin\openssl.exe'
+          if (!(Test-Path -LiteralPath $openssl -PathType Leaf)) { throw 'Git for Windows OpenSSL unavailable; do not upload plaintext' }
+          & $openssl version
+          if ($LASTEXITCODE -ne 0) { throw 'OpenSSL unavailable' }
+          $fingerprint = (& $openssl x509 -in $cert -noout -fingerprint -sha256 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $fingerprint -notmatch '81:33:A6:21:1F:31:02:89:61:E0:F8:2E:63:2D:16:14:E6:37:C4:3F:F4:2B:01:AB:A3:93:B7:69:18:4E:23:35$') { throw 'Wrong recipient certificate' }
+          $output = Join-Path $env:RUNNER_TEMP 'd3-encrypted'
+          New-Item -ItemType Directory -Path $output | Out-Null
+          $encrypted = Join-Path $output 'LockPeek-D3-LAB-98a3e63.cms'
+          & $openssl cms -encrypt -binary -aes-256-gcm -in $zip -outform DER -out $encrypted -recip $cert -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $encrypted -PathType Leaf)) { throw 'Encryption failed; no upload' }
+          $structure = (& $openssl cms -cmsout -print -inform DER -in $encrypted | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $structure -notmatch 'id-smime-ct-authEnvelopedData' -or $structure -notmatch 'rsaesOaep' -or $structure -notmatch 'aes-256-gcm') { throw 'Expected authenticated CMS encryption not confirmed' }
+          $cipherHash = (Get-FileHash -LiteralPath $encrypted -Algorithm SHA256).Hash
+          Write-Host "Encrypted CMS SHA256: $cipherHash"
+          # No plaintext output is ever published or cached.
+          Remove-Item -LiteralPath $zip -Force
+          Remove-Item -LiteralPath $package -Recurse -Force
+          Remove-Item -LiteralPath $app,$runner -Force
+          [IO.File]::WriteAllText($settings,$old,[Text.UTF8Encoding]::new($false))
+      - name: Upload encrypted package only (no executable or key)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: LockPeek-D3-LAB-98a3e63-encrypted
+          path: ${{ runner.temp }}/d3-encrypted/LockPeek-D3-LAB-98a3e63.cms
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
