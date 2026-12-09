@@ -3,7 +3,6 @@
 #include "../src/scanner.h"
 #include <windows.h>
 #include <sddl.h>
-#include <processsnapshot.h>
 #include <limits>
 #include <array>
 #include <bit>
@@ -720,77 +719,7 @@ SlotObservation ObserveFixtureSlot(HANDLE process, HANDLE slot,
     return observed == expected ? SlotObservation::Matches : SlotObservation::DifferentFile;
 }
 
-enum class DiscoveryOutcome : uint8_t { Unavailable, NotObserved, Observed };
-struct FixtureDiscovery {
-    DiscoveryOutcome outcome = DiscoveryOutcome::Unavailable;
-    size_t captured = 0, inspected = 0, unverified = 0;
-    DWORD error = ERROR_SUCCESS;
-};
 
-// The caller is the synchronized owned-child fixture, not a generic PID entry point.
-// Capture only slot values; validate file identity via a fresh, short-lived local copy.
-FixtureDiscovery DiscoverFixtureHolder(HANDLE process, const lockpeek::TargetIdentity& expected) noexcept {
-    FixtureDiscovery result{};
-    constexpr ULONGLONG budgetMs = 5000;
-    const ULONGLONG start = GetTickCount64();
-    const auto expired = [&] { return GetTickCount64() - start >= budgetMs; };
-    std::array<HANDLE, 256> slots{};
-    HPSS snapshot = nullptr;
-    result.error = PssCaptureSnapshot(process, PSS_CAPTURE_HANDLES, 0, &snapshot);
-    if (result.error != ERROR_SUCCESS) return result;
-    PSS_HANDLE_INFORMATION info{};
-    result.error = PssQuerySnapshot(snapshot, PSS_QUERY_HANDLE_INFORMATION, &info, sizeof(info));
-    if (result.error == ERROR_SUCCESS) {
-        if (!info.HandlesCaptured || info.HandlesCaptured > slots.size())
-            result.error = ERROR_INVALID_DATA;
-        else if (expired())
-            result.error = ERROR_TIMEOUT;
-        else {
-            HPSSWALK marker = nullptr;
-            result.error = PssWalkMarkerCreate(nullptr, &marker);
-            if (result.error == ERROR_SUCCESS) {
-                for (;;) {
-                    if (expired()) { result.error = ERROR_TIMEOUT; break; }
-                    PSS_HANDLE_ENTRY entry{};
-                    result.error = PssWalkSnapshot(snapshot, PSS_WALK_HANDLES, marker, &entry, sizeof(entry));
-                    if (result.error != ERROR_SUCCESS) break;
-                    if (result.captured >= info.HandlesCaptured ||
-                        reinterpret_cast<intptr_t>(entry.Handle) <= 0) {
-                        result.error = ERROR_INVALID_DATA;
-                        break;
-                    }
-                    bool duplicate = false;
-                    for (size_t i = 0; i < result.captured; ++i)
-                        if (slots[i] == entry.Handle) { duplicate = true; break; }
-                    if (duplicate) { result.error = ERROR_INVALID_DATA; break; }
-                    slots[result.captured++] = entry.Handle;
-                }
-                const DWORD cleanup = PssWalkMarkerFree(marker);
-                if (result.error == ERROR_NO_MORE_ITEMS)
-                    result.error = result.captured == info.HandlesCaptured ? cleanup : ERROR_INVALID_DATA;
-            }
-        }
-    }
-    const DWORD released = PssFreeSnapshot(GetCurrentProcess(), snapshot);
-    if (result.error == ERROR_SUCCESS) result.error = released;
-    if (result.error != ERROR_SUCCESS) return result;
-
-    for (size_t i = 0; i < result.captured; ++i) {
-        if (expired()) { result.error = ERROR_TIMEOUT; return result; }
-        const auto observation = ObserveFixtureSlot(process, slots[i], expected);
-        ++result.inspected;
-        if (observation == SlotObservation::Unknown || observation == SlotObservation::InvalidSlot)
-            ++result.unverified;
-        if (expired()) { result.error = ERROR_TIMEOUT; return result; }
-        if (observation == SlotObservation::Matches) {
-            result.outcome = DiscoveryOutcome::Observed;
-            return result;
-        }
-    }
-    // This is an observation, not an assertion that the process holds no matching handle.
-    result.outcome = DiscoveryOutcome::NotObserved;
-    return result;
-}
 }
 
 // Only inherited handles in this test child are used. The child releases its
@@ -873,6 +802,14 @@ int M4CScopedEvidenceTests(bool requireOrdinary) {
         ? std::bit_cast<decltype(&CompareObjectHandles)>(GetProcAddress(module.value, "CompareObjectHandles"))
         : nullptr;
     if (!compare) { check(false, "documented object comparison available"); return failures; }
+    // A distinct executable copy is necessary for the actual D3 own-image
+    // exclusion. It is created and removed only by this disposable fixture.
+    FixturePath childImage;
+    const auto copy = fixture.path + L"-c1-holder.exe";
+    if (!CopyFileW(exe.c_str(), copy.c_str(), TRUE)) {
+        check(false, "copy owned C1 child executable"); return failures;
+    }
+    childImage.path = copy;
     lockpeek::TargetIdentity pinned{};
     const auto run = [&](bool denied) {
         SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
@@ -901,14 +838,14 @@ int M4CScopedEvidenceTests(bool requireOrdinary) {
                 &descriptor, nullptr)) { check(false, "create explicit fixture-only process DACL"); return; }
         const LocalAllocation descriptorMemory{descriptor};
         SECURITY_ATTRIBUTES processSecurity{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
-        std::wstring command = lockpeek::QuoteArgument(exe) + L" --m4c-owned-c1";
+        std::wstring command = lockpeek::QuoteArgument(childImage.path) + L" --m4c-owned-c1";
         for (const HANDLE handle : inherited)
             command += L" " + std::to_wstring(reinterpret_cast<uintptr_t>(handle));
         STARTUPINFOEXW si{};
         si.StartupInfo.cb = sizeof(si);
         si.lpAttributeList = attributes.value;
         PROCESS_INFORMATION pi{};
-        const BOOL launched = CreateProcessW(exe.c_str(), command.data(), &processSecurity, nullptr,
+        const BOOL launched = CreateProcessW(childImage.path.c_str(), command.data(), &processSecurity, nullptr,
             TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, nullptr, &si.StartupInfo, &pi);
         const OwnedReference retained(pi.hProcess), thread(pi.hThread);
         check(launched && retained.good() && thread.good(), "launch only owned disposable child");
@@ -965,25 +902,53 @@ int M4CScopedEvidenceTests(bool requireOrdinary) {
         }
         check(ObserveFixtureSlot(independent.value, slot, expected) == SlotObservation::Matches,
               "fresh independent observation of known owned slot matches stable file identity");
-        const auto discover = [&](const char* phase, const lockpeek::TargetIdentity& target) {
+        FILETIME created{}, exited{}, kernel{}, userTime{};
+        std::wstring image(32768, L'\0');
+        DWORD imageLength = static_cast<DWORD>(image.size());
+        const bool identity = GetProcessTimes(retained.value, &created, &exited, &kernel, &userTime) &&
+            QueryFullProcessImageNameW(retained.value, 0, image.data(), &imageLength) &&
+            imageLength && imageLength < image.size();
+        check(identity, "capture exact owned process creation and executable");
+        if (!identity) return;
+        image.resize(imageLength);
+        ULARGE_INTEGER stamp{};
+        stamp.LowPart = created.dwLowDateTime;
+        stamp.HighPart = created.dwHighDateTime;
+        const lockpeek::D3Selection selected{{pi.dwProcessId, stamp.QuadPart}, expected, 1};
+        const auto discover = [&](const char* phase, const std::wstring& path, const lockpeek::TargetIdentity& target) {
             const auto stillBound = [&] {
                 return CurrentContext(token.value) == context &&
                     compare(retained.value, independent.value) &&
                     WaitForSingleObject(independent.value, 0) == WAIT_TIMEOUT;
             };
-            auto result = stillBound() ? DiscoverFixtureHolder(independent.value, target) : FixtureDiscovery{};
-            if (!stillBound()) result.outcome = DiscoveryOutcome::Unavailable;
-            std::printf("M4-C C1 discovery phase=%s outcome=%s captured=%zu inspected=%zu unverified=%zu error=%lu\n",
-                phase, result.outcome == DiscoveryOutcome::Observed ? "observed" :
-                    result.outcome == DiscoveryOutcome::NotObserved ? "not-observed" : "unavailable",
-                result.captured, result.inspected, result.unverified, result.error);
-            return result.outcome;
+            auto scoped = selected;
+            scoped.file = target;
+            auto result = stillBound() ? lockpeek::RunIsolatedD3Review(path, scoped, nullptr) :
+                lockpeek::D3ReviewResult{};
+            if (!stillBound()) result = {};
+            std::printf("M4-C C1 actual selected-holder phase=%s status=%u error=%lu\n",
+                phase, static_cast<unsigned>(result.status), result.error);
+            return result.status;
         };
-        check(discover("held", expected) == DiscoveryOutcome::Observed,
-              "scope discovers held regular file without supplied slot");
-        check(!(alternateIdentity == expected) &&
-            discover("different-file", alternateIdentity) == DiscoveryOutcome::NotObserved,
-              "scope does not confuse distinct owned file with held file");
+        // Exercise the actual shipped observation mechanism, not the retired
+        // experimental PSS discovery path (which can deny ordinary capture).
+        if (context == Context::Ordinary) {
+            check(discover("held", fixture.path, expected) == lockpeek::D3ReviewStatus::HolderObserved,
+                  "actual scope discovers held regular file without supplied slot");
+            check(!(alternateIdentity == expected) &&
+                discover("different-file", alternate.path, alternateIdentity) == lockpeek::D3ReviewStatus::HolderNotObserved,
+                  "actual scope does not confuse distinct owned file with held file");
+            if (denied) {
+                const auto refusal = lockpeek::RunOwnedD3CloseFixture(retained.value, fixture.path, selected, image, nullptr);
+                check(refusal.status == lockpeek::D3ReviewStatus::ActionDenied &&
+                      refusal.error == ERROR_ACCESS_DENIED &&
+                      WaitForSingleObject(retained.value, 0) == WAIT_TIMEOUT,
+                      "actual D3 executor refuses denied termination right with holder alive");
+            }
+        } else {
+            check(discover("unsupported-elevated", fixture.path, expected) == lockpeek::D3ReviewStatus::ContextUnsupported,
+                  "actual D3 review refuses unsupported elevated context");
+        }
         const bool releasedNow = SetEvent(release.value) &&
             WaitForSingleObject(released.value, 10000) == WAIT_OBJECT_0 &&
             WaitForSingleObject(independent.value, 0) == WAIT_TIMEOUT;
@@ -995,8 +960,9 @@ int M4CScopedEvidenceTests(bool requireOrdinary) {
         const auto after = current ? ObserveFixtureSlot(independent.value, slot, expected) : SlotObservation::Unknown;
         check(after == SlotObservation::InvalidSlot || after == SlotObservation::DifferentFile,
               "fresh known-slot observation no longer matches after voluntary release");
-        check(discover("released", expected) == DiscoveryOutcome::NotObserved,
-              "fresh scoped observation no longer finds fixture after voluntary release");
+        if (context == Context::Ordinary)
+            check(discover("released", fixture.path, expected) == lockpeek::D3ReviewStatus::HolderNotObserved,
+                  "actual fresh scope no longer finds fixture after voluntary release");
         {
             const OwnedReference exclusive(CreateFileW(fixture.path.c_str(), GENERIC_READ, 0,
                 nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));

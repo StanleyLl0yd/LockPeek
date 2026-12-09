@@ -1298,9 +1298,13 @@ void IntegrationTests() {
                       "D3 owned review observes matching holder or explicitly refuses unsupported context");
                 Check(WaitForSingleObject(a.p, 0) == WAIT_TIMEOUT, "D3 review leaves owned holder alive");
                 const auto disabled = lockpeek::RunConfirmedD3Close(path, *reviewSelection, Self(), GetTickCount64(), nullptr);
-                Check(disabled.status == lockpeek::D3ReviewStatus::ActionDenied &&
+                const bool optedIn = lockpeek::kD3ForceUiAvailable && lockpeek::LoadPreferences().forceClose;
+                Check((!optedIn ? disabled.status == lockpeek::D3ReviewStatus::ActionDenied :
+                       (disabled.status == lockpeek::D3ReviewStatus::Excluded ||
+                        disabled.status == lockpeek::D3ReviewStatus::ContextUnsupported ||
+                        disabled.status == lockpeek::D3ReviewStatus::ProcessChanged)) &&
                       WaitForSingleObject(a.p, 0) == WAIT_TIMEOUT,
-                      "D3 production executor cannot operate while release gate is disabled");
+                      "D3 production executor refuses disabled opt-in or excluded own-image fixture");
                 const auto preflight = lockpeek::RunIsolatedD3Preflight(path, *reviewSelection, Self(), nullptr);
                 Check((preflight.status == lockpeek::D3ReviewStatus::Excluded ||
                        preflight.status == lockpeek::D3ReviewStatus::ContextUnsupported ||
@@ -1562,9 +1566,13 @@ void SettingsDialogSmoke(HWND owner, HWND button) {
     if (!search.dialog) return;
     const HWND force = GetDlgItem(search.dialog, 325);
     DWORD_PTR forceState = BST_CHECKED;
-    Check(force && !IsWindowEnabled(force) &&
+    const bool forceAvailable = lockpeek::kD3ForceUiAvailable &&
+        lockpeek::QueryTokenMode().mode == lockpeek::TokenMode::Ordinary;
+    const bool forceChecked = lockpeek::kD3ForceUiAvailable && lockpeek::LoadPreferences().forceClose;
+    Check(force && (IsWindowEnabled(force) != FALSE) == forceAvailable &&
           SendMessageTimeoutW(force, BM_GETCHECK, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &forceState) &&
-          forceState == BST_UNCHECKED, "unqualified D3 force option is disabled and unchecked");
+          forceState == (forceChecked ? BST_CHECKED : BST_UNCHECKED),
+          "native D3 option respects ordinary context and saved default-off opt-in");
     for (const int id : {311, 313}) {
         DWORD_PTR count = 0;
         const HWND combo = GetDlgItem(search.dialog, id);
@@ -2433,12 +2441,12 @@ bool AwaitD3Operator(HANDLE console, DWORD timeoutMs) {
         }
     }
 }
-void D3ClientUiFixture(const std::wstring& exe) {
+void D3ClientUiFixture(const std::wstring& exe, bool hosted = false) {
     using namespace lockpeek;
     const auto console = GetStdHandle(STD_INPUT_HANDLE);
     DWORD consoleMode = 0;
-    if (QueryTokenMode().mode != TokenMode::Ordinary || !console ||
-        console == INVALID_HANDLE_VALUE || !GetConsoleMode(console, &consoleMode)) {
+    if (QueryTokenMode().mode != TokenMode::Ordinary ||
+        (!hosted && (!console || console == INVALID_HANDLE_VALUE || !GetConsoleMode(console, &consoleMode)))) {
         Check(false, "D3 UI acceptance requires an ordinary interactive console"); return;
     }
     wchar_t directory[MAX_PATH + 1]{}, temporary[MAX_PATH + 1]{};
@@ -2472,6 +2480,13 @@ void D3ClientUiFixture(const std::wstring& exe) {
     if (!LaunchHold(files.data, readyName, stopName, holder, false, files.exe) ||
         WaitForSingleObject(ready.get(), 10000) != WAIT_OBJECT_0) {
         Check(false, "launch owned D3 UI holder"); return;
+    }
+    if (hosted) {
+        // Internal native UI regression, actual App/scanner implementation;
+        // it cannot select a caller-supplied target or use a fake scan.
+        Check(RunUiD3Regression(GetModuleHandleW(nullptr), files.data, holder.p, Check) == 0,
+              "D3 hosted native UI fixture window created and cleaned up");
+        return;
     }
     Child app;
     if (!LaunchApp(exe, L"--file " + QuoteArgument(files.data), app)) {
@@ -2533,6 +2548,14 @@ void D3ClientUiFixture(const std::wstring& exe) {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc == 7 && std::wstring_view(argv[1]) == L"--m4c-owned-c1") return M4CScopedChild(argv);
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--m4c-ci") {
+        failures += M4CScopedEvidenceTests(true);
+        D3OwnedExecutionTests(true);
+        if (!failures) D3ClientUiFixture({}, true);
+        else std::puts("D3 HOSTED UI NOT RUN: required backend evidence failed");
+        std::printf("D3 HOSTED FAILURES: %d\n", failures);
+        return failures ? 1 : 0;
+    }
     if ((argc == 2 || argc == 3) && std::wstring_view(argv[1]) == L"--m4c-c1") {
         failures += M4CScopedEvidenceTests(true);
         D3OwnedExecutionTests(true);

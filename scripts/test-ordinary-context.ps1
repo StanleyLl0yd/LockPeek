@@ -45,7 +45,7 @@ try {
     # fallback. The native tests themselves must observe the required token.
     $stdout = Join-Path $root 'stdout.txt'
     $stderr = Join-Path $root 'stderr.txt'
-    $process = Start-Process -FilePath $exe -ArgumentList '--m4c-c1' -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    $process = Start-Process -FilePath $exe -ArgumentList '--m4c-ci' -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
     if (!$process.WaitForExit(360000)) {
         $process.Kill()
         [void]$process.WaitForExit(5000)
@@ -58,17 +58,20 @@ try {
     $output | Write-Host
     $errors | Write-Host
     if ($exitCode -ne 0) { throw "Ordinary native tests failed: $exitCode" }
-    if ($output -match 'C1 NOT RUN|D3 EXECUTION NOT RUN|^FAIL:') { throw 'Required ordinary execution was skipped or failed' }
+    if ($output -match 'C1 NOT RUN|D3 EXECUTION NOT RUN|D3 HOSTED UI NOT RUN|^FAIL:') { throw 'Required ordinary execution was skipped or failed' }
     foreach ($marker in @(
         'M4-C C1 context=ordinary-observed; no privilege adjustment',
         'PASS: D3 final file check refuses replaced pathname after successful holder/rights review',
         'PASS: D3 single owned process termination observed on retained reference',
         'PASS: D3 rescan of exact owned file no longer observes terminated instance',
-        'D3 BACKEND FAILURES: 0'
+        'PASS: M4-C C1 owned scoped fixture: actual D3 executor refuses denied termination right with holder alive',
+        'PASS: D3 native No leaves exact owned holder alive',
+        'PASS: D3 native Yes and acknowledgment automatically rescan exact owned file',
+        'D3 HOSTED FAILURES: 0'
     )) {
         if ($output -notcontains $marker) { throw "Missing required ordinary result: $marker" }
     }
-    Write-Host 'Ordinary owned-target D3 backend PASS (hosted Windows Server, UI/client matrix not tested)'
+    Write-Host 'Ordinary owned-target D3 backend and native UI PASS (hosted Windows Server; clean Win10/11 client matrix not tested)'
 } finally {
     if ($process) {
         if (!$process.HasExited) { $process.Kill(); [void]$process.WaitForExit(5000) }

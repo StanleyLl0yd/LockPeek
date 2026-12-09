@@ -6,9 +6,9 @@
 namespace lockpeek {
 enum class Language : uint32_t { Auto = 0, Russian = 1, English = 2 };
 enum class Theme : uint32_t { Auto = 0, Light = 1, Dark = 2 };
-// Keep disabled until the operational implementation and client RC are independently accepted.
-// This gate is not action authority.
-inline constexpr bool kD3ForceUiAvailable = false;
+// v0.4.0 candidate: the normal CI qualification must pass real owned D3
+// backend and native UI tests in ordinary context. Availability is not authority.
+inline constexpr bool kD3ForceUiAvailable = true;
 struct Preferences {
     Language language = Language::Auto;
     Theme theme = Theme::Auto;

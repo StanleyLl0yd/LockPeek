@@ -1,6 +1,6 @@
 # LockPeek roadmap
 
-Status: 2026-12-08. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. No forced termination/handle closure in existing releases; M4-C is the explicitly authorized, opt-in research and staged implementation exception subject to separate production safety gates. File ownership evidence is not proof of a deletion lock.
+Status: 2026-12-09. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. v0.3.5 remains the published baseline; v0.4.0 is the candidate for default-off confirmed D3. D4 foreign-handle closure remains NO-GO. File ownership evidence is not proof of a deletion lock.
 
 | Milestone | Target | Status |
 | --- | --- | --- |
@@ -55,3 +55,8 @@ Tracked in [#31](https://github.com/StanleyLl0yd/LockPeek/issues/31). Separate s
 ## Gates
 
 Protected squash merge only after exact-head Windows and stable MSVC C++23 checks. Qualify release artifacts and source tree before publishing a full numeric release. Record actual client evidence in #2; never infer PASS from a hosted runner or release alone. Preserve scanner/IPC behavior unless a separately scoped diagnostic change requires it.
+
+
+### v0.4.0 release qualification update
+
+The owner superseded separate independent-review rounds, encrypted packages and repeated routine approvals (#32 comment 7545968149). Normal protected CI and numbered GitHub Releases apply. The actual ordinary-context D3 backend on 3b6f087 (Windows native 48268298800/job 148179254028) demonstrated owned exit, final-boundary file replacement refusal, canceled/expired/stale/no-holder refusals and exact-file rescan. The overall run failed three retired PSS experimental discovery checks (ERROR_ACCESS_DENIED); PSS is not used by D3. Replace those assertions with the actual production selected-holder observation and retain the independent known-slot and denied-right checks. The current candidate enables D3 only for a normal release that passes actual ordinary-account C1/backend and native confirmation-to-rescan regression, plus existing protected CI and publisher gates. The automated test drives only the same-thread native dialogs for a disposable retained owned child; no product bypass or fake scan/action. A clean Windows 10/11 physical client matrix remains distinct and must not be reported as passed by hosted Windows Server. D4 and unsupported/elevated/ambiguous targets remain excluded. No new classifier research or special delivery.
