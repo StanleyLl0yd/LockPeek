@@ -3049,6 +3049,18 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
                 return hit.pid == pid && hit.match == Match::FileId;
             });
         };
+        std::fprintf(stderr, "GROUP_MIXED_ROWS=%zu parent=%lu second=%lu\n",
+            group.size(), static_cast<unsigned long>(GetCurrentProcessId()),
+            static_cast<unsigned long>(secondHolder.pid));
+        for (size_t i = 0; i < group.size(); ++i) {
+            const auto& row = group[i];
+            std::fprintf(stderr, "GROUP_ROW %zu win32=%lu nt=%u identity=%d partial=%d timeout=%d canceled=%d targets=%u snapshots=%u hits=%zu parent=%d second=%d\n",
+                i, static_cast<unsigned long>(row.win32Error), row.ntstatus,
+                row.targetIdentityAvailable, row.partial, row.timeout, row.canceled,
+                row.groupTargetCount, row.groupSnapshotCount, row.hits.size(),
+                hasPid(row, GetCurrentProcessId()), hasPid(row, secondHolder.pid));
+        }
+        std::fflush(stderr);
         if (group.size() != 3 || !group[0].targetIdentityAvailable ||
             !group[2].targetIdentityAvailable || group[0].groupTargetCount != 2 ||
             group[2].groupTargetCount != 2 || group[0].groupSnapshotCount != 2 ||

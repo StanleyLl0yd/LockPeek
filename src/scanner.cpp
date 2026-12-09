@@ -2380,12 +2380,12 @@ WireGroup ScanDiagnosticGroup(std::span<const std::wstring> paths) {
             if (h.object) negativeObjects.insert(h.object);
             continue;
         }
-        // Never reuse positive object-cache evidence across targets. Require
-        // a real duplicate/ID match and fresh slot/object confirmation.
-        if (!h.object) {
-            wire.flags |= 1;
-            continue;
-        }
+        // A standard-user snapshot may redact kernel object pointers.
+        // Preserve the actual File ID observation, explicitly partial;
+        // the confirmation phase rechecks the redacted slot and file ID.
+        if (!h.object)
+            for (size_t i = 0; i < paths.size(); ++i)
+                if (mask & (1u << i)) wire.rows[i].flags |= 1;
         if (possible.size() == kGroupEvidenceLimit) {
             for (size_t i = 0; i < paths.size(); ++i)
                 if (mask & (1u << i)) wire.rows[i].flags |= 3;
@@ -2418,6 +2418,30 @@ WireGroup ScanDiagnosticGroup(std::span<const std::wstring> paths) {
             for (size_t i = 0; i < paths.size(); ++i)
                 if (e.mask & (1u << i)) wire.rows[i].flags |= 1;
             continue;
+        }
+        if (!e.key.object) {
+            // With a redacted object pointer, a matching slot alone does
+            // not establish the same file. Duplicate read-only again
+            // through the retained process reference and recheck identity.
+            const auto it = processes.find(e.key.pid);
+            HANDLE raw = nullptr;
+            FILE_ID_INFO id{};
+            bool verified = false;
+            if (GetTickCount64() - started < kInternalDeadlineMs &&
+                it != processes.end() && it->second.duplicator.valid() &&
+                DuplicateHandle(it->second.duplicator.get(), reinterpret_cast<HANDLE>(e.key.handle),
+                                GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                const Handle copy(raw);
+                if (GetFileType(copy.get()) == FILE_TYPE_DISK && FileIdentity(copy.get(), id)) {
+                    const auto identity = IdentityValue(id);
+                    for (size_t i = 0; i < paths.size(); ++i)
+                        if ((e.mask & (1u << i)) && wire.rows[i].identity == identity) {
+                            verified = true;
+                            break;
+                        }
+                }
+            }
+            if (!verified) continue; // already marked partial for the affected rows
         }
         for (size_t i = 0; i < paths.size(); ++i) {
             if (!(e.mask & (1u << i))) continue;
