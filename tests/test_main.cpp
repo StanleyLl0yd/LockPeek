@@ -420,6 +420,43 @@ void BatchSelectionTests() {
           "batch picker rejects escaped or unterminated selections");
 }
 
+void DiagnosticGroupWireTests() {
+    using namespace lockpeek;
+    WireGroup wire{};
+    wire.size = sizeof(wire);
+    wire.count = 2;
+    wire.snapshots = 2;
+    wire.eligible = wire.examined = 1;
+    wire.rows[0].flags = wire.rows[1].flags = 4;
+    wire.rows[0].identity.fileId[0] = 1;
+    wire.rows[1].identity.fileId[0] = 2;
+    wire.rows[0].count = 1;
+    wire.rows[0].hits[0] = {42, static_cast<uint32_t>(Match::FileId), 1};
+    Check(ValidGroupWire(wire, 2), "group wire admits bounded verified rows with independent holder evidence");
+    Check(!ValidGroupWire(wire, 1) && !ValidGroupWire(wire, 3), "group wire requires exact input count");
+    auto bad = wire;
+    bad.rows[0].hits[0].match = static_cast<uint32_t>(Match::Path);
+    Check(!ValidGroupWire(bad, 2), "group wire rejects heuristic holder attribution");
+    bad = wire; bad.snapshots = 1;
+    Check(!ValidGroupWire(bad, 2), "group wire rejects holders without fresh confirmation");
+    bad = wire; bad.rows[1].identity = {};
+    Check(!ValidGroupWire(bad, 2), "group wire rejects missing identity");
+    bad = wire; bad.rows[0].count = 2; bad.rows[0].hits[1] = bad.rows[0].hits[0];
+    Check(!ValidGroupWire(bad, 2), "group wire rejects duplicate holder evidence");
+    bad = wire; bad.rows[2] = wire.rows[1];
+    Check(!ValidGroupWire(bad, 2), "group wire rejects unrequested row");
+    bad = wire; bad.skippedIds = 1;
+    Check(!ValidGroupWire(bad, 2), "group wire refuses inconsistent uncertainty counters");
+    bad = wire; bad.rows[1] = {};
+    Check(ValidGroupWire(bad, 2), "group wire admits explicit individual fallback without evidence");
+    bad = wire; bad.rows[1].identity = bad.rows[0].identity;
+    Check(!ValidGroupWire(bad, 2), "group wire rejects contradictory observations of a hard-link identity");
+    bad.rows[1] = bad.rows[0];
+    Check(ValidGroupWire(bad, 2), "group wire admits identical alias observations");
+    bad = wire; bad.eligible = bad.examined = 0;
+    Check(!ValidGroupWire(bad, 2), "group wire rejects holders without examined handles");
+}
+
 void DiagnosticCliTests() {
     using namespace lockpeek;
     const std::vector<std::wstring> paths{L"C:\\file.txt", L"C:\\два файла.txt"};
@@ -494,6 +531,7 @@ void DiagnosticCliTests() {
 
 void UnitTests() {
     DiagnosticCliTests();
+    DiagnosticGroupWireTests();
     BatchSelectionTests();
     FolderWireTests();
     ServiceWireTests();
@@ -2985,6 +3023,43 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
     const Handle second(CreateFileW(argv[4], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (!first.good() || !second.good()) return 21;
+    const bool routing = std::wstring_view(argv[1]) == L"--cli-owned-fixture";
+    const auto eventPrefix = L"Local\\LockPeekGroupFixture-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    const auto readyName = eventPrefix + L"-ready", stopName = eventPrefix + L"-stop";
+    const Handle ready(routing ? CreateEventW(nullptr, TRUE, FALSE, readyName.c_str()) : nullptr);
+    const bool readyNew = ready.good() && GetLastError() != ERROR_ALREADY_EXISTS;
+    const Handle stop(routing ? CreateEventW(nullptr, TRUE, FALSE, stopName.c_str()) : nullptr);
+    const bool stopNew = stop.good() && GetLastError() != ERROR_ALREADY_EXISTS;
+    Child secondHolder;
+    struct Release { HANDLE event; ~Release() { if (event) SetEvent(event); } } release{stop.get()};
+    if (routing) {
+        if (!readyNew || !stopNew ||
+            !LaunchHold(argv[4], readyName, stopName, secondHolder, true) ||
+            WaitForSingleObject(ready.get(), 10000) != WAIT_OBJECT_0) return 28;
+        std::fprintf(stderr, "GROUP_SECOND_HOLDER=%lu\n", static_cast<unsigned long>(secondHolder.pid));
+        std::fflush(stderr);
+
+        // A missing file inside a group must fall back individually, while
+        // the two other paths keep shared, independently attributed evidence.
+        const std::vector<std::wstring> mixed{argv[3], argv[6], argv[4]};
+        const auto group = RunIsolatedDiagnosticGroup(mixed, nullptr);
+        const auto hasPid = [](const ScanResult& row, DWORD pid) {
+            return std::any_of(row.hits.begin(), row.hits.end(), [pid](const Hit& hit) {
+                return hit.pid == pid && hit.match == Match::FileId;
+            });
+        };
+        if (group.size() != 3 || !group[0].targetIdentityAvailable ||
+            !group[2].targetIdentityAvailable || group[0].groupTargetCount != 2 ||
+            group[2].groupTargetCount != 2 || group[0].groupSnapshotCount != 2 ||
+            group[2].groupSnapshotCount != 2 || !hasPid(group[0], GetCurrentProcessId()) ||
+            !hasPid(group[2], GetCurrentProcessId()) || hasPid(group[0], secondHolder.pid) ||
+            !hasPid(group[2], secondHolder.pid) || !group[1].win32Error ||
+            group[1].targetIdentityAvailable || group[1].groupTargetCount ||
+            !group[1].hits.empty()) return 29;
+        std::fputs("GROUP_MIXED_FALLBACK=PASS\n", stderr);
+        std::fflush(stderr);
+    }
     HANDLE inheritedRaw = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_OUTPUT_HANDLE), GetCurrentProcess(),
                          &inheritedRaw, 0, TRUE, DUPLICATE_SAME_ACCESS)) return 22;
@@ -3026,6 +3101,12 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
     DWORD code = 0;
     if (WaitForSingleObject(child.p, 150000) != WAIT_OBJECT_0 ||
         !GetExitCodeProcess(child.p, &code)) return 27;
+    if (routing) {
+        DWORD holderCode = 0;
+        if (WaitForSingleObject(secondHolder.p, 0) != WAIT_TIMEOUT || !SetEvent(stop.get()) ||
+            WaitForSingleObject(secondHolder.p, 10000) != WAIT_OBJECT_0 ||
+            !GetExitCodeProcess(secondHolder.p, &holderCode) || holderCode) return 30;
+    }
     return static_cast<int>(code);
 }
 } // namespace
@@ -3159,6 +3240,17 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         return lockpeek::RunDeleteProbeWorker(argv[2], argv[3]);
+    }
+    if (argc >= 4 && argc <= static_cast<int>(lockpeek::kScanGroupSize) + 2 &&
+        std::wstring_view(argv[1]) == L"--group-worker") {
+        wchar_t fault[32]{};
+        const DWORD length = GetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", fault,
+                                                     static_cast<DWORD>(std::size(fault)));
+        if (length && length < std::size(fault) && std::wstring_view(fault) == L"hang") {
+            Sleep(60000); return 5;
+        }
+        const std::vector<std::wstring> paths(argv + 2, argv + argc);
+        return lockpeek::RunDiagnosticGroupWorker(paths);
     }
     if (argc == 3 && std::wstring(argv[1]) == L"--scan-worker") {
         wchar_t fault[32]{};

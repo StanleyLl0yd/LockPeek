@@ -97,12 +97,18 @@ try {
         $arguments = @('--cli-owned-fixture', ('"' + $appExe + '"'), ('"' + $first + '"'),
             ('"' + $second + '"'), ('"' + $alias + '"'), ('"' + $missing + '"'))
         $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $cliOut -RedirectStandardError $cliErr -PassThru
-        if (!$process.WaitForExit(170000)) {
+        if (!$process.WaitForExit(240000)) {
             $process.Kill()
             [void]$process.WaitForExit(5000)
             throw 'Ordinary diagnostic CLI fixture exceeded deadline'
         }
         if ($process.ExitCode -ne 1) { throw "Expected incomplete diagnostic CLI exit 1, got $($process.ExitCode)" }
+        $routing = @(Get-Content -LiteralPath $cliErr)
+        $holderLine = @($routing | Where-Object { $_ -match '^GROUP_SECOND_HOLDER=\d+$' })
+        if ($holderLine.Count -ne 1 -or $routing -notcontains 'GROUP_MIXED_FALLBACK=PASS') {
+            throw 'Grouped diagnostic owned-holder/fallback fixture failed'
+        }
+        $secondPid = [uint32]($holderLine[0].Split('=')[1])
         $rows = @(Get-Content -LiteralPath $cliOut -Encoding utf8 | ForEach-Object { ConvertFrom-Json -InputObject $_ })
         if ($rows.Count -ne 4) { throw 'Diagnostic CLI did not report every requested file' }
         $expectedPaths = @($first,$second,$alias,$missing)
@@ -118,6 +124,20 @@ try {
                 throw "Diagnostic CLI missing actual owned holder at index $i"
             }
         }
+        for ($i=0; $i -lt 3; $i++) {
+            if (!$rows[$i].shared_snapshot -or $rows[$i].group_target_count -ne 3 -or
+                $rows[$i].group_snapshot_count -ne 2) {
+                throw "Expected one shared inspection/confirmation pair for three files at index $i"
+            }
+        }
+        if (@($rows[0].holders | Where-Object { $_.pid -eq $secondPid }).Count -or
+            @($rows[2].holders | Where-Object { $_.pid -eq $secondPid }).Count -or
+            !(@($rows[1].holders | Where-Object { $_.pid -eq $secondPid -and $_.match -eq 'file_id' }).Count)) {
+            throw 'Shared scan attributed the distinct owned holder to an unrelated file'
+        }
+        if ($rows[3].shared_snapshot -or $rows[3].group_target_count -ne 0) {
+            throw 'Individual missing-file observation falsely claims grouped evidence'
+        }
         if ($rows[0].file_id -eq $rows[1].file_id -or $rows[0].volume -ne $rows[2].volume -or
             $rows[0].file_id -ne $rows[2].file_id -or $null -eq $rows[2].duplicate_of -or $rows[2].duplicate_of -ne 0) {
             throw 'Diagnostic CLI file identity/alias distinction failed'
@@ -129,7 +149,7 @@ try {
             (Get-FileHash -LiteralPath $second).Hash -ne $secondHash -or (Test-Path -LiteralPath $missing)) {
             throw 'Diagnostic CLI changed fixture files'
         }
-        Write-Host 'PASS: actual ordinary diagnostic CLI reports two owned files, hard-link identity alias and missing file without mutation'
+        Write-Host 'PASS: actual ordinary diagnostic CLI shares snapshots without cross-file holder attribution; mixed fallback, alias and missing file are correct without mutation'
         $rows | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath ($Report + '.cli.json') -Encoding utf8
         # The production command parser must refuse option-like inputs before
         # creating a worker, emitting results or opening any GUI.
