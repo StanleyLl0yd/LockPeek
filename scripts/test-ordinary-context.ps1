@@ -305,7 +305,14 @@ try {
         $arguments = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
             ('"' + $benchmarkScript + '"'),'-Exe',('"' + $appExe + '"'),'-ExpectedSha256',$appHash,
             '-Rounds','1','-FileCounts','3','-ReportPath',('"' + $benchmarkReport + '"'))
-        $process = Start-Process -FilePath $powershell -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $benchmarkOut -RedirectStandardError $benchmarkErr -PassThru
+        # The parent runs pwsh; its inherited module search path is not a
+        # usable Windows PowerShell 5.1 module path for the alternate user.
+        # Restrict this fixture to the inbox modules of the chosen host.
+        $systemModules = Join-Path (Split-Path -Parent $powershell) 'Modules'
+        if (!(Test-Path -LiteralPath (Join-Path $systemModules 'Microsoft.PowerShell.Utility'))) {
+            throw 'Windows PowerShell system modules unavailable'
+        }
+        $process = Start-Process -FilePath $powershell -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp; PSModulePath = $systemModules } -RedirectStandardOutput $benchmarkOut -RedirectStandardError $benchmarkErr -PassThru
         if (!$process.WaitForExit(180000)) {
             $process.Kill()
             [void]$process.WaitForExit(5000)
