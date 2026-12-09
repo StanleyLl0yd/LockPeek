@@ -1909,6 +1909,22 @@ void ReportShortGuiResources(HWND window, const Child& child, const char* stage,
     std::fflush(stdout);
 }
 void GuiResourceGrowthSmoke(HWND window, const Child& child) {
+    // Let pending native UI initialization/cleanup after the details and
+    // DELETE-access smoke settle before the fixed scan warmup. No scans in
+    // this control interval; the baseline is never reset during measurement.
+    GuiResources beforeIdle{}, afterIdle{};
+    const bool idleStart = SampleGuiResources(child, window, beforeIdle);
+    Check(idleStart, "owned GUI pre-warmup idle control starts");
+    if (!idleStart) return;
+    ReportShortGuiResources(window, child, "short-prewarmup-idle-start", 0);
+    Sleep(3000);
+    const bool idleEnd = SampleGuiResources(child, window, afterIdle);
+    Check(idleEnd, "owned GUI pre-warmup idle control completes");
+    if (!idleEnd) return;
+    ReportShortGuiResources(window, child, "short-prewarmup-idle-end", 0);
+    std::printf("RESOURCE no-scan idle control: handles=%lu->%lu GDI=%lu->%lu USER=%lu->%lu\n",
+        beforeIdle.handles, afterIdle.handles, beforeIdle.gdi, afterIdle.gdi,
+        beforeIdle.user, afterIdle.user);
     const auto scan = [&]() { return RecheckOwnedFile(window, child); };
     GuiResources baseline{};
     const bool warmed = scan() && scan() && SampleGuiResources(child, window, baseline);
