@@ -1600,7 +1600,7 @@ class App {
             AppendMenuW(menu, MF_STRING, kTrayRegister,
                 Text(L"Add / refresh Explorer menu", L"Добавить / обновить меню Проводника"));
             AppendMenuW(menu, MF_STRING, kTrayUnregister,
-                Text(L"Remove Explorer menu", L"Удалить пункт меню Проводника"));
+                Text(L"Remove Explorer menu", L"Удалить меню Проводника"));
             if (integrationError_) AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
                 Text(L"Explorer integration unavailable", L"Интеграция с Проводником недоступна"));
         }
@@ -1625,8 +1625,8 @@ class App {
                 Text(L"Explorer integration error: ", L"Ошибка интеграции с Проводником: ") +
                     std::to_wstring(integrationError_) :
                 (action == kTrayRegister ?
-                    Text(L"Explorer menu is enabled.", L"Пункт меню Проводника добавлен.") :
-                    Text(L"Explorer menu is removed.", L"Пункт меню Проводника удалён."));
+                    Text(L"Explorer entries for files and folders are enabled.", L"Пункты меню для файлов и папок добавлены.") :
+                    Text(L"Explorer menu entries are removed.", L"Пункты меню Проводника удалены."));
             MessageBoxW(window_, message.c_str(), L"LockPeek", MB_OK |
                         (integrationError_ ? MB_ICONWARNING : MB_ICONINFORMATION));
             break;
