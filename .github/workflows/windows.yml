@@ -84,7 +84,7 @@ jobs:
       - name: Ordinary local-account native D3 backend and UI (owned fixtures only)
         shell: pwsh
         run: |
-          ./scripts/test-ordinary-context.ps1 -Runner './x64/Release/LockPeekTests.exe' -Report '.artifacts/ordinary-d3.txt'
+          ./scripts/test-ordinary-context.ps1 -Runner './x64/Release/LockPeekTests.exe' -Report '.artifacts/ordinary-d3.txt' -App './x64/Release/LockPeek.exe'
       - name: Hosted runner GUI startup and idle footprint (not clean Win10/11 QA)
         shell: pwsh
         run: |

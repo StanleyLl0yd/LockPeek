@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include "app.h"
 #include "scanner.h"
+#include "diagnostic_cli.h"
 #include "shell_integration.h"
 #include <shellapi.h>
 #include <string>
@@ -16,6 +17,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 2;
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"--diagnose") {
+        if (argc < 3 || argc > static_cast<int>(lockpeek::kDiagnosticMaxFiles) + 2) {
+            LocalFree(argv); return 2;
+        }
+        std::vector<std::wstring> paths(argv + 2, argv + argc);
+        LocalFree(argv);
+        return lockpeek::RunDiagnosticCli(paths);
+    }
     std::wstring path;
     enum class Mode { Tray, Window, Worker, Register, Unregister, Invalid };
     Mode mode = Mode::Invalid;

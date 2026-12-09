@@ -6,6 +6,7 @@
 #include "../src/placement.h"
 #include "../src/wait_observation.h"
 #include "../src/diagnostics.h"
+#include "../src/diagnostic_cli.h"
 #include "../src/completion_slot.h"
 #include "../src/app.h"
 #include "../src/integration_lock.h"
@@ -356,7 +357,47 @@ void ServiceWireTests() {
     Check(!ValidServiceWire(wire, request), "reject SCM reply size mismatch");
 }
 
+void DiagnosticCliTests() {
+    using namespace lockpeek;
+    const std::vector<std::wstring> paths{L"C:\\file.txt", L"C:\\два файла.txt"};
+    Check(ValidDiagnosticPaths(paths), "diagnostic CLI accepts bounded explicit local path spellings");
+    Check(!ValidDiagnosticPaths({}), "diagnostic CLI rejects empty input");
+    Check(!ValidDiagnosticPaths(std::vector<std::wstring>(kDiagnosticMaxFiles + 1, paths[0])),
+          "diagnostic CLI rejects too many paths");
+    for (const auto* invalid : {L"--force", L"relative.txt", L"\\\\server\\share\\a",
+                                L"C:\\a:stream", L"C:\\CON.txt", L"C:\\..\\a"}) {
+        const std::vector<std::wstring> one{invalid};
+        Check(!ValidDiagnosticPaths(one), "diagnostic CLI rejects unsupported or option-like path");
+    }
+    ScanResult observed{};
+    observed.targetIdentityAvailable = true;
+    observed.targetVolume = UINT64_MAX;
+    observed.targetFileId[0] = 0xab;
+    observed.hits.push_back({42, UINT64_MAX, Match::FileId, L"C:\\a\"b.exe"});
+    const auto json = DiagnosticJsonLine(1, L"C:\\тест.txt", observed, 0);
+    Check(DiagnosticComplete(observed) && json.find("\"schema\":1") != std::string::npos &&
+        json.find("\"volume\":\"18446744073709551615\"") != std::string::npos &&
+        json.find("\"creation\":\"18446744073709551615\"") != std::string::npos &&
+        json.find("\"file_id\":\"ab000000000000000000000000000000\"") != std::string::npos &&
+        json.find("\"duplicate_of\":0") != std::string::npos &&
+        json.find("\\u0442\\u0435\\u0441\\u0442") != std::string::npos &&
+        json.find("a\\\"b.exe") != std::string::npos &&
+        json.find("\"lock_release_guaranteed\":false") != std::string::npos,
+        "diagnostic CLI JSON preserves identity precision, escapes text and reports uncertainty");
+    observed.inaccessible = 1;
+    Check(!DiagnosticComplete(observed) && DiagnosticJsonLine(0, paths[0], observed).find(
+        "\"status\":\"incomplete\"") != std::string::npos, "diagnostic CLI reports incomplete evidence");
+    observed.canceled = true;
+    Check(DiagnosticJsonLine(0, paths[0], observed).find("\"status\":\"canceled\"") != std::string::npos,
+          "diagnostic CLI reports cancellation");
+    observed.timeout = true;
+    Check(DiagnosticJsonLine(0, paths[0], observed).find("\"status\":\"timeout\"") != std::string::npos,
+          "diagnostic CLI reports timeout");
+    Check(!DiagnosticComplete(ScanResult{}), "diagnostic CLI requires verified identity");
+}
+
 void UnitTests() {
+    DiagnosticCliTests();
     ServiceWireTests();
     {
         const lockpeek::IntegrationLock owner;
@@ -2592,9 +2633,58 @@ void D3ClientUiFixture(const std::wstring& exe, bool hosted = false) {
     std::puts("D3 UI: record manual warning, consent and automatic-rescan observations separately.");
     finishApp();
 }
+int DiagnosticOwnedFixture(wchar_t** argv) {
+    using namespace lockpeek;
+    if (RequireOrdinaryToken() != ERROR_SUCCESS) return 20;
+    const Handle first(CreateFileW(argv[3], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    const Handle second(CreateFileW(argv[4], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!first.good() || !second.good()) return 21;
+    HANDLE inheritedRaw = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_OUTPUT_HANDLE), GetCurrentProcess(),
+                         &inheritedRaw, 0, TRUE, DUPLICATE_SAME_ACCESS)) return 22;
+    const Handle output(inheritedRaw);
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    const Handle input(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    const Handle error(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!input.good() || !error.good()) return 23;
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<std::byte> storage(size);
+    auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+    if (!InitializeProcThreadAttributeList(attributes, 1, 0, &size)) return 24;
+    struct Guard { LPPROC_THREAD_ATTRIBUTE_LIST p; ~Guard() { DeleteProcThreadAttributeList(p); } } guard{attributes};
+    HANDLE handles[]{output.get(), input.get(), error.get()};
+    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles,
+                                   sizeof(handles), nullptr, nullptr)) return 25;
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdOutput = output.get();
+    si.StartupInfo.hStdInput = input.get();
+    si.StartupInfo.hStdError = error.get();
+    si.lpAttributeList = attributes;
+    std::wstring command = QuoteArgument(argv[2]) + L" --diagnose";
+    for (int i = 3; i <= 6; ++i) command += L" " + QuoteArgument(argv[i]);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(argv[2], command.data(), nullptr, nullptr, TRUE,
+                        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                        &si.StartupInfo, &pi)) return 26;
+    Child child;
+    child.p = pi.hProcess; child.t = pi.hThread; child.pid = pi.dwProcessId;
+    DWORD code = 0;
+    if (WaitForSingleObject(child.p, 150000) != WAIT_OBJECT_0 ||
+        !GetExitCodeProcess(child.p, &code)) return 27;
+    return static_cast<int>(code);
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 7 && std::wstring_view(argv[1]) == L"--cli-owned-fixture")
+        return DiagnosticOwnedFixture(argv);
     if (argc == 7 && std::wstring_view(argv[1]) == L"--m4c-owned-c1") return M4CScopedChild(argv);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--m4c-ci") {
         failures += M4CScopedEvidenceTests(true);
