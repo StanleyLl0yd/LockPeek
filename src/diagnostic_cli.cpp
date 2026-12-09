@@ -27,12 +27,12 @@ class Budget {
     HANDLE done_ = nullptr;
     std::thread timer_;
 public:
-    Budget() {
+    explicit Budget(DWORD durationMs) {
         done_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!done_) return;
         try {
-            timer_ = std::thread([this] {
-                if (WaitForSingleObject(done_, kDiagnosticBudgetMs) != WAIT_OBJECT_0) {
+            timer_ = std::thread([this, durationMs] {
+                if (WaitForSingleObject(done_, durationMs) != WAIT_OBJECT_0) {
                     InterlockedExchange(&cliTimeout, 1);
                     InterlockedExchange(&cliCancel, 1);
                 }
@@ -164,9 +164,114 @@ std::string DiagnosticJsonLine(size_t index, std::wstring_view path,
     return out;
 }
 
-int RunDiagnosticCli(std::span<const std::wstring> paths, const std::wstring& folder) {
+DWORD ParseDiagnosticWaitMs(std::wstring_view seconds) noexcept {
+    if (seconds.empty() || seconds.size() > 3) return 0;
+    DWORD value = 0;
+    for (wchar_t ch : seconds) {
+        if (ch < L'0' || ch > L'9') return 0;
+        value = value * 10 + static_cast<DWORD>(ch - L'0');
+    }
+    return value && value <= kDiagnosticBudgetMs / 1000 ? value * 1000 : 0;
+}
+
+DiagnosticWaitObservation EvaluateDiagnosticWait(const TargetIdentity* expected,
+                                                  const ScanResult& result) noexcept {
+    if (result.canceled || result.timeout || result.win32Error || result.ntstatus ||
+        !DiagnosticIdentityKnown(result)) return DiagnosticWaitObservation::Unavailable;
+    if (expected && (expected->volume != result.targetVolume || expected->fileId != result.targetFileId))
+        return DiagnosticWaitObservation::Changed;
+    if (!result.hits.empty()) return DiagnosticWaitObservation::Continue;
+    return result.truncated ? DiagnosticWaitObservation::Unavailable : DiagnosticWaitObservation::NoMatches;
+}
+
+namespace {
+int RunBoundedWait(HANDLE output, const std::wstring& path, DWORD durationMs, ULONGLONG started) {
+    TargetIdentity expected{};
+    bool pinned = false, previousMatches = false;
+    size_t samples = 0;
+    const auto expired = [&] { return TimedOut() || GetTickCount64() - started >= durationMs; };
+    ScanResult result{};
+    const char* outcome = "unavailable";
+    bool observedAbsence = false;
+    for (;;) {
+        result = {};
+        if (expired() || Canceled()) {
+            result.partial = result.canceled = true;
+            result.timeout = expired();
+            outcome = result.timeout ? "deadline" : "canceled";
+            break;
+        }
+        ++samples;
+        result = RunIsolatedScan(path, &cliCancel);
+        // Even a canceled/failed scan must not attribute another file's
+        // holders to the pinned identity.
+        if (!DiagnosticIdentityKnown(result) ||
+            (pinned && (expected.volume != result.targetVolume || expected.fileId != result.targetFileId)))
+            result.hits.clear();
+        if (expired() || Canceled()) {
+            result.partial = result.canceled = true;
+            result.timeout = result.timeout || expired();
+            outcome = expired() ? "deadline" : "canceled";
+            break;
+        }
+        if (result.timeout || result.canceled) {
+            outcome = result.timeout ? "scan_timeout" : "canceled";
+            break;
+        }
+        const auto observation = EvaluateDiagnosticWait(pinned ? &expected : nullptr, result);
+        if (observation == DiagnosticWaitObservation::Changed) {
+            result.partial = true;
+            result.hits.clear(); // never attribute replacement-file holders to the pinned file
+            outcome = "target_changed";
+            break;
+        }
+        if (observation == DiagnosticWaitObservation::Unavailable) {
+            result.partial = true;
+            outcome = "unavailable";
+            break;
+        }
+        if (!pinned) {
+            expected = {result.targetVolume, result.targetFileId};
+            pinned = true;
+        }
+        if (observation == DiagnosticWaitObservation::NoMatches) {
+            outcome = previousMatches ? "previous_matches_no_longer_observed" : "no_matches_observed";
+            observedAbsence = true;
+            break;
+        }
+        previousMatches = true;
+        const auto pause = GetTickCount64();
+        while (!expired() && !Canceled() && GetTickCount64() - pause < 2000) Sleep(50);
+    }
+    // Final record is a point-in-time scan (or explicitly incomplete if the
+    // budget expired between scans). No cached holders are presented as live.
+    auto line = DiagnosticJsonLine(0, path, result);
+    line.resize(line.size() - 2); // remove the closing brace and newline
+    line += ",\"kind\":\"wait\",\"wait_status\":\"";
+    line += outcome;
+    line += "\",\"wait_limit_ms\":" + std::to_string(durationMs);
+    line += ",\"wait_elapsed_ms\":" + std::to_string(GetTickCount64() - started);
+    line += ",\"scan_attempts\":" + std::to_string(samples);
+    line += ",\"previous_matches_observed\":"; Bool(line, previousMatches);
+    line += ",\"pinned_volume\":";
+    if (pinned) NumberString(line, expected.volume); else line += "null";
+    line += ",\"pinned_file_id\":";
+    if (pinned) {
+        line += '"';
+        for (auto b : expected.fileId) { line += kHex[b >> 4]; line += kHex[b & 15]; }
+        line += '"';
+    } else line += "null";
+    line += "}\n";
+    if (!WriteLine(output, line)) return 4;
+    return observedAbsence && DiagnosticComplete(result) ? 0 : 1;
+}
+} // namespace
+
+int RunDiagnosticCli(std::span<const std::wstring> paths, const std::wstring& folder, DWORD waitMs) {
     if (folder.empty() ? !ValidDiagnosticPaths(paths) :
         (!paths.empty() || !RevealPathEligible(folder))) return 2;
+    if (waitMs && (!folder.empty() || paths.size() != 1 || waitMs < 1000 ||
+                   waitMs > kDiagnosticBudgetMs || waitMs % 1000)) return 2;
     if (RequireOrdinaryToken() != ERROR_SUCCESS) return 3;
     HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
     if (!OutputValid(output)) {
@@ -177,9 +282,11 @@ int RunDiagnosticCli(std::span<const std::wstring> paths, const std::wstring& fo
     InterlockedExchange(&cliCancel, 0);
     InterlockedExchange(&cliTimeout, 0);
     ControlGuard control;
-    Budget budget;
+    const auto started = GetTickCount64();
+    Budget budget(waitMs ? waitMs : kDiagnosticBudgetMs);
     if (!budget.ready()) return 5;
     try {
+        if (waitMs) return RunBoundedWait(output, paths.front(), waitMs, started);
         FolderResult enumeration{};
         std::vector<std::wstring> folderPaths;
         bool complete = true;

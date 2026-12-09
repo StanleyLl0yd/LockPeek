@@ -44,7 +44,16 @@ Get-Content .\result.jsonl -Encoding utf8 | ForEach-Object { ConvertFrom-Json $_
 $p.ExitCode
 ~~~
 
-Exit codes: 0 = all observations complete (not proof of release); 1 = at least one incomplete/error/canceled/timeout observation; 2 = invalid input; 3 = nonordinary or unverified token; 4 = unavailable or failed stdout; 5 = internal failure. Scan work has a shared 120-second cancellation budget plus bounded worker teardown; an output consumer must drain stdout. Remaining inputs are reported canceled after cancellation. Ctrl+C/Break is supported when a console is attached; otherwise use the fixed budget. These are point-in-time observations, not live monitoring or action authority. GUI multi-selection, shared snapshot optimization and explicit bounded waiting remain planned.
+Exit codes: 0 = all observations complete (not proof of release); 1 = at least one incomplete/error/canceled/timeout observation; 2 = invalid input; 3 = nonordinary or unverified token; 4 = unavailable or failed stdout; 5 = internal failure. Scan work has a shared 120-second cancellation budget plus bounded worker teardown; an output consumer must drain stdout. Remaining inputs are reported canceled after cancellation. Ctrl+C/Break is supported when a console is attached; otherwise use the fixed budget. These are point-in-time observations, not live monitoring or action authority. Shared snapshot optimization remains planned.
+
+### Explicit bounded waiting (v0.5.4 candidate)
+
+```powershell
+$p = Start-Process -FilePath .\LockPeek.exe -ArgumentList '--wait-file 30 "C:\Data\a.txt"' -RedirectStandardOutput .\wait.jsonl -Wait -PassThru
+$p.ExitCode
+```
+
+Specify one supported file and an integer duration of 1–120 seconds. Ordinary-token only; poll after each scan with a two-second pause, pin verified file identity on the first usable observation and stop on changed/unavailable identity, deadline, cancellation, scan error or absence of observed matches. The final schema-1 observation adds `kind: "wait"`, `wait_status`, `wait_limit_ms`, `wait_elapsed_ms`, `scan_attempts` `previous_matches_observed`, `pinned_volume` and `pinned_file_id` (null until the initial identity is verified). Statuses distinguish initial absence, previously observed matches no longer seen, target change, unavailable evidence, deadline, scan timeout and cancellation. Exit 0 requires a complete same-identity absence observation; exit 1 covers incomplete absence and every other stop. Codes 2–5 retain their CLI meanings. No cached holders are presented as live if the deadline expires between scans. The budget covers scan work and pauses, plus bounded worker teardown; stdout must be drained. This is not a deletion-access check or release guarantee. No persistent monitoring or process/file action.
 
 ### Direct folder diagnostic CLI (introduced in v0.5.1)
 
@@ -124,6 +133,8 @@ No license has been selected; do not assume permission to redistribute or relice
 
 LockPeek aims to combine the practical lock-resolution workflow of dedicated Windows unlockers with transparent diagnostics, a small portable native executable and conservative action boundaries. The intended audience is Windows users and IT administrators who want to identify file holders, understand uncertainty and resolve a lock without installing a larger utility suite.
 
-The capabilities of the checked-out source are described above; see the linked release notes for the actual published version. Planned improvements beyond the checked-out source include shared-snapshot efficiency, explicit bounded waiting, improved resolution workflows and client compatibility. Any operation that changes a file or another process requires a separate, explicit, appropriately verified user action; no automatic or bulk destructive actions. Foreign-handle closure is not a promised feature.
+The capabilities of the checked-out source are described above; see the linked release notes for the actual published version. Planned improvements beyond the checked-out source include shared-snapshot efficiency, improved resolution workflows and client compatibility. Any operation that changes a file or another process requires a separate, explicit, appropriately verified user action; no automatic or bulk destructive actions. Foreign-handle closure is not a promised feature.
 
 The [roadmap](ROADMAP.md#product-first-delivery-priorities) defines delivery priorities and known product gaps. [Development instructions](AGENTS.md) define the engineering strategy. LockHunter, PowerToys File Locksmith and other tools are reference points, not a feature-parity mandate or evidence of comparative performance.
+
+In v0.5.4 candidate batch and folder reports, select a verified observed file after the report completes and choose **Inspect file** to open a new ordinary single-file scan of its current path. Prior observations, process selection and consent are not transferred. **Copy report** copies the displayed completed report. No action is performed by either button on a file or another process.

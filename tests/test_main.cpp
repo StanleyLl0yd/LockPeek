@@ -457,6 +457,39 @@ void DiagnosticCliTests() {
     Check(DiagnosticJsonLine(0, paths[0], observed).find("\"status\":\"timeout\"") != std::string::npos,
           "diagnostic CLI reports timeout");
     Check(!DiagnosticComplete(ScanResult{}), "diagnostic CLI requires verified identity");
+    Check(ParseDiagnosticWaitMs(L"1") == 1000 && ParseDiagnosticWaitMs(L"120") == 120000,
+          "bounded wait accepts explicit finite duration");
+    for (const auto* invalid : {L"", L"0", L"121", L"1000", L"-1", L"+1", L"1.0", L"1s", L" 1"})
+        Check(!ParseDiagnosticWaitMs(invalid), "bounded wait rejects invalid duration");
+    observed = {};
+    observed.targetIdentityAvailable = true;
+    observed.targetVolume = 42;
+    observed.targetFileId[0] = 1;
+    const TargetIdentity pinned{42, observed.targetFileId};
+    Check(EvaluateDiagnosticWait(nullptr, observed) == DiagnosticWaitObservation::NoMatches,
+          "bounded wait initial absence is an observation");
+    observed.hits.push_back({42, 1, Match::FileId});
+    Check(EvaluateDiagnosticWait(&pinned, observed) == DiagnosticWaitObservation::Continue,
+          "bounded wait continues while matching holders observed");
+    observed.hits.clear();
+    observed.inaccessible = 1;
+    Check(EvaluateDiagnosticWait(&pinned, observed) == DiagnosticWaitObservation::NoMatches &&
+          !DiagnosticComplete(observed), "bounded wait preserves incomplete absence");
+    observed.targetFileId[0] = 2;
+    Check(EvaluateDiagnosticWait(&pinned, observed) == DiagnosticWaitObservation::Changed,
+          "bounded wait refuses replacement identity");
+    observed.targetFileId[0] = 1;
+    observed.targetIdentityAvailable = false;
+    Check(EvaluateDiagnosticWait(&pinned, observed) == DiagnosticWaitObservation::Unavailable,
+          "bounded wait refuses unverified identity");
+    observed.targetIdentityAvailable = true;
+    observed.truncated = true;
+    Check(EvaluateDiagnosticWait(&pinned, observed) == DiagnosticWaitObservation::Unavailable,
+          "bounded wait refuses truncated absence");
+    observed.truncated = false;
+    observed.canceled = true;
+    Check(EvaluateDiagnosticWait(&pinned, observed) == DiagnosticWaitObservation::Unavailable,
+          "bounded wait refuses canceled observation");
 }
 
 void UnitTests() {
@@ -2757,6 +2790,10 @@ void BatchCancellationFixture(const std::wstring& first, const std::wstring& sec
     const bool ready = AwaitBatchReport(child, search, report, 10000, false);
     Check(ready, "actual batch cancellation fixture is visible");
     if (!ready) return;
+    Check(!IsWindowEnabled(GetDlgItem(search.window, 327)) &&
+          !IsWindowEnabled(GetDlgItem(search.window, 328)) &&
+          !IsWindowEnabled(GetDlgItem(search.window, 329)),
+          "batch handoff and clipboard controls remain disabled during active scan");
     // The test runner's isolated scan worker has an owned hang fault. The
     // production application has no such command or environment hook.
     const bool requested = ClickOwnedButton(search.window, IDOK);
@@ -2769,6 +2806,51 @@ void BatchCancellationFixture(const std::wstring& first, const std::wstring& sec
     DWORD code = 0;
     Check(WaitForSingleObject(child.p, 5000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.p, &code) && code == 1,
           "canceled batch report exits with incomplete status");
+}
+// Observe only a fresh direct child of the retained batch fixture, using
+// its exact executable and creation time. Never terminate a discovered PID.
+bool ObserveBatchHandoff(const Child& batch, HWND report, const std::wstring& exe,
+                         const std::wstring& expectedPath) {
+    FILETIME requested{};
+    GetSystemTimeAsFileTime(&requested);
+    if (!ClickOwnedButton(report, 328)) return false;
+    const auto started = GetTickCount64();
+    while (GetTickCount64() - started < 35000 &&
+           WaitForSingleObject(batch.p, 0) == WAIT_TIMEOUT) {
+        const Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+        PROCESSENTRY32W entry{};
+        entry.dwSize = sizeof(entry);
+        if (!snapshot.good() || !Process32FirstW(snapshot.get(), &entry)) return false;
+        do {
+            if (entry.th32ParentProcessID != batch.pid) continue;
+            const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                                             FALSE, entry.th32ProcessID));
+            if (!process.good() || WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) continue;
+            FILETIME creation{}, exit{}, kernel{}, user{};
+            std::wstring image(32768, L'\0');
+            DWORD length = static_cast<DWORD>(image.size());
+            if (!GetProcessTimes(process.get(), &creation, &exit, &kernel, &user) ||
+                CompareFileTime(&creation, &requested) < 0 ||
+                !QueryFullProcessImageNameW(process.get(), 0, image.data(), &length)) continue;
+            image.resize(length);
+            if (CompareStringOrdinal(image.c_str(), -1, exe.c_str(), -1, TRUE) != CSTR_EQUAL) continue;
+            WindowSearch search{entry.th32ProcessID, nullptr};
+            EnumWindows(FindAppWindow, reinterpret_cast<LPARAM>(&search));
+            DWORD pid = 0;
+            if (!search.window || !GetWindowThreadProcessId(search.window, &pid) ||
+                pid != GetProcessId(process.get()) || !GetDlgItem(search.window, 109) ||
+                !IsWindowEnabled(GetDlgItem(search.window, 102))) continue;
+            const bool exact = ReadControlText(GetDlgItem(search.window, 109)) == expectedPath;
+            // Ordinary cooperative close of the verified fixture descendant.
+            if (WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT ||
+                !GetWindowThreadProcessId(search.window, &pid) || pid != GetProcessId(process.get()))
+                return false;
+            PostMessageW(search.window, WM_CLOSE, 0, 0);
+            return exact && WaitForSingleObject(process.get(), 8000) == WAIT_OBJECT_0;
+        } while (Process32NextW(snapshot.get(), &entry));
+        Sleep(100);
+    }
+    return false;
 }
 int BatchGuiFixture(wchar_t** argv) {
     using namespace lockpeek;
@@ -2792,6 +2874,28 @@ int BatchGuiFixture(wchar_t** argv) {
               firstHit != std::wstring::npos && firstHit < b &&
               report.find(marker, b) != std::wstring::npos,
               "actual batch GUI reports both exact files and owned holder identity");
+        const HWND filePicker = GetDlgItem(search.window, 327);
+        const HWND inspect = GetDlgItem(search.window, 328);
+        const HWND copy = GetDlgItem(search.window, 329);
+        DWORD_PTR count = 0, selected = 0;
+        Check(filePicker && inspect && copy && IsWindowEnabled(filePicker) && IsWindowEnabled(copy) &&
+              !IsWindowEnabled(inspect) &&
+              SendMessageTimeoutW(filePicker, CB_GETCOUNT, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &count) &&
+              count == 2 &&
+              SendMessageTimeoutW(filePicker, CB_GETCURSEL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &selected) &&
+              selected == static_cast<DWORD_PTR>(CB_ERR),
+              "actual batch report exposes two fresh-scan choices and requires explicit selection");
+        DWORD_PTR ignored = 0;
+        Check(filePicker && inspect &&
+              SendMessageTimeoutW(filePicker, CB_SETCURSEL, 1, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &ignored) &&
+              ignored == 1 &&
+              SendMessageTimeoutW(search.window, WM_COMMAND, MAKEWPARAM(327, CBN_SELCHANGE),
+                                  reinterpret_cast<LPARAM>(filePicker), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &ignored) &&
+              IsWindowEnabled(inspect),
+              "actual batch selection enables explicit new-file scan");
+        if (inspect && IsWindowEnabled(inspect))
+            Check(ObserveBatchHandoff(child, search.window, argv[2], argv[4]),
+                  "actual batch handoff opens a fresh ordinary scan of the selected second file and exits normally");
         Check(ClickOwnedButton(search.window, IDOK), "actual ordinary batch report closes");
     } else if (search.window) PostMessageW(search.window, WM_CLOSE, 0, 0);
     DWORD code = 0;
@@ -2835,6 +2939,11 @@ int FolderGuiFixture(wchar_t** argv) {
             holders = hit != std::wstring::npos && (i + 1 == positions.size() || hit < positions[i + 1]);
         }
         Check(holders, "actual folder GUI attributes held files to their matching identities");
+        DWORD_PTR count = 0;
+        const HWND picker = GetDlgItem(search.window, 327);
+        Check(picker && IsWindowEnabled(picker) && !IsWindowEnabled(GetDlgItem(search.window, 328)) &&
+              SendMessageTimeoutW(picker, CB_GETCOUNT, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &count) &&
+              count == 3, "actual folder report exposes only three direct-file fresh-scan choices");
         Check(ClickOwnedButton(search.window, IDOK), "close actual ordinary folder report");
     } else if (search.window) PostMessageW(search.window, WM_CLOSE, 0, 0);
     DWORD code = 0;
@@ -2903,8 +3012,10 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
     si.StartupInfo.hStdError = error.get();
     si.lpAttributeList = attributes;
     const bool folder = std::wstring_view(argv[1]) == L"--cli-folder-fixture";
-    std::wstring command = QuoteArgument(argv[2]) + (folder ? L" --diagnose-folder" : L" --diagnose");
-    if (folder) command += L" " + QuoteArgument(argv[5]);
+    const bool wait = std::wstring_view(argv[1]) == L"--cli-wait-fixture";
+    std::wstring command = QuoteArgument(argv[2]) + (folder ? L" --diagnose-folder" : wait ? L" --wait-file" : L" --diagnose");
+    if (wait) command += L" " + QuoteArgument(argv[5]) + L" " + QuoteArgument(argv[3]);
+    else if (folder) command += L" " + QuoteArgument(argv[5]);
     else for (int i = 3; i <= 6; ++i) command += L" " + QuoteArgument(argv[i]);
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(argv[2], command.data(), nullptr, nullptr, TRUE,
@@ -2921,7 +3032,8 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
 
 int wmain(int argc, wchar_t** argv) {
     if ((argc == 7 && std::wstring_view(argv[1]) == L"--cli-owned-fixture") ||
-        (argc == 6 && std::wstring_view(argv[1]) == L"--cli-folder-fixture"))
+        (argc == 6 && (std::wstring_view(argv[1]) == L"--cli-folder-fixture" ||
+                       std::wstring_view(argv[1]) == L"--cli-wait-fixture")))
         return DiagnosticOwnedFixture(argv);
     if (argc == 3 && std::wstring_view(argv[1]) == L"--folder-worker")
         return lockpeek::RunFolderWorker(argv[2]);

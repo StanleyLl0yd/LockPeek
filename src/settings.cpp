@@ -28,7 +28,8 @@ constexpr int kDialog = 301, kLanguageLabel = 310, kLanguage = 311,
               kMenuLabel = 315, kMenuAdd = 316, kMenuRemove = 317,
               kStartupLabel = 318, kStartupToggle = 319, kIntegrationNote = 320,
               kAbout = 321, kWaitNotifications = 322, kHelp = 323, kForceClose = 325;
-constexpr int kAboutDialog = 302, kAboutText = 324, kBatchText = 326;
+constexpr int kAboutDialog = 302, kAboutText = 324, kBatchText = 326,
+              kBatchFile = 327, kBatchInspect = 328, kBatchCopy = 329, kBatchFileLabel = 330;
 
 class Key {
 public:
@@ -128,7 +129,7 @@ void PaintDarkControl(HWND child, HDC dc, const DialogPalette& palette) {
     RECT rect{};
     GetClientRect(child, &rect);
     const int id = GetDlgCtrlID(child);
-    const bool combo = id == kLanguage || id == kTheme;
+    const bool combo = id == kLanguage || id == kTheme || id == kBatchFile;
     const bool checkbox = id == kWaitNotifications || id == kForceClose;
     const bool enabled = IsWindowEnabled(child) != FALSE;
     const LRESULT state = combo ? 0 : SendMessageW(child, BM_GETSTATE, 0, 0);
@@ -549,6 +550,7 @@ struct BatchState {
     std::thread worker;
     std::mutex mutex;
     std::wstring report;
+    std::vector<std::wstring> inspectionPaths;
     ULONGLONG started = 0;
     size_t completed = 0, total = 0, revision = 0, shown = static_cast<size_t>(-1);
     bool done = false, failed = false, allComplete = true, stopping = false;
@@ -613,6 +615,7 @@ struct BatchState {
                 }
             }
             std::vector<TargetIdentity> seen;
+            std::vector<std::wstring> inspected;
             for (size_t i = 0; i < active.size(); ++i) {
                 CheckBudget();
                 ScanResult result{};
@@ -644,6 +647,12 @@ struct BatchState {
                         line += Text(L"Same file identity as an earlier entry.\r\n", L"Тот же идентификатор файла, что у предыдущей записи.\r\n");
                     else seen.push_back(id);
                 }
+                // The new window receives only a path, not this observation
+                // or any authority to act on an observed process.
+                if (RevealPathEligible(active[i]) && SafeBatchText(active[i]) == active[i] &&
+                    DiagnosticIdentityKnown(result) && !result.win32Error && !result.ntstatus &&
+                    !result.canceled && !result.timeout)
+                    inspected.push_back(active[i]);
                 line += Text(L"Observed holders: ", L"Наблюдаемые процессы: ") + std::to_wstring(result.hits.size()) + L"\r\n";
                 for (const auto& hit : result.hits) {
                     line += L"  PID " + std::to_wstring(hit.pid);
@@ -662,6 +671,7 @@ struct BatchState {
                 ++revision;
             }
             std::lock_guard lock(mutex);
+            inspectionPaths = std::move(inspected);
             done = true;
             ++revision;
         } catch (...) {
@@ -672,6 +682,32 @@ struct BatchState {
         }
     }
 };
+bool LaunchFreshFileScan(const std::wstring& path) {
+    if (!RevealPathEligible(path) || RequireOrdinaryToken() != ERROR_SUCCESS) return false;
+    std::wstring exe(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    if (!length || length >= exe.size()) return false;
+    exe.resize(length);
+    std::wstring command = QuoteArgument(exe) + L" --file " + QuoteArgument(path);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+                        nullptr, nullptr, &si, &pi)) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+void EnableBatchInspection(HWND dialog, BatchState& state) {
+    const auto selected = SendDlgItemMessageW(dialog, kBatchFile, CB_GETCURSEL, 0, 0);
+    bool allowed = false;
+    {
+        std::lock_guard lock(state.mutex);
+        allowed = state.done && !state.failed && selected >= 0 &&
+            static_cast<size_t>(selected) < state.inspectionPaths.size();
+    }
+    EnableWindow(GetDlgItem(dialog, kBatchInspect), allowed);
+}
 INT_PTR CALLBACK BatchDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     if (message == WM_INITDIALOG) {
         auto& state = *reinterpret_cast<BatchState*>(l);
@@ -680,7 +716,13 @@ INT_PTR CALLBACK BatchDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) 
             state.Text(L"LockPeek - Multi-file diagnostics", L"LockPeek - Диагностика нескольких файлов") :
             state.Text(L"LockPeek - Folder diagnostics", L"LockPeek - Диагностика папки"));
         SetDlgItemTextW(dialog, IDOK, state.Text(L"Cancel", L"Отмена"));
-        InstallDarkControl(dialog, IDOK, state.palette);
+        SetDlgItemTextW(dialog, kBatchFileLabel, state.Text(L"File for a new scan:", L"Файл для новой проверки:"));
+        SetDlgItemTextW(dialog, kBatchInspect, state.Text(L"Inspect file", L"Проверить файл"));
+        SetDlgItemTextW(dialog, kBatchCopy, state.Text(L"Copy report", L"Копировать отчёт"));
+        for (int id : {IDOK, kBatchFile, kBatchInspect, kBatchCopy})
+            InstallDarkControl(dialog, id, state.palette);
+        for (int id : {kBatchFile, kBatchInspect, kBatchCopy})
+            EnableWindow(GetDlgItem(dialog, id), FALSE);
         state.palette.Refresh(dialog, state.theme);
         SendDlgItemMessageW(dialog, kBatchText, EM_SETLIMITTEXT, 2000000, 0);
         SetDlgItemTextW(dialog, kBatchText, state.folder.empty() ?
@@ -696,11 +738,48 @@ INT_PTR CALLBACK BatchDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) 
     auto* state = reinterpret_cast<BatchState*>(GetWindowLongPtrW(dialog, DWLP_USER));
     if (!state) return FALSE;
     if (message == WM_CTLCOLORDLG || message == WM_CTLCOLORSTATIC ||
-        message == WM_CTLCOLOREDIT || message == WM_CTLCOLORBTN)
+        message == WM_CTLCOLOREDIT || message == WM_CTLCOLORBTN || message == WM_CTLCOLORLISTBOX)
         return state->palette.Color(message, w, l);
     if (message == WM_SETTINGCHANGE || message == WM_SYSCOLORCHANGE || message == WM_THEMECHANGED) {
         state->palette.Refresh(dialog, state->theme);
         return FALSE;
+    }
+    if (message == WM_COMMAND) {
+        const int id = LOWORD(w);
+        const HWND control = GetDlgItem(dialog, id);
+        if (control && reinterpret_cast<HWND>(l) == control && IsWindowEnabled(control)) {
+            if (id == kBatchFile && HIWORD(w) == CBN_SELCHANGE) {
+                EnableBatchInspection(dialog, *state);
+                return TRUE;
+            }
+            if (id == kBatchInspect && HIWORD(w) == BN_CLICKED) {
+                bool launched = false;
+                try {
+                    const auto selected = SendDlgItemMessageW(dialog, kBatchFile, CB_GETCURSEL, 0, 0);
+                    std::wstring path;
+                    {
+                        std::lock_guard lock(state->mutex);
+                        if (!state->done || state->failed || selected < 0 ||
+                            static_cast<size_t>(selected) >= state->inspectionPaths.size()) return TRUE;
+                        path = state->inspectionPaths[static_cast<size_t>(selected)];
+                    }
+                    launched = LaunchFreshFileScan(path);
+                } catch (...) {}
+                if (!launched) MessageBoxW(dialog,
+                    state->Text(L"Could not open a new file scan.", L"Не удалось открыть новую проверку файла."),
+                    L"LockPeek", MB_OK | MB_ICONWARNING);
+                return TRUE;
+            }
+            if (id == kBatchCopy && HIWORD(w) == BN_CLICKED) {
+                const HWND edit = GetDlgItem(dialog, kBatchText);
+                DWORD first = 0, last = 0;
+                SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&first), reinterpret_cast<LPARAM>(&last));
+                SendMessageW(edit, EM_SETSEL, 0, -1);
+                SendMessageW(edit, WM_COPY, 0, 0);
+                SendMessageW(edit, EM_SETSEL, first, last);
+                return TRUE;
+            }
+        }
     }
     if (message == WM_TIMER && w == kBatchTimer) {
         try {
@@ -733,6 +812,24 @@ INT_PTR CALLBACK BatchDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) 
                 KillTimer(dialog, kBatchTimer);
                 SetDlgItemTextW(dialog, IDOK, state->Text(L"Close", L"Закрыть"));
                 EnableWindow(GetDlgItem(dialog, IDOK), TRUE);
+                EnableWindow(GetDlgItem(dialog, kBatchCopy), TRUE);
+                if (!failed) {
+                    const HWND combo = GetDlgItem(dialog, kBatchFile);
+                    std::vector<std::wstring> entries;
+                    {
+                        std::lock_guard lock(state->mutex);
+                        entries = state->inspectionPaths;
+                    }
+                    bool populated = !entries.empty();
+                    for (size_t i = 0; populated && i < entries.size(); ++i) {
+                        const auto label = std::to_wstring(i + 1) + L". " + SafeBatchText(entries[i]);
+                        const auto row = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+                        populated = row == static_cast<LRESULT>(i);
+                    }
+                    if (!populated) SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+                    SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+                    EnableWindow(combo, populated);
+                }
             }
         } catch (...) { InterlockedExchange(&state->cancel, 1); EndDialog(dialog, 5); }
         return TRUE;
