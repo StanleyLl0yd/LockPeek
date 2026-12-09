@@ -2,6 +2,8 @@
 
 **A lightweight, portable Windows utility to identify processes with open handles to a selected file.**
 
+[Official project page](https://stanleyll0yd.github.io/en/apps/lockpeek/)
+
 LockPeek is a diagnostic tool. An open file handle **does not prove** that a process is preventing deletion, moving or renaming. Inaccessible processes, driver handles, share flags, remote filesystems and permissions may make the result incomplete.
 
 ## Features
@@ -29,6 +31,20 @@ After a completed scan with verified target identity, select **DELETE access** t
 ### Optional confirmed application termination (D3)
 
 First save work and try closing the recognized ordinary application normally. In standard mode, the row menu provides **Review application close…** for read-only identity/holder observations. To request **Force close…**, explicitly enable it in Settings (off by default). Only one selected eligible current-user/session application can be terminated; the default response to the warning is No. System, protected, critical, reported service, own-image and incompatible-token targets are refused; unavailable identity, role, access or holder evidence refuses. The user must recognize the exact ordinary application and rule out security/service roles. Windows cannot classify every role automatically. The executor rechecks process, actual ordinary access, current token, selected-file identity and recent positive holder evidence immediately before action. These observations cannot atomically freeze the file namespace or process state. Forced termination can lose data and corrupt files; it is not guaranteed to release a lock. The result is reported and the same file rescanned. No elevation, automatic or bulk action, or forced foreign-handle closure. See [limitations](docs/LIMITATIONS.md).
+
+### Read-only multi-file diagnostic CLI (v0.5.0 candidate)
+
+Use the same portable EXE with redirected stdout and explicit, absolute drive-letter file paths (1–8, no wildcards, directories, device aliases, UNC or alternate data streams). The standard-user CLI never invokes GUI, elevation, DELETE-access, D3 or D4. Each input receives a separate JSON Lines schema-1 observation, including verified file identity when obtainable, PID/creation identity and match method, optional process metadata, incomplete/error/canceled/timeout state and no lock-release guarantee. Repeated verified file identities (including hard links) reference the earlier zero-based input index via duplicate_of; observations remain separate and time-dependent. Numeric 64-bit identities are strings. Long metadata is explicitly marked truncated. The initial implementation uses one existing isolated scan per path, not one shared system snapshot.
+
+PowerShell example (wait for the GUI-subsystem executable, redirect output to a file):
+
+~~~powershell
+$p = Start-Process -FilePath .\LockPeek.exe -ArgumentList '--diagnose "C:\Data\a.txt" "C:\Data\b.txt"' -RedirectStandardOutput .\result.jsonl -Wait -PassThru
+Get-Content .\result.jsonl -Encoding utf8 | ForEach-Object { ConvertFrom-Json $_ }
+$p.ExitCode
+~~~
+
+Exit codes: 0 = all observations complete (not proof of release); 1 = at least one incomplete/error/canceled/timeout observation; 2 = invalid input; 3 = nonordinary or unverified token; 4 = unavailable or failed stdout; 5 = internal failure. Scan work has a shared 120-second cancellation budget plus bounded worker teardown; an output consumer must drain stdout. Remaining inputs are reported canceled after cancellation. Ctrl+C/Break is supported when a console is attached; otherwise use the fixed budget. These are point-in-time observations, not live monitoring or action authority. Folder enumeration, GUI multi-selection, shared snapshot optimization and explicit bounded waiting remain planned.
 
 ## About, relocation and removal
 
@@ -81,6 +97,6 @@ No license has been selected; do not assume permission to redistribute or relice
 
 LockPeek aims to combine the practical lock-resolution workflow of dedicated Windows unlockers with transparent diagnostics, a small portable native executable and conservative action boundaries. The intended audience is Windows users and IT administrators who want to identify file holders, understand uncertainty and resolve a lock without installing a larger utility suite.
 
-The capabilities of the checked-out source are described above; see the linked release notes for the actual published version. Planned improvements are not shipped features: folder and multi-file diagnostics, a read-only diagnostic CLI, improved resolution workflows and client compatibility. Any operation that changes a file or another process requires a separate, explicit, appropriately verified user action; no automatic or bulk destructive actions. Foreign-handle closure is not a promised feature.
+The capabilities of the checked-out source are described above; see the linked release notes for the actual published version. Planned improvements beyond the checked-out source include folder and GUI multi-file diagnostics, shared-snapshot efficiency, explicit bounded waiting, improved resolution workflows and client compatibility. Any operation that changes a file or another process requires a separate, explicit, appropriately verified user action; no automatic or bulk destructive actions. Foreign-handle closure is not a promised feature.
 
 The [roadmap](ROADMAP.md#product-first-delivery-priorities) defines delivery priorities and known product gaps. [Development instructions](AGENTS.md) define the engineering strategy. LockHunter, PowerToys File Locksmith and other tools are reference points, not a feature-parity mandate or evidence of comparative performance.

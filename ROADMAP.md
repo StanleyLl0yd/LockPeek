@@ -1,6 +1,6 @@
 # LockPeek roadmap
 
-Status: 2026-12-09. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. v0.4.0 default-off confirmed D3 is integrated in main; see the release workflow and Latest release for publication status. D4 foreign-handle closure remains NO-GO. File ownership evidence is not proof of a deletion lock.
+Status: 2026-12-09. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. v0.4.0 default-off confirmed D3 is published and byte-verified ([48286293408](https://github.com/StanleyLl0yd/LockPeek/actions/runs/48286293408)); v0.5.0 is a candidate for bounded multi-file diagnostic CLI. D4 foreign-handle closure remains NO-GO. File ownership evidence is not proof of a deletion lock.
 
 | Milestone | Target | Status |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ Direction adopted 2026-12-09. The existing M1–M6 milestones, completed evidenc
 
 | Priority | Delivery target | Completion condition |
 | --- | --- | --- |
-| P0 | Finish the active D3 release (v0.4.0, #46) | Actual ordinary-account executor and native confirmation-to-rescan tests, protected integration, exact-main qualification and ordinary EXE/ZIP release. Keep client acceptance separate. |
+| P0 — done | D3 release (v0.4.0, #46) | Actual ordinary-account executor and native confirmation-to-rescan tests, protected integration, exact-main qualification and ordinary EXE/ZIP release. Keep client acceptance separate. |
 | P0 | Close genuine correctness/security/runtime defects and current client acceptance (#2, #31) | Real Windows 10/11 results for the selected candidate, all mandatory final-tree audit obligations resolved, no unaddressed release-blocking finding. Preserve historical failures; reuse valid evidence. |
 | P1 | Folder and multiple-file diagnostics (next functional releases) | Bounded, cancellable scanning; explicit supported scope, deduplicated identity-based results, per-file uncertainty, responsive UI and Explorer selection. Batch diagnostics only; never infer authority for bulk actions. |
 | P1 | Read-only diagnostic CLI and explicit bounded waiting | Stable documented exit semantics and versioned machine-readable output, timeout/cancellation, truthful incomplete results, ordinary privilege behavior. No destructive CLI or unattended process actions. |
@@ -34,6 +34,10 @@ Direction adopted 2026-12-09. The existing M1–M6 milestones, completed evidenc
 | P2 | Optional file operations and distribution | Evaluate explicit single-file recycle-bin, rename/move, native ARM64 and WinGet only after core reliability and usability. Require separate scope, supported-path/identity and consent checks for file mutations; no implicit deletion, overwrite or destructive retries. Require real ARM64 verification before claiming support. |
 | P3 | Deferred features | Reboot-time deletion and other higher-risk or low-value additions are not planned unless a demonstrated user need and a separate safety decision justify them. |
 | M6 | 1.0 and maintenance | Complete mandatory M4/M5 dispositions, real client acceptance, normal qualified release, explicit license/signing decisions and concise user documentation. Do not invent further milestones after the intended product is mature. |
+
+### Active v0.5.0 batch
+
+Deliver ordinary-token `--diagnose` for 1–8 explicit file paths, schema-1 JSON Lines with per-file observations and verified identity aliases, bounded shared cancellation budget, actual ordinary EXE fixture and standard release qualification. No GUI or destructive actions in this mode. This is the first multi-file diagnostic delivery; folder enumeration, GUI selection, shared-snapshot efficiency and explicit wait remain follow-up work. #54 is integrated; prior short GUI resource failures are retained and their exact origin is unproven. Client compatibility and final M5 acceptance remain open.
 
 ### Weaknesses and remediation
 

@@ -1,7 +1,8 @@
 # Run the real owned-target D3/C1 tests in a standard local user logon on
 # the disposable hosted Windows machine. This is not a Win10/11 client matrix.
 param([Parameter(Mandatory=$true)][string]$Runner,
-      [Parameter(Mandatory=$true)][string]$Report)
+      [Parameter(Mandatory=$true)][string]$Report,
+      [string]$App)
 $ErrorActionPreference = 'Stop'
 $Runner = (Resolve-Path -LiteralPath $Runner).Path
 $Report = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Report)
@@ -72,6 +73,76 @@ try {
         if ($output -notcontains $marker) { throw "Missing required ordinary result: $marker" }
     }
     Write-Host 'Ordinary owned-target D3 backend and native UI PASS (hosted Windows Server; clean Win10/11 client matrix not tested)'
+    if ($App) {
+        $appExe = Join-Path $root 'LockPeek.exe'
+        Copy-Item -LiteralPath (Resolve-Path -LiteralPath $App).Path -Destination $appExe
+        $first = Join-Path $temp 'first file.txt'
+        $second = Join-Path $temp 'второй файл.txt'
+        $alias = Join-Path $temp 'alias file.txt'
+        $missing = Join-Path $temp 'missing file.txt'
+        Set-Content -LiteralPath $first -Value 'first disposable CLI fixture' -Encoding utf8
+        Set-Content -LiteralPath $second -Value 'second disposable CLI fixture' -Encoding utf8
+        New-Item -ItemType HardLink -Path $alias -Target $first | Out-Null
+        $firstHash = (Get-FileHash -LiteralPath $first).Hash
+        $secondHash = (Get-FileHash -LiteralPath $second).Hash
+        $cliOut = Join-Path $root 'cli.jsonl'
+        $cliErr = Join-Path $root 'cli-errors.txt'
+        $process.Dispose()
+        $process = $null
+        $arguments = @('--cli-owned-fixture', ('"' + $appExe + '"'), ('"' + $first + '"'),
+            ('"' + $second + '"'), ('"' + $alias + '"'), ('"' + $missing + '"'))
+        $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $cliOut -RedirectStandardError $cliErr -PassThru
+        if (!$process.WaitForExit(170000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw 'Ordinary diagnostic CLI fixture exceeded deadline'
+        }
+        if ($process.ExitCode -ne 1) { throw "Expected incomplete diagnostic CLI exit 1, got $($process.ExitCode)" }
+        $rows = @(Get-Content -LiteralPath $cliOut -Encoding utf8 | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+        if ($rows.Count -ne 4) { throw 'Diagnostic CLI did not report every requested file' }
+        $expectedPaths = @($first,$second,$alias,$missing)
+        for ($i=0; $i -lt 4; $i++) {
+            if ($rows[$i].schema -ne 1 -or $rows[$i].index -ne $i -or
+                $rows[$i].path -cne $expectedPaths[$i] -or $rows[$i].lock_release_guaranteed -ne $false) {
+                throw "Diagnostic CLI invalid schema/path/uncertainty at index $i"
+            }
+        }
+        for ($i=0; $i -lt 3; $i++) {
+            if (!$rows[$i].target_identity_known -or !$rows[$i].file_id -or
+                !(@($rows[$i].holders | Where-Object { $_.pid -eq $process.Id -and $_.match -eq 'file_id' }).Count)) {
+                throw "Diagnostic CLI missing actual owned holder at index $i"
+            }
+        }
+        if ($rows[0].file_id -eq $rows[1].file_id -or $rows[0].volume -ne $rows[2].volume -or
+            $rows[0].file_id -ne $rows[2].file_id -or $null -eq $rows[2].duplicate_of -or $rows[2].duplicate_of -ne 0) {
+            throw 'Diagnostic CLI file identity/alias distinction failed'
+        }
+        if ($rows[3].status -ne 'error' -or !$rows[3].incomplete -or $rows[3].target_identity_known) {
+            throw 'Diagnostic CLI missing-file result failed closed'
+        }
+        if ((Get-FileHash -LiteralPath $first).Hash -ne $firstHash -or
+            (Get-FileHash -LiteralPath $second).Hash -ne $secondHash -or (Test-Path -LiteralPath $missing)) {
+            throw 'Diagnostic CLI changed fixture files'
+        }
+        Write-Host 'PASS: actual ordinary diagnostic CLI reports two owned files, hard-link identity alias and missing file without mutation'
+        $rows | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath ($Report + '.cli.json') -Encoding utf8
+        # The production command parser must refuse option-like inputs before
+        # creating a worker, emitting results or opening any GUI.
+        $process.Dispose()
+        $process = $null
+        $invalidOut = Join-Path $root 'cli-invalid.txt'
+        $invalidErr = Join-Path $root 'cli-invalid-errors.txt'
+        $process = Start-Process -FilePath $appExe -ArgumentList @('--diagnose','--force') -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $invalidOut -RedirectStandardError $invalidErr -PassThru
+        if (!$process.WaitForExit(10000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw 'Invalid diagnostic command did not exit promptly'
+        }
+        if ($process.ExitCode -ne 2 -or (Get-Item -LiteralPath $invalidOut).Length -ne 0) {
+            throw 'Diagnostic CLI did not reject option-like path'
+        }
+        Write-Host 'PASS: actual ordinary diagnostic CLI rejects action-like argument without observations'
+    }
 } finally {
     if ($process) {
         if (!$process.HasExited) { $process.Kill(); [void]$process.WaitForExit(5000) }
