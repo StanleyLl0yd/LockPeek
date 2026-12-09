@@ -306,9 +306,8 @@ try {
         $menuResults | Write-Host
         Get-Content -LiteralPath $menuErr | Write-Host
         $menuResults | Set-Content -LiteralPath ($Report + '.menu.txt') -Encoding utf8
-        if ($process.ExitCode -ne 0 -or $menuResults -notcontains 'EXPLORER MENU FAILURES: 0') {
-            throw 'Actual ordinary Explorer menu fixture failed'
-        }
+        $menuPassed = $process.ExitCode -eq 0 -and $menuResults -contains 'EXPLORER MENU FAILURES: 0'
+        if (!$menuPassed) { Write-Host 'Explorer menu fixture failed; retain failure while running independent benchmark' }
         # Exercise the optional benchmark on the exact built application,
         # in the existing disposable ordinary account. No performance gate.
         $process.Dispose()
@@ -350,6 +349,7 @@ try {
         }
         Copy-Item -LiteralPath $benchmarkReport -Destination ($Report + '.benchmark.json')
         Write-Host 'PASS: actual ordinary benchmark records same-binary three-file comparison'
+        if (!$menuPassed) { throw 'Actual ordinary Explorer menu fixture failed' }
     }
 } finally {
     if ($process) {

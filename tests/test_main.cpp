@@ -3036,15 +3036,27 @@ int ExplorerMenuFixture(const std::wstring& exe) {
             nullptr, value, &bytes) == ERROR_SUCCESS ? std::wstring(value) : std::wstring{};
     };
     const auto command = [&](const wchar_t* key, const wchar_t* mode) {
-        return read(std::wstring(key) + L"\\command", nullptr) == QuoteArgument(exe) + mode &&
-            read(key, L"LockPeekOwner") == L"StanleyLl0yd/LockPeek" &&
-            read(key, L"MultiSelectModel") == L"Single";
+        const auto actual = read(std::wstring(key) + L"\\command", nullptr);
+        const auto expected = QuoteArgument(exe) + mode;
+        const auto owner = read(key, L"LockPeekOwner");
+        const auto model = read(key, L"MultiSelectModel");
+        const bool same = actual == expected;
+        std::printf("MENU command %ls exact=%d owner=%d model=%d\n",
+            mode, same, owner == L"StanleyLl0yd/LockPeek", model == L"Single");
+        if (!same) std::printf("MENU command actual=[%ls] expected=[%ls]\n",
+            actual.c_str(), expected.c_str());
+        return same && owner == L"StanleyLl0yd/LockPeek" && model == L"Single";
     };
     const auto run = [&](const wchar_t* mode, DWORD expected) {
         Child child;
-        DWORD code = 0;
-        return LaunchApp(exe, mode, child) && WaitForSingleObject(child.p, 10000) == WAIT_OBJECT_0 &&
-            GetExitCodeProcess(child.p, &code) && code == expected;
+        DWORD code = UINT32_MAX;
+        const bool launched = LaunchApp(exe, mode, child);
+        const DWORD wait = launched ? WaitForSingleObject(child.p, 10000) : WAIT_FAILED;
+        const bool observed = wait == WAIT_OBJECT_0 && GetExitCodeProcess(child.p, &code);
+        std::printf("MENU mode=%ls launched=%d wait=%lu observed=%d code=%lu expected=%lu\n",
+            mode, launched, static_cast<unsigned long>(wait), observed,
+            static_cast<unsigned long>(code), static_cast<unsigned long>(expected));
+        return observed && code == expected;
     };
     const auto optedOut = [&] {
         DWORD value = 0, bytes = sizeof(value);
@@ -3059,24 +3071,32 @@ int ExplorerMenuFixture(const std::wstring& exe) {
     if (!absent(fileKey) || !absent(folderKey) ||
         (prefStatus != ERROR_FILE_NOT_FOUND && prefStatus != ERROR_PATH_NOT_FOUND)) return 21;
     bool registered = false, complete = false;
-    Check(run(L"--register-menu", ERROR_SUCCESS) &&
-        command(fileKey, L" --file \"%1\"") && command(folderKey, L" --folder \"%1\"") &&
-        QueryExplorerMenu(registered, &complete) == ERROR_SUCCESS && registered && complete,
-        "actual ordinary EXE registers owned single-selection file and folder commands");
+    const auto completeRegistration = [&] {
+        const DWORD status = QueryExplorerMenu(registered, &complete);
+        std::printf("MENU query status=%lu owned=%d complete=%d\n",
+            static_cast<unsigned long>(status), registered, complete);
+        return status == ERROR_SUCCESS && registered && complete;
+    };
+    Check(run(L"--register-menu", ERROR_SUCCESS), "actual ordinary EXE registers menu");
+    Check(command(fileKey, L" --file \"%1\""), "exact owned single-selection file command");
+    Check(command(folderKey, L" --folder \"%1\""), "exact owned single-selection folder command");
+    Check(completeRegistration(), "combined registration reports complete");
     // Remove only the test-created folder command in the disposable profile;
     // the owner marker remains, but the menu is no longer fully installed.
     Check(RegDeleteKeyW(HKEY_CURRENT_USER, (std::wstring(folderKey) + L"\\command").c_str()) == ERROR_SUCCESS &&
         QueryExplorerMenu(registered, &complete) == ERROR_SUCCESS && registered && !complete,
         "owned marker without command reports partial registration");
-    Check(run(L"--register-menu", ERROR_SUCCESS) &&
-        command(folderKey, L" --folder \"%1\"") &&
-        QueryExplorerMenu(registered, &complete) == ERROR_SUCCESS && registered && complete,
-        "refresh repairs incomplete owned registration");
+    Check(run(L"--register-menu", ERROR_SUCCESS), "actual EXE refresh succeeds");
+    Check(command(folderKey, L" --folder \"%1\""), "refresh repairs exact folder command");
+    Check(completeRegistration(), "refresh restores complete status");
     Check(run(L"--unregister-menu", ERROR_SUCCESS) && absent(fileKey) && absent(folderKey) && optedOut(),
         "actual ordinary EXE removes both entries and remembers opt-out");
     Check(EnsureExplorerMenu() == ERROR_SUCCESS && absent(fileKey) && absent(folderKey),
         "ordinary tray registration respects previous opt-out");
-    if (failures) return 1;
+    if (failures) {
+        std::printf("EXPLORER MENU FAILURES: %d\n", failures);
+        return 1;
+    }
     HKEY collision = nullptr;
     DWORD disposition = 0;
     const auto created = RegCreateKeyExW(HKEY_CURRENT_USER, folderKey, 0, nullptr, 0,

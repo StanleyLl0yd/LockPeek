@@ -75,16 +75,20 @@ DWORD QueryVerb(const wchar_t* path, bool& owned, bool* ready = nullptr) {
                     nullptr, model, &bytes) != ERROR_SUCCESS ||
         bytes != sizeof(L"Single") || std::wcscmp(model, L"Single") != 0)
         return ERROR_SUCCESS;
-    DWORD commandBytes = 0;
-    if (RegGetValueW(verb.value, L"command", nullptr, RRF_RT_REG_SZ,
-                    nullptr, nullptr, &commandBytes) != ERROR_SUCCESS ||
-        commandBytes < sizeof(wchar_t) * 2 || commandBytes > 32768 * sizeof(wchar_t) ||
-        commandBytes % sizeof(wchar_t)) return ERROR_SUCCESS;
+    Key commandKey;
+    if (RegOpenKeyExW(verb.value, L"command", 0, KEY_QUERY_VALUE, &commandKey.value) != ERROR_SUCCESS)
+        return ERROR_SUCCESS;
+    DWORD commandBytes = 0, type = 0;
+    if (RegQueryValueExW(commandKey.value, nullptr, nullptr, &type,
+                        nullptr, &commandBytes) != ERROR_SUCCESS ||
+        type != REG_SZ || commandBytes < sizeof(wchar_t) * 2 ||
+        commandBytes > 32768 * sizeof(wchar_t) || commandBytes % sizeof(wchar_t))
+        return ERROR_SUCCESS;
     std::wstring command(commandBytes / sizeof(wchar_t), L'\0');
     DWORD used = commandBytes;
-    if (RegGetValueW(verb.value, L"command", nullptr, RRF_RT_REG_SZ,
-                    nullptr, command.data(), &used) != ERROR_SUCCESS ||
-        used != commandBytes || command.back() != L'\0') return ERROR_SUCCESS;
+    if (RegQueryValueExW(commandKey.value, nullptr, nullptr, &type,
+                        reinterpret_cast<BYTE*>(command.data()), &used) != ERROR_SUCCESS ||
+        type != REG_SZ || used != commandBytes || command.back() != L'\0') return ERROR_SUCCESS;
     command.pop_back();
     if (command.find(L'\0') != std::wstring::npos || command.empty() || command.front() != L'"')
         return ERROR_SUCCESS;
