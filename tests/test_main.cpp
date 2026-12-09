@@ -222,15 +222,24 @@ void D3OwnedExecutionFixture(bool requireOrdinary, bool replacementCase) {
               "D3 final file check refuses replaced pathname after successful holder/rights review");
         // Restore only the files created/moved by this fixture.
         if (change.created) Check(DeleteFileW(change.path.c_str()) != FALSE, "remove own D3 replacement");
-        if (change.moved) Check(MoveFileW(change.saved.c_str(), change.path.c_str()) != FALSE,
-                               "restore own D3 original pathname");
-        return; // the replacement holder must still exit cooperatively
+        if (change.moved) {
+            // Release our fixture before restoration, including on a failed
+            // refusal assertion. Never modify a non-fixture destination.
+            SetEvent(stop.get());
+            CheckHolderExit(child);
+            const bool restored = MoveFileW(change.saved.c_str(), change.path.c_str()) != FALSE;
+            Check(restored, "restore own D3 original pathname");
+            if (!restored) Check(DeleteFileW(change.saved.c_str()) != FALSE, "clean up moved owned original");
+        }
+        return;
     }
     volatile LONG canceled = 1;
     Check(RunOwnedD3CloseFixture(child.p, files.data, selection, image, &canceled).status == D3ReviewStatus::Canceled &&
           WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "D3 canceled actual request leaves holder alive");
-    Check(RunOwnedD3CloseFixture(child.p, files.data, selection, image, nullptr, 0).status == D3ReviewStatus::Canceled &&
-          WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "D3 expired actual confirmation refuses");
+    const auto now = GetTickCount64();
+    const auto expired = now > 30001 ? now - 30001 : 0;
+    Check(RunOwnedD3CloseFixture(child.p, files.data, selection, image, nullptr, expired).status == D3ReviewStatus::Canceled &&
+          WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "D3 expired or invalid actual confirmation refuses");
     auto staleProcess = selection;
     ++staleProcess.process.creation;
     Check(RunOwnedD3CloseFixture(child.p, files.data, staleProcess, image, nullptr).status == D3ReviewStatus::Excluded &&
@@ -239,6 +248,25 @@ void D3OwnedExecutionFixture(bool requireOrdinary, bool replacementCase) {
     ++stale.file.volume;
     Check(RunOwnedD3CloseFixture(child.p, files.data, stale, image, nullptr).status == D3ReviewStatus::FileChanged &&
           WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "D3 changed file refuses actual request");
+    // A real unrelated file with its own valid ID is not a holder observation.
+    const std::wstring other = files.data + L"-not-held";
+    {
+        const Handle data(CreateFileW(other.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
+            FILE_SHARE_DELETE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        FILE_ID_INFO native{};
+        const bool captured = data.good() && GetFileInformationByHandleEx(data.get(), FileIdInfo, &native, sizeof(native));
+        Check(captured, "create independent owned non-held file identity");
+        if (captured) {
+            auto unrelated = selection;
+            unrelated.file.volume = native.VolumeSerialNumber;
+            std::memcpy(unrelated.file.fileId.data(), native.FileId.Identifier, unrelated.file.fileId.size());
+            const auto noHolder = RunOwnedD3CloseFixture(child.p, other, unrelated, image, nullptr);
+            Check(noHolder.status == D3ReviewStatus::HolderNotObserved &&
+                  WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
+                  "D3 actual executor refuses absent positive selected holder");
+        }
+    }
+    Check(DeleteFileW(other.c_str()) != FALSE, "remove independent owned non-held file");
     const auto outcome = RunOwnedD3CloseFixture(child.p, files.data, selection, image, nullptr);
     DWORD code = 0;
     const bool exited = WaitForSingleObject(child.p, 0) == WAIT_OBJECT_0 &&
@@ -2385,14 +2413,130 @@ void FileInvocationSmoke(const std::wstring& exe, ResourceSoak mode = ResourceSo
     Check(DeleteFileW(path.c_str()) != FALSE, "remove own GUI test file");
 }
 
+// Manual UI acceptance deliberately does not synthesize Yes/No, select a
+// foreign target, change the opt-in registry value or bypass the product gate.
+bool AwaitD3Operator(HANDLE console, DWORD timeoutMs) {
+    const auto started = GetTickCount64();
+    for (;;) {
+        const auto elapsed = GetTickCount64() - started;
+        if (elapsed >= timeoutMs) return false;
+        if (WaitForSingleObject(console, static_cast<DWORD>(timeoutMs - elapsed)) != WAIT_OBJECT_0) return false;
+        INPUT_RECORD event{};
+        DWORD read = 0;
+        if (!ReadConsoleInputW(console, &event, 1, &read) || read != 1) return false;
+        if (event.EventType == KEY_EVENT && event.Event.KeyEvent.bKeyDown) {
+            if (event.Event.KeyEvent.wVirtualKeyCode == VK_ESCAPE) return false;
+            if (event.Event.KeyEvent.wVirtualKeyCode == VK_RETURN) return true;
+        }
+    }
+}
+void D3ClientUiFixture(const std::wstring& exe) {
+    using namespace lockpeek;
+    const auto console = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD consoleMode = 0;
+    if (QueryTokenMode().mode != TokenMode::Ordinary || !console ||
+        console == INVALID_HANDLE_VALUE || !GetConsoleMode(console, &consoleMode)) {
+        Check(false, "D3 UI acceptance requires an ordinary interactive console"); return;
+    }
+    wchar_t directory[MAX_PATH + 1]{}, temporary[MAX_PATH + 1]{};
+    const DWORD length = GetTempPathW(MAX_PATH, directory);
+    if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpu", 0, temporary)) {
+        Check(false, "create owned D3 UI file"); return;
+    }
+    struct Cleanup {
+        std::wstring data, exe;
+        ~Cleanup() {
+            if (!exe.empty()) Check(DeleteFileW(exe.c_str()) != FALSE, "remove owned D3 UI executable copy");
+            if (!data.empty()) Check(DeleteFileW(data.c_str()) != FALSE, "remove owned D3 UI file");
+        }
+    } files{temporary, {}};
+    wchar_t longPath[MAX_PATH]{};
+    const DWORD longLength = GetLongPathNameW(files.data.c_str(), longPath, MAX_PATH);
+    if (longLength && longLength < MAX_PATH) files.data = longPath;
+    const auto copy = files.data + L"-D3-owned-holder.exe";
+    if (!CopyFileW(Self().c_str(), copy.c_str(), TRUE)) {
+        Check(false, "copy owned D3 UI holder executable"); return;
+    }
+    files.exe = copy;
+    const auto prefix = std::wstring(L"Local\\LockPeek-D3UI-") + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64());
+    const auto readyName = prefix + L"-ready", stopName = prefix + L"-stop";
+    const Handle ready(CreateEventW(nullptr, TRUE, FALSE, readyName.c_str()));
+    const Handle stop(CreateEventW(nullptr, TRUE, FALSE, stopName.c_str()));
+    if (!ready.good() || !stop.good()) { Check(false, "create owned D3 UI events"); return; }
+    Child holder;
+    struct Release { HANDLE event; ~Release() { SetEvent(event); } } release{stop.get()};
+    if (!LaunchHold(files.data, readyName, stopName, holder, false, files.exe) ||
+        WaitForSingleObject(ready.get(), 10000) != WAIT_OBJECT_0) {
+        Check(false, "launch owned D3 UI holder"); return;
+    }
+    Child app;
+    if (!LaunchApp(exe, L"--file " + QuoteArgument(files.data), app)) {
+        Check(false, "launch matching D3 acceptance application"); return;
+    }
+    const HWND window = AwaitAppWindow(app);
+    const auto finishApp = [&] {
+        StopOwnedApp(app, window && OwnsLiveGui(app, window) ? window : nullptr, WM_CLOSE);
+    };
+    const HWND retry = window ? GetDlgItem(window, 102) : nullptr;
+    const HWND list = window ? GetDlgItem(window, 108) : nullptr;
+    const HWND field = window ? GetDlgItem(window, 109) : nullptr;
+    const auto rows = [&]() -> DWORD_PTR {
+        DWORD_PTR count = 0;
+        if (!list || !OwnsLiveGui(app, window) ||
+            !SendMessageTimeoutW(list, LVM_GETITEMCOUNT, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &count))
+            return static_cast<DWORD_PTR>(-1);
+        return count;
+    };
+    const bool readyUi = window && OwnsLiveGui(app, window) && AwaitVisibility(window, true) &&
+        AwaitEnabled(retry) && ReadControlText(field) == files.data && rows() == 1;
+    Check(readyUi, "D3 real UI opens exact disposable file with one observed row");
+    if (!readyUi) { finishApp(); return; }
+    std::printf("D3 UI PHASE 1: ONLY select the disposable owned holder PID %lu.\n"
+                "Inspect default-off Settings, enable force-close, review the warning and choose No.\n"
+                "Do NOT choose Yes yet. Return to this console and press Enter after the No dialog closes.\n"
+                "Esc or timeout aborts. Record the observed Settings/warning/default-No separately.\n", holder.pid);
+    std::fflush(stdout);
+    const bool noPhase = AwaitD3Operator(console, 90000) &&
+        WaitForSingleObject(holder.p, 0) == WAIT_TIMEOUT && OwnsLiveGui(app, window) &&
+        IsWindowEnabled(window) && IsWindowEnabled(retry) && rows() == 1;
+    Check(noPhase, "operator reports No; independent owned holder remains live and selected-file row remains");
+    if (!noPhase) { finishApp(); return; }
+    std::printf("D3 UI PHASE 2: select ONLY the same owned holder PID %lu.\n"
+                "Confirm the one-target action with Yes, then acknowledge its result.\n"
+                "Do not press Recheck; the application must rescan automatically.\n", holder.pid);
+    std::fflush(stdout);
+    DWORD code = 0;
+    const bool exited = WaitForSingleObject(holder.p, 90000) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(holder.p, &code) && code == ERROR_CANCELLED;
+    Check(exited, "real controlled UI action observed exit of exact retained owned holder");
+    if (exited) {
+        bool refreshed = false;
+        const auto started = GetTickCount64();
+        do {
+            if (!OwnsLiveGui(app, window)) break;
+            if (IsWindowEnabled(window) && IsWindowEnabled(retry) && rows() == 0 &&
+                ReadControlText(field) == files.data) { refreshed = true; break; }
+            Sleep(100);
+        } while (GetTickCount64() - started < 45000);
+        Check(refreshed, "real UI returns to same file with completed empty result after owned exit");
+    }
+    // The operator's warning/No/default-off and no manual recheck observations
+    // are not automatically proved by these state observations.
+    std::puts("D3 UI: record manual warning, consent and automatic-rescan observations separately.");
+    finishApp();
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
     if (argc == 7 && std::wstring_view(argv[1]) == L"--m4c-owned-c1") return M4CScopedChild(argv);
-    if (argc == 2 && std::wstring_view(argv[1]) == L"--m4c-c1") {
+    if ((argc == 2 || argc == 3) && std::wstring_view(argv[1]) == L"--m4c-c1") {
         failures += M4CScopedEvidenceTests(true);
         D3OwnedExecutionTests(true);
-        std::printf("D3 CONSOLIDATED CLIENT FAILURES: %d\n", failures);
+        if (argc == 3 && !failures) D3ClientUiFixture(argv[2]);
+        else if (argc == 2) std::puts("D3 UI NOT RUN: backend-only invocation is not consolidated acceptance");
+        else std::puts("D3 UI NOT RUN: required backend evidence failed");
+        std::printf("D3 %s FAILURES: %d\n", argc == 3 ? "CONSOLIDATED CLIENT" : "BACKEND", failures);
         return failures ? 1 : 0;
     }
     if (argc == 3 && std::wstring_view(argv[1]) == L"--resource-attribution")
