@@ -67,6 +67,7 @@ struct ScanResult {
     uint32_t slowestOperationPid = 0;
     ScanStage slowestOperationStage = ScanStage::None;
     std::vector<Hit> hits;
+    uint32_t groupTargetCount = 0, groupSnapshotCount = 0;
 };
 
 // Fixed-size, versioned IPC payload. No C++ objects or pointers cross the pipe.
@@ -165,6 +166,31 @@ std::wstring QuoteArgument(const std::wstring& s);
 ScanResult ScanHandles(const std::wstring& filename); // INTERNAL SUBPROCESS ONLY
 int RunScanWorker(const std::wstring& filename);
 ScanResult RunIsolatedScan(const std::wstring& file, const volatile LONG* cancellation);
+
+// Ordinary read-only diagnostics in groups of up to three paths. The compact
+// reply retains the full per-file holder limit, but omits unused per-PID
+// inaccessible details. Counters and snapshot timing are shared by the group.
+inline constexpr size_t kScanGroupSize = 3;
+inline constexpr uint32_t kGroupMagic = 0x3147504c; // LPG1
+struct WireGroupRow {
+    uint32_t flags = 0; // 0: individual fallback; otherwise partial/truncated/verified-ID
+    uint32_t count = 0;
+    TargetIdentity identity{};
+    WireHit hits[kMaxHits]{};
+};
+struct WireGroup {
+    uint32_t magic = kGroupMagic, size = 0, count = 0, snapshots = 0;
+    uint32_t flags = 0, win32Error = 0, ntstatus = 0; // shared partial/internal timeout
+    uint32_t eligible = 0, examined = 0, cachedNegative = 0, inaccessible = 0;
+    uint32_t inaccessibleCandidates = 0, duplicateFailures = 0, unknownTypes = 0, skippedIds = 0;
+    uint32_t elapsedMs = 0;
+    WireGroupRow rows[kScanGroupSize]{};
+};
+static_assert(sizeof(WireGroup) <= 8192);
+bool ValidGroupWire(const WireGroup& wire, size_t count) noexcept;
+int RunDiagnosticGroupWorker(std::span<const std::wstring> paths);
+std::vector<ScanResult> RunIsolatedDiagnosticGroup(std::span<const std::wstring> paths,
+                                                  const volatile LONG* cancellation);
 // Separate optional SCM metadata reply; the mandatory scan record is unchanged.
 constexpr DWORD kServiceDeadlineMs = 4000;
 constexpr uint32_t kServiceMagic = 0x3153504C; // LPS1

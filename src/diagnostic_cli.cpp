@@ -125,6 +125,9 @@ std::string DiagnosticJsonLine(size_t index, std::wstring_view path,
     out += ",\"win32_error\":" + std::to_string(result.win32Error);
     out += ",\"ntstatus\":" + std::to_string(result.ntstatus);
     out += ",\"elapsed_ms\":" + std::to_string(result.elapsedMs);
+    out += ",\"shared_snapshot\":"; Bool(out, result.groupTargetCount > 1 && result.groupSnapshotCount != 0);
+    out += ",\"group_target_count\":" + std::to_string(result.groupTargetCount);
+    out += ",\"group_snapshot_count\":" + std::to_string(result.groupSnapshotCount);
     out += ",\"target_identity_known\":"; Bool(out, DiagnosticIdentityKnown(result));
     out += ",\"volume\":";
     if (DiagnosticIdentityKnown(result)) NumberString(out, result.targetVolume); else out += "null";
@@ -318,10 +321,13 @@ int RunDiagnosticCli(std::span<const std::wstring> paths, const std::wstring& fo
         }
         struct Seen { TargetIdentity id; size_t index; };
         std::vector<Seen> seen;
+        std::vector<ScanResult> group;
         for (size_t index = 0; index < paths.size(); ++index) {
-            ScanResult result{};
-            if (!Canceled()) result = RunIsolatedScan(paths[index], &cliCancel);
-            else { result.canceled = true; result.partial = true; }
+            const size_t offset = index % kScanGroupSize;
+            if (!offset) group = RunIsolatedDiagnosticGroup(paths.subspan(index,
+                std::min(kScanGroupSize, paths.size() - index)), &cliCancel);
+            if (offset >= group.size()) return 5;
+            ScanResult result = std::move(group[offset]);
             // A cancellation during optional post-scan enrichment must not
             // be represented as a complete observation.
             if (Canceled()) { result.canceled = true; result.partial = true; }

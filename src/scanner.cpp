@@ -2249,6 +2249,340 @@ FolderResult RunIsolatedFolder(const std::wstring& folder, const volatile LONG* 
     return result;
 }
 
+
+namespace {
+constexpr size_t kGroupEvidenceLimit = 32768;
+
+WireGroup ScanDiagnosticGroup(std::span<const std::wstring> paths) {
+    WireGroup wire{};
+    wire.size = sizeof(wire);
+    wire.count = static_cast<uint32_t>(paths.size());
+    const auto started = GetTickCount64();
+    const auto finish = [&] {
+        wire.elapsedMs = static_cast<uint32_t>(GetTickCount64() - started);
+        return wire;
+    };
+    const auto fail = [&](DWORD error, uint32_t status = 0) {
+        wire.win32Error = error ? error : ERROR_GEN_FAILURE;
+        wire.ntstatus = status;
+        wire.flags |= 1;
+    };
+    std::array<Handle, kScanGroupSize> targets;
+    size_t admitted = 0;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        // Keep the existing individual scanner for paths outside the strict
+        // verified local-file optimization (including identity fallback).
+        if (CheckProbePath(paths[i])) continue;
+        targets[i].reset(CreateFileW(paths[i].c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        if (!targets[i].valid() || GetFileType(targets[i].get()) != FILE_TYPE_DISK) continue;
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        FILE_ID_INFO id{};
+        if (!GetFileInformationByHandleEx(targets[i].get(), FileAttributeTagInfo,
+            &attributes, sizeof(attributes)) ||
+            (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            !FileIdentity(targets[i].get(), id)) continue;
+        const auto identity = IdentityValue(id);
+        if (!UsableIdentity(identity)) continue;
+        wire.rows[i].flags = 4;
+        wire.rows[i].identity = identity;
+        ++admitted;
+    }
+    if (!admitted) return finish();
+
+    const Handle exemplar(CreateFileW(ModuleName().c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!exemplar.valid()) { fail(GetLastError()); return finish(); }
+    Snapshot snapshot;
+    if (!TakeSnapshot(snapshot)) {
+        fail(ToWin32(snapshot.status), static_cast<uint32_t>(snapshot.status));
+        return finish();
+    }
+    ++wire.snapshots;
+    const auto self = static_cast<ULONG_PTR>(GetCurrentProcessId());
+    const auto exemplarValue = reinterpret_cast<ULONG_PTR>(exemplar.get());
+    USHORT fileType = 0;
+    for (size_t i = 0; i < snapshot.count; ++i) {
+        const auto& h = snapshot.handles[i];
+        if (h.pid == self && h.handle == exemplarValue) { fileType = h.typeIndex; break; }
+    }
+    if (!fileType) { fail(ERROR_NOT_SUPPORTED); return finish(); }
+
+    std::vector<size_t> eligible;
+    std::vector<uint32_t> pids;
+    for (size_t i = 0; i < snapshot.count; ++i) {
+        const auto& h = snapshot.handles[i];
+        if (h.typeIndex != fileType || h.pid == self || !h.pid || h.pid > UINT32_MAX) continue;
+        eligible.push_back(i);
+        pids.push_back(static_cast<uint32_t>(h.pid));
+    }
+    wire.eligible = static_cast<uint32_t>(eligible.size());
+    const auto order = FairHandleOrder(pids);
+    std::unordered_map<ULONG_PTR, Process> processes;
+    std::unordered_set<void*> negativeObjects;
+    struct GroupEvidence { Evidence key; uint32_t mask; };
+    std::vector<GroupEvidence> possible;
+    for (size_t position : order) {
+        if (GetTickCount64() - started >= kInternalDeadlineMs) {
+            wire.flags |= 9;
+            break;
+        }
+        const auto& h = snapshot.handles[eligible[position]];
+        ++wire.examined;
+        auto [it, inserted] = processes.try_emplace(h.pid);
+        if (inserted) {
+            const auto pid = static_cast<DWORD>(h.pid);
+            it->second.duplicator.reset(OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid));
+            it->second.identity.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+            if (it->second.identity.valid()) it->second.creation = CreationTime(it->second.identity.get());
+            if (!it->second.duplicator.valid()) ++wire.inaccessible;
+        }
+        if (!it->second.duplicator.valid()) {
+            ++wire.inaccessibleCandidates;
+            wire.flags |= 1;
+            continue;
+        }
+        if (h.object && negativeObjects.contains(h.object)) { ++wire.cachedNegative; continue; }
+        HANDLE raw = nullptr;
+        if (!DuplicateHandle(it->second.duplicator.get(), reinterpret_cast<HANDLE>(h.handle),
+                             GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            ++wire.duplicateFailures;
+            wire.flags |= 1;
+            continue;
+        }
+        const Handle copy(raw);
+        const DWORD kind = GetFileType(copy.get());
+        if (kind != FILE_TYPE_DISK) {
+            if (IsDefiniteNonDiskType(kind)) {
+                if (h.object) negativeObjects.insert(h.object);
+            } else {
+                ++wire.unknownTypes;
+                wire.flags |= 1;
+            }
+            continue;
+        }
+        FILE_ID_INFO candidate{};
+        if (!FileIdentity(copy.get(), candidate)) {
+            ++wire.skippedIds;
+            wire.flags |= 1;
+            continue;
+        }
+        const auto identity = IdentityValue(candidate);
+        if (!UsableIdentity(identity)) {
+            ++wire.skippedIds;
+            wire.flags |= 1;
+            continue;
+        }
+        uint32_t mask = 0;
+        for (size_t i = 0; i < paths.size(); ++i)
+            if ((wire.rows[i].flags & 4) && wire.rows[i].identity == identity) mask |= 1u << i;
+        if (!mask) {
+            if (h.object) negativeObjects.insert(h.object);
+            continue;
+        }
+        // A standard-user snapshot may redact kernel object pointers.
+        // Preserve the actual File ID observation, explicitly partial;
+        // the confirmation phase rechecks the redacted slot and file ID.
+        if (!h.object)
+            for (size_t i = 0; i < paths.size(); ++i)
+                if (mask & (1u << i)) wire.rows[i].flags |= 1;
+        if (possible.size() == kGroupEvidenceLimit) {
+            for (size_t i = 0; i < paths.size(); ++i)
+                if (mask & (1u << i)) wire.rows[i].flags |= 3;
+            continue;
+        }
+        possible.push_back({{h.pid, h.handle, h.object, h.typeIndex,
+                             Match::FileId, it->second.creation}, mask});
+    }
+    if (wire.examined < wire.eligible) wire.flags |= 9;
+    if (possible.empty()) return finish();
+
+    Snapshot confirm;
+    if (!TakeSnapshot(confirm)) {
+        fail(ToWin32(confirm.status), static_cast<uint32_t>(confirm.status));
+        return finish();
+    }
+    ++wire.snapshots;
+    // Only store keys for the bounded positive evidence, not the entire
+    // second system snapshot.
+    std::unordered_set<EvidenceKey, EvidenceHasher> wanted, fresh;
+    for (const auto& e : possible) wanted.insert({e.key.pid, e.key.handle, e.key.object, e.key.type});
+    for (size_t i = 0; i < confirm.count; ++i) {
+        const auto& h = confirm.handles[i];
+        if (h.typeIndex != fileType) continue;
+        const EvidenceKey key{h.pid, h.handle, h.object, h.typeIndex};
+        if (wanted.contains(key)) fresh.insert(key);
+    }
+    for (const auto& e : possible) {
+        if (!fresh.contains({e.key.pid, e.key.handle, e.key.object, e.key.type})) {
+            for (size_t i = 0; i < paths.size(); ++i)
+                if (e.mask & (1u << i)) wire.rows[i].flags |= 1;
+            continue;
+        }
+        if (!e.key.object) {
+            // With a redacted object pointer, a matching slot alone does
+            // not establish the same file. Duplicate read-only again
+            // through the retained process reference and recheck identity.
+            const auto it = processes.find(e.key.pid);
+            HANDLE raw = nullptr;
+            FILE_ID_INFO id{};
+            bool verified = false;
+            if (GetTickCount64() - started < kInternalDeadlineMs &&
+                it != processes.end() && it->second.duplicator.valid() &&
+                DuplicateHandle(it->second.duplicator.get(), reinterpret_cast<HANDLE>(e.key.handle),
+                                GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                const Handle copy(raw);
+                if (GetFileType(copy.get()) == FILE_TYPE_DISK && FileIdentity(copy.get(), id)) {
+                    const auto identity = IdentityValue(id);
+                    for (size_t i = 0; i < paths.size(); ++i)
+                        if ((e.mask & (1u << i)) && wire.rows[i].identity == identity) {
+                            verified = true;
+                            break;
+                        }
+                }
+            }
+            if (!verified) continue; // already marked partial for the affected rows
+        }
+        for (size_t i = 0; i < paths.size(); ++i) {
+            if (!(e.mask & (1u << i))) continue;
+            auto& row = wire.rows[i];
+            const auto pid = static_cast<uint32_t>(e.key.pid);
+            bool already = false;
+            for (uint32_t j = 0; j < row.count; ++j)
+                if (row.hits[j].pid == pid && row.hits[j].creation == e.key.creation) { already = true; break; }
+            if (already) continue;
+            if (row.count == kMaxHits) { row.flags |= 3; continue; }
+            if (!e.key.creation) row.flags |= 1;
+            row.hits[row.count++] = {pid, static_cast<uint32_t>(Match::FileId), e.key.creation};
+        }
+    }
+    return finish();
+}
+} // namespace
+
+bool ValidGroupWire(const WireGroup& w, size_t count) noexcept {
+    if (count < 2 || count > kScanGroupSize || w.magic != kGroupMagic ||
+        w.size != sizeof(WireGroup) || w.count != count || w.snapshots > 2 ||
+        (w.flags & ~9u) || ((w.flags & 8u) && !(w.flags & 1u))) return false;
+    const uint64_t failures = uint64_t{w.duplicateFailures} + w.unknownTypes + w.skippedIds;
+    if (w.examined > w.eligible ||
+        failures + w.inaccessibleCandidates + w.cachedNegative > w.examined ||
+        w.inaccessible > w.inaccessibleCandidates ||
+        ((!w.inaccessible) != (!w.inaccessibleCandidates)) ||
+        ((failures || w.inaccessibleCandidates || w.win32Error || w.ntstatus) && !(w.flags & 1u)) ||
+        (w.examined < w.eligible && !(w.flags & 8u)) ||
+        (w.ntstatus && !w.win32Error) ||
+        (!w.snapshots && (w.eligible || w.examined))) return false;
+    size_t admitted = 0;
+    for (size_t i = 0; i < kScanGroupSize; ++i) {
+        const auto& row = w.rows[i];
+        if (!row.flags) {
+            if (row.count || row.identity != TargetIdentity{}) return false;
+            continue;
+        }
+        if (i >= count || (row.flags & ~7u) || !(row.flags & 4u) ||
+            ((row.flags & 2u) && !(row.flags & 1u)) || !UsableIdentity(row.identity) ||
+            row.count > kMaxHits || row.count > w.examined ||
+            (row.count && (w.snapshots != 2 || w.win32Error || w.ntstatus))) return false;
+        ++admitted;
+        for (uint32_t j = 0; j < row.count; ++j) {
+            const auto& hit = row.hits[j];
+            if (!hit.pid || hit.match != static_cast<uint32_t>(Match::FileId) ||
+                (!hit.creation && !(row.flags & 1u))) return false;
+            for (uint32_t k = 0; k < j; ++k)
+                if (row.hits[k].pid == hit.pid && row.hits[k].creation == hit.creation) return false;
+        }
+        // Aliases share the same raw observation. Never accept contradictory
+        // holder sets for identical pinned identities from one inspection.
+        for (size_t j = 0; j < i; ++j) {
+            const auto& prior = w.rows[j];
+            if (!prior.flags || prior.identity != row.identity) continue;
+            if (prior.flags != row.flags || prior.count != row.count) return false;
+            for (uint32_t k = 0; k < row.count; ++k)
+                if (prior.hits[k].pid != row.hits[k].pid ||
+                    prior.hits[k].creation != row.hits[k].creation ||
+                    prior.hits[k].match != row.hits[k].match) return false;
+        }
+    }
+    if (!admitted && (w.snapshots || w.flags || w.eligible || w.examined || w.win32Error || w.ntstatus))
+        return false;
+    if (admitted && !w.snapshots && !w.win32Error && !w.ntstatus) return false;
+    return true;
+}
+
+int RunDiagnosticGroupWorker(std::span<const std::wstring> paths) {
+    if (paths.size() < 2 || paths.size() > kScanGroupSize ||
+        !std::all_of(paths.begin(), paths.end(), [](const auto& path) { return RevealPathEligible(path); }))
+        return 2;
+    if (RequireOrdinaryToken() != ERROR_SUCCESS) return 3;
+    try {
+        const auto wire = ScanDiagnosticGroup(paths);
+        return WriteAll(GetStdHandle(STD_OUTPUT_HANDLE), &wire, sizeof(wire)) ? 0 : 4;
+    } catch (...) { return 5; }
+}
+
+std::vector<ScanResult> RunIsolatedDiagnosticGroup(std::span<const std::wstring> paths,
+                                                  const volatile LONG* cancel) {
+    if (paths.empty() || paths.size() > kScanGroupSize) return {};
+    if (paths.size() == 1) return {RunIsolatedScan(paths.front(), cancel)};
+    std::vector<ScanResult> results(paths.size());
+    const auto reject = [&](DWORD error) {
+        for (auto& result : results) { result.win32Error = error; result.partial = true; }
+    };
+    if (RequireOrdinaryToken() != ERROR_SUCCESS ||
+        !std::all_of(paths.begin(), paths.end(), [](const auto& path) { return RevealPathEligible(path); })) {
+        reject(ERROR_NOT_SUPPORTED);
+        return results;
+    }
+    std::wstring command = L" --group-worker";
+    for (const auto& path : paths) command += L" " + QuoteArgument(path);
+    WireGroup wire{};
+    const auto transport = RunWorkerTransport(command, cancel, wire, kScanDeadlineMs);
+    if (transport.canceled || transport.timeout || transport.win32Error) {
+        for (auto& result : results) result = transport;
+        return results;
+    }
+    if (!ValidGroupWire(wire, paths.size())) {
+        reject(ERROR_INVALID_DATA);
+        return results;
+    }
+    uint32_t admitted = 0;
+    for (size_t i = 0; i < paths.size(); ++i) if (wire.rows[i].flags & 4u) ++admitted;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        const auto& row = wire.rows[i];
+        auto& result = results[i];
+        if (!row.flags) {
+            result = RunIsolatedScan(paths[i], cancel);
+            continue;
+        }
+        result.win32Error = wire.win32Error;
+        result.ntstatus = wire.ntstatus;
+        DecodeScanFlags(result, wire.flags | row.flags);
+        result.targetVolume = row.identity.volume;
+        result.targetFileId = row.identity.fileId;
+        result.inaccessible = wire.inaccessible;
+        result.inaccessibleHandleCandidates = wire.inaccessibleCandidates;
+        result.eligibleHandles = wire.eligible;
+        result.examinedHandles = wire.examined;
+        result.cachedNegativeHandles = wire.cachedNegative;
+        result.duplicateFailures = wire.duplicateFailures;
+        result.unknownFileTypes = wire.unknownTypes;
+        result.skippedPathQueries = wire.skippedIds;
+        result.uninspectable = wire.duplicateFailures + wire.unknownTypes + wire.skippedIds;
+        result.elapsedMs = wire.elapsedMs;
+        result.workersUsed = wire.snapshots ? 1u : 0u;
+        result.groupTargetCount = admitted;
+        result.groupSnapshotCount = wire.snapshots;
+        for (uint32_t j = 0; j < row.count; ++j) {
+            const auto& hit = row.hits[j];
+            result.hits.push_back({hit.pid, hit.creation, Match::FileId, {}});
+        }
+        try { PopulateProcessNames(result, cancel); }
+        catch (const std::bad_alloc&) { result.partial = true; }
+    }
+    return results;
+}
+
 ScanResult RunIsolatedScan(const std::wstring& filename, const volatile LONG* cancel) {
     WireResult wire{};
     auto result = RunWorkerTransport(L" --scan-worker " + QuoteArgument(filename), cancel, wire,

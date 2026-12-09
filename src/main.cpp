@@ -19,6 +19,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 2;
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"--group-worker") {
+        if (argc < 4 || argc > static_cast<int>(lockpeek::kScanGroupSize) + 2) {
+            LocalFree(argv); return 2;
+        }
+        std::vector<std::wstring> paths;
+        try { paths.assign(argv + 2, argv + argc); }
+        catch (...) { LocalFree(argv); return 5; }
+        LocalFree(argv);
+        return lockpeek::RunDiagnosticGroupWorker(paths);
+    }
     if (argc >= 2 && std::wstring_view(argv[1]) == L"--wait-file") {
         const DWORD waitMs = argc == 4 ? lockpeek::ParseDiagnosticWaitMs(argv[2]) : 0;
         if (!waitMs || !argv[3][0]) { LocalFree(argv); return 2; }

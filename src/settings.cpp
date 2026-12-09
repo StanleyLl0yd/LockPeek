@@ -616,10 +616,15 @@ struct BatchState {
             }
             std::vector<TargetIdentity> seen;
             std::vector<std::wstring> inspected;
+            std::vector<ScanResult> group;
             for (size_t i = 0; i < active.size(); ++i) {
                 CheckBudget();
+                const size_t offset = i % kScanGroupSize;
+                if (!offset) group = RunIsolatedDiagnosticGroup(active.subspan(i,
+                    std::min(kScanGroupSize, active.size() - i)), &cancel);
                 ScanResult result{};
-                if (!Canceled()) result = RunIsolatedScan(active[i], &cancel);
+                if (offset < group.size()) result = std::move(group[offset]);
+                else { result.win32Error = ERROR_INVALID_DATA; result.partial = true; }
                 CheckBudget();
                 if (Canceled()) { result.canceled = true; result.partial = true; }
                 if (result.canceled && InterlockedCompareExchange(&budgetExpired, 0, 0)) result.timeout = true;
@@ -640,6 +645,9 @@ struct BatchState {
                     if (!DiagnosticIdentityKnown(result)) line += Text(L"; file identity unknown", L"; идентификатор файла неизвестен");
                 }
                 line += L"\r\n";
+                if (result.groupTargetCount > 1 && result.groupSnapshotCount)
+                    line += Text(L"Shared handle observation with other files in this group.\r\n",
+                                 L"Общее наблюдение дескрипторов для файлов этой группы.\r\n");
                 if (DiagnosticIdentityKnown(result) && !result.win32Error && !result.ntstatus &&
                     !result.canceled && !result.timeout) {
                     const TargetIdentity id{result.targetVolume, result.targetFileId};
