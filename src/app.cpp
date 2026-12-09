@@ -414,7 +414,8 @@ class App {
         SetWindowTextW(wait_, waiting_ ? Text(L"Stop waiting", L"Остановить ожидание") :
                                        Text(L"Wait for release", L"Ждать освобождения"));
         std::wstring metrics;
-        if (d3Busy_) metrics = Text(L"Checking close prerequisites…", L"Проверка условий завершения…");
+        if (d3Executing_) metrics = Text(L"Completing confirmed close…", L"Подтверждённое завершение…");
+        else if (d3Busy_) metrics = Text(L"Checking close prerequisites…", L"Проверка условий завершения…");
         else if (probeBusy_) metrics = Text(L"DELETE-access check…", L"Проверка DELETE-доступа…");
         else if (busy_) metrics = result_.hits.empty() ?
             Text(L"Scanning…", L"Проверка…") :
@@ -619,9 +620,14 @@ class App {
                        deleteProbe_.status == DeleteProbeStatus::Opened ? Tone::Neutral : Tone::Caution);
             break;
         case StatusKind::ReviewingClose:
-            ShowStatus(Text(L"Checking close prerequisites…", L"Проверка условий завершения…"),
-                       Text(L"Read-only identity review. No process will be closed.",
-                            L"Проверка идентичности без изменений. Процессы не завершаются."), Tone::Active);
+            if (d3Executing_)
+                ShowStatus(Text(L"Completing confirmed close…", L"Подтверждённое завершение…"),
+                           Text(L"Rechecking the selected process and file before the one confirmed operation.",
+                                L"Повторная проверка выбранного процесса и файла перед одной подтверждённой операцией."), Tone::Active);
+            else
+                ShowStatus(Text(L"Checking close prerequisites…", L"Проверка условий завершения…"),
+                           Text(L"Read-only review. No process will be closed.",
+                                L"Проверка без изменений. Процессы не завершаются."), Tone::Active);
             break;
         case StatusKind::Probing:
             ShowStatus(Text(L"Checking DELETE access…", L"Проверка DELETE-доступа…"),
@@ -699,7 +705,7 @@ class App {
         UpdateButtons();
     }
     void Start() {
-        if (selected_.empty()) return;
+        if (selected_.empty() || d3Executing_) return;
         deleteProbe_ = {};
         if (busy_) {
             pending_ = true;
@@ -824,9 +830,9 @@ class App {
     }
     bool D3ForcePreflightAccepted(const D3ReviewResult& review) const noexcept {
         // Technical readiness is not role recognition or confirmation.
+        const auto now = GetTickCount64();
         return kD3ForceUiAvailable && review.status == D3ReviewStatus::ForceReady && !review.error &&
-            review.observedAt && GetTickCount64() >= review.observedAt &&
-            GetTickCount64() - review.observedAt <= 1000;
+            review.observedAt && now >= review.observedAt && now - review.observedAt <= kD3PreflightFreshMs;
     }
     void ConfirmD3Review(int row, const D3Selection& selection) {
         const auto index = ProcessIndex(row);
@@ -866,11 +872,12 @@ class App {
         KillTimer(window_, kCompletionTimer);
         if (thread_.joinable()) thread_.join();
         busy_ = d3Busy_ = d3Executing_ = false;
-        if (pending_) {
+        if (pending_ && review.purpose != D3ReviewPurpose::ConfirmedPreflight) {
             pending_ = false;
             Start();
             return;
         }
+        pending_ = false;
         statusKind_ = d3PreviousStatus_;
         RenderStatus();
         UpdateButtons();
@@ -997,6 +1004,7 @@ class App {
         Start();
     }
     void Choose() {
+        if (d3Executing_ || settingsOpen_) return;
         std::wstring name(32768, L'\0');
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
@@ -1444,13 +1452,14 @@ class App {
         integrationError_ = QueryExplorerMenu(registered);
     }
     void OpenAbout() {
-        if (settingsOpen_) return;
+        if (settingsOpen_ || d3Executing_) return;
         // The same modal guard protects settings and read-only help.
         settingsOpen_ = true;
         ShowAboutDialog(window_, english_, preferences_.theme);
         settingsOpen_ = false;
     }
     void TrayMenu(POINT point) {
+        if (d3Executing_ || settingsOpen_) return;
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
         AppendMenuW(menu, MF_STRING, kTrayOpen, Text(L"Open LockPeek", L"Открыть LockPeek"));

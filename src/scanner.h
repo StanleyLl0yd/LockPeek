@@ -195,7 +195,8 @@ bool DecodeServiceRequest(std::wstring_view encoded, std::vector<ServiceIdentity
 bool ValidServiceWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request) noexcept;
 int RunServiceWorker(std::wstring_view encoded);
 void PopulateProcessNames(ScanResult& result, const volatile LONG* cancellation = nullptr);
-// D3 draft: point-in-time identity observations only; never action authority.
+// D3 technical observations are not action authority; only the confirmed GUI lifecycle can act.
+constexpr ULONGLONG kD3PreflightFreshMs = 3000;
 struct D3Selection {
     ServiceIdentity process{};
     TargetIdentity file{};

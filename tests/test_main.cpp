@@ -89,8 +89,8 @@ struct Child {
     Child& operator=(const Child&) = delete;
 };
 bool LaunchHold(const std::wstring& filename, const std::wstring& ready, const std::wstring& stop,
-                Child& child, bool shareDelete = false) {
-    const auto exe = Self();
+                Child& child, bool shareDelete = false, const std::wstring& ownedExecutable = {}) {
+    const auto exe = ownedExecutable.empty() ? Self() : ownedExecutable;
     std::wstring command = lockpeek::QuoteArgument(exe) + L" --hold " +
                            lockpeek::QuoteArgument(filename) + L" " +
                            lockpeek::QuoteArgument(ready) + L" " + lockpeek::QuoteArgument(stop) +
@@ -124,6 +124,98 @@ void CheckHolderExit(const Child& child) {
     Check(WaitForSingleObject(child.p, 10000) == WAIT_OBJECT_0 &&
         GetExitCodeProcess(child.p, &code) && code == 0,
         "owned file holder exits cooperatively with success");
+}
+// This test has no external PID/path input. The only possible action target
+// is a new, synchronized disposable child launched from our own copied runner.
+void D3OwnedExecutionTests(bool requireOrdinary) {
+    using namespace lockpeek;
+    if (QueryTokenMode().mode != TokenMode::Ordinary) {
+        std::puts("D3 EXECUTION NOT RUN: ordinary context required");
+        if (requireOrdinary) Check(false, "D3 ordinary acceptance requires ordinary context");
+        return;
+    }
+    wchar_t directory[MAX_PATH + 1]{}, temporary[MAX_PATH + 1]{};
+    const DWORD length = GetTempPathW(MAX_PATH, directory);
+    if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpd", 0, temporary)) {
+        Check(false, "create own D3 disposable fixture"); return;
+    }
+    struct Cleanup {
+        std::wstring data, exe;
+        ~Cleanup() {
+            if (!exe.empty()) Check(DeleteFileW(exe.c_str()) != FALSE, "remove own D3 executable copy");
+            if (!data.empty()) Check(DeleteFileW(data.c_str()) != FALSE, "remove own D3 file");
+        }
+    } files{temporary, {}};
+    wchar_t longPath[MAX_PATH]{};
+    const DWORD longLength = GetLongPathNameW(files.data.c_str(), longPath, MAX_PATH);
+    if (longLength && longLength < MAX_PATH) files.data = longPath;
+    const auto exe = files.data + L"-holder.exe";
+    if (!CopyFileW(Self().c_str(), exe.c_str(), TRUE)) {
+        Check(false, "copy owned D3 fixture executable"); return;
+    }
+    files.exe = exe;
+    TargetIdentity fileId{};
+    {
+        const Handle data(CreateFileW(files.data.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        FILE_ID_INFO native{};
+        if (!data.good() || !GetFileInformationByHandleEx(data.get(), FileIdInfo, &native, sizeof(native))) {
+            Check(false, "capture own D3 file identity"); return;
+        }
+        fileId.volume = native.VolumeSerialNumber;
+        std::memcpy(fileId.fileId.data(), native.FileId.Identifier, fileId.fileId.size());
+    }
+    const auto prefix = std::wstring(L"Local\\LockPeek-D3-") + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64());
+    const auto readyName = prefix + L"-ready", stopName = prefix + L"-stop";
+    const Handle ready(CreateEventW(nullptr, TRUE, FALSE, readyName.c_str()));
+    const Handle stop(CreateEventW(nullptr, TRUE, FALSE, stopName.c_str()));
+    if (!ready.good() || !stop.good()) { Check(false, "create owned D3 fixture events"); return; }
+    Child child;
+    struct Release { HANDLE event; ~Release() { SetEvent(event); } } release{stop.get()};
+    if (!LaunchHold(files.data, readyName, stopName, child, false, files.exe) ||
+        WaitForSingleObject(ready.get(), 10000) != WAIT_OBJECT_0) {
+        Check(false, "launch owned D3 disposable holder"); return;
+    }
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    std::wstring image(32768, L'\0');
+    DWORD imageLength = static_cast<DWORD>(image.size());
+    if (!GetProcessTimes(child.p, &creation, &exit, &kernel, &user) ||
+        !QueryFullProcessImageNameW(child.p, 0, image.data(), &imageLength) || !imageLength ||
+        imageLength >= image.size()) {
+        Check(false, "capture owned D3 process identity"); return;
+    }
+    image.resize(imageLength);
+    ULARGE_INTEGER created{};
+    created.LowPart = creation.dwLowDateTime;
+    created.HighPart = creation.dwHighDateTime;
+    const D3Selection selection{{child.pid, created.QuadPart}, fileId, 1};
+    const auto preflight = RunIsolatedD3Preflight(files.data, selection, image, nullptr);
+    std::printf("D3 owned execution preflight status=%u error=%lu\n",
+                static_cast<unsigned>(preflight.status), preflight.error);
+    if (preflight.status == D3ReviewStatus::ContextUnsupported && !requireOrdinary) {
+        std::puts("D3 EXECUTION NOT RUN: independent ordinary context unavailable");
+        return;
+    }
+    Check(preflight.status == D3ReviewStatus::ForceReady, "D3 actual owned technical preflight");
+    if (preflight.status != D3ReviewStatus::ForceReady) return;
+    volatile LONG canceled = 1;
+    Check(RunOwnedD3CloseFixture(child.p, files.data, selection, image, &canceled).status == D3ReviewStatus::Canceled &&
+          WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "D3 canceled actual request leaves holder alive");
+    auto stale = selection;
+    ++stale.file.volume;
+    Check(RunOwnedD3CloseFixture(child.p, files.data, stale, image, nullptr).status == D3ReviewStatus::FileChanged &&
+          WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "D3 changed file refuses actual request");
+    const auto outcome = RunOwnedD3CloseFixture(child.p, files.data, selection, image, nullptr);
+    DWORD code = 0;
+    const bool exited = WaitForSingleObject(child.p, 0) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(child.p, &code) && code == ERROR_CANCELLED;
+    Check(outcome.status == D3ReviewStatus::Terminated && exited,
+          "D3 single owned process termination observed on retained reference");
+    if (exited) {
+        const auto probe = RunIsolatedDeleteProbe(files.data, fileId, nullptr);
+        Check(probe.status == DeleteProbeStatus::Opened, "D3 owned file release verified independently");
+    }
 }
 void ServiceWireTests() {
     using namespace lockpeek;
@@ -2245,7 +2337,12 @@ void FileInvocationSmoke(const std::wstring& exe, ResourceSoak mode = ResourceSo
 
 int wmain(int argc, wchar_t** argv) {
     if (argc == 7 && std::wstring_view(argv[1]) == L"--m4c-owned-c1") return M4CScopedChild(argv);
-    if (argc == 2 && std::wstring_view(argv[1]) == L"--m4c-c1") return M4CScopedEvidenceTests(true) ? 1 : 0;
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--m4c-c1") {
+        failures += M4CScopedEvidenceTests(true);
+        D3OwnedExecutionTests(true);
+        std::printf("D3 CONSOLIDATED CLIENT FAILURES: %d\n", failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 3 && std::wstring_view(argv[1]) == L"--resource-attribution")
         return ResourceAttribution(argv[2]);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--integration-lock-busy") {
@@ -2370,6 +2467,7 @@ int wmain(int argc, wchar_t** argv) {
     UnitTests();
     failures += M4CReadOnlyEvidenceTests();
     failures += M4CScopedEvidenceTests(false);
+    D3OwnedExecutionTests(false);
     IntegrationLockProcessTests();
     IntegrationTests();
     std::printf("TOTAL FAILURES: %d\n", failures);

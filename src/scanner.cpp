@@ -1158,7 +1158,13 @@ D3ReviewResult D3MachineRole(HANDLE process, const D3Selection& selection, const
     const Handle executable(CreateFileW(image.c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
         nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (!executable.valid()) return unavailable(GetLastError());
+    FILE_ATTRIBUTE_TAG_INFO attributes{};
+    if (GetFileType(executable.get()) != FILE_TYPE_DISK ||
+        !GetFileInformationByHandleEx(executable.get(), FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
+        (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return unavailable(ERROR_NOT_SUPPORTED);
     const auto physical = NormalizePath(FinalPath(executable.get()));
+    if (physical.empty() || !SamePath(physical, NormalizePath(image))) return unavailable(ERROR_INVALID_DATA);
     FILE_ID_INFO imageId{}, selfId{};
     const Handle self(CreateFileW(ModuleName().c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
         nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -1303,10 +1309,7 @@ WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& 
         return fail(D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED);
     if (force && (!D3InteractiveToken(caller.get(), callerFacts) || !D3InteractiveToken(target.get(), targetFacts)))
         return fail(D3ReviewStatus::Excluded, ERROR_ACCESS_DENIED);
-    if (force) {
-        const auto role = D3MachineRole(process.get(), selection, expectedImage);
-        if (role.status != D3ReviewStatus::IdentityOnly) return fail(role.status, role.error);
-    }
+    const ULONGLONG evidenceStarted = GetTickCount64();
     const auto holder = ObserveD3Holder(process.get(), pinned.get(), selection);
     if (holder.status != D3ReviewStatus::HolderObserved && holder.status != D3ReviewStatus::HolderNotObserved)
         return fail(holder.status, holder.error);
@@ -1343,6 +1346,8 @@ WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& 
     if (!D3InteractiveToken(currentCaller.get(), freshCaller) ||
         !D3InteractiveToken(currentTarget.get(), freshTarget))
         return fail(D3ReviewStatus::Excluded, ERROR_ACCESS_DENIED);
+    const auto role = D3MachineRole(process.get(), selection, expectedImage);
+    if (role.status != D3ReviewStatus::IdentityOnly) return fail(role.status, role.error);
     const Handle action(OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
         FALSE, selection.process.pid));
     if (!action.valid()) return fail(D3ReviewStatus::ActionDenied, GetLastError());
@@ -1355,7 +1360,14 @@ WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& 
     if (D3Image(action.get()) != expectedImage) return fail(D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA);
     // No authority crosses the worker boundary. ForceReady is a short-lived
     // technical observation, still requiring explicit human role recognition.
-    return D3Reply(D3ReviewStatus::ForceReady, ERROR_SUCCESS, &selection);
+    const auto now = GetTickCount64();
+    if (!evidenceStarted || now < evidenceStarted || now - evidenceStarted > kD3PreflightFreshMs)
+        return fail(D3ReviewStatus::Unavailable, ERROR_TIMEOUT);
+    auto ready = D3Reply(D3ReviewStatus::ForceReady, ERROR_SUCCESS, &selection);
+    // Age is measured from the beginning of the holder/role sample, not the
+    // serialization time; slow evidence collection consumes the budget.
+    ready.observedAt = evidenceStarted;
+    return ready;
 }
 } // namespace
 
@@ -1888,7 +1900,7 @@ D3ReviewResult D3ExecuteConfirmed(const std::wstring& filename, const D3Selectio
     if (protection.status != D3ReviewStatus::IdentityOnly) return protection;
     if (!D3CurrentActionContext(action.get(), selection)) return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
     if (D3Image(action.get()) != image) return {D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA};
-    if (!authorized() || D3Canceled(cancel) || !D3Fresh(confirmedFrom, 30000) || !D3Fresh(ready.observedAt, 1000))
+    if (!authorized() || D3Canceled(cancel) || !D3Fresh(confirmedFrom, 30000) || !D3Fresh(ready.observedAt, kD3PreflightFreshMs))
         return {D3ReviewStatus::Canceled, ERROR_CANCELLED};
     // Exactly one call, to the independently acquired retained object. Never
     // retry on error; an asynchronous request alone is not observed termination.
