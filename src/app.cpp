@@ -9,6 +9,7 @@
 #include "wait_observation.h"
 #include "diagnostics.h"
 #include "completion_slot.h"
+#include <cstdio>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -895,6 +896,11 @@ class App {
             // An action may have occurred even when the target is no longer visible.
             // Report the actual result and rescan; never silently drop it.
             const auto description = D3ExecutionDescription(review.observation, english_);
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+            if (regressionD3Owned_)
+                std::printf("D3 native confirmed result status=%u error=%lu\n",
+                    static_cast<unsigned>(review.observation.status), review.observation.error);
+#endif
             settingsOpen_ = true;
             MessageBoxW(window_, description.c_str(), L"LockPeek", MB_OK |
                 (review.observation.status == D3ReviewStatus::Terminated ? MB_ICONINFORMATION : MB_ICONWARNING));
@@ -1633,7 +1639,10 @@ class App {
     }
     static BOOL CALLBACK FindOwnedD3Modal(HWND dialog, LPARAM data) {
         auto& search = *reinterpret_cast<RegressionDialogSearch*>(data);
-        if (GetWindow(dialog, GW_OWNER) != search.owner || !IsWindowVisible(dialog)) return TRUE;
+        wchar_t type[32]{};
+        if (GetWindow(dialog, GW_OWNER) != search.owner || !IsWindowVisible(dialog) ||
+            !GetClassNameW(dialog, type, static_cast<int>(std::size(type))) ||
+            lstrcmpW(type, L"#32770") != 0) return TRUE;
         search.dialog = dialog;
         return FALSE;
     }
@@ -1715,6 +1724,14 @@ class App {
             click(IDOK);
             return;
         }
+        wchar_t title[256]{};
+        GetWindowTextW(dialog, title, static_cast<int>(std::size(title)));
+        std::wstring body;
+        EnumChildWindows(dialog, ReadD3ModalText, reinterpret_cast<LPARAM>(&body));
+        std::printf("D3 native unexpected dialog title=%ls stage=%d warning=%d executing=%d ok=%d yes=%d no=%d body=%ls\n",
+            title, app->regressionD3Stage_, static_cast<int>(app->regressionD3Warning_),
+            static_cast<int>(app->d3Executing_), GetDlgItem(dialog, IDOK) != nullptr,
+            GetDlgItem(dialog, IDYES) != nullptr, GetDlgItem(dialog, IDNO) != nullptr, body.c_str());
         check(false, "D3 unexpected native dialog refuses test confirmation");
         KillTimer(window, id);
         if (GetDlgItem(dialog, IDOK)) click(IDOK);
