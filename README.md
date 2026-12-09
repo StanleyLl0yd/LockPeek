@@ -44,7 +44,16 @@ Get-Content .\result.jsonl -Encoding utf8 | ForEach-Object { ConvertFrom-Json $_
 $p.ExitCode
 ~~~
 
-Exit codes: 0 = all observations complete (not proof of release); 1 = at least one incomplete/error/canceled/timeout observation; 2 = invalid input; 3 = nonordinary or unverified token; 4 = unavailable or failed stdout; 5 = internal failure. Scan work has a shared 120-second cancellation budget plus bounded worker teardown; an output consumer must drain stdout. Remaining inputs are reported canceled after cancellation. Ctrl+C/Break is supported when a console is attached; otherwise use the fixed budget. These are point-in-time observations, not live monitoring or action authority. Folder enumeration, GUI multi-selection, shared snapshot optimization and explicit bounded waiting remain planned.
+Exit codes: 0 = all observations complete (not proof of release); 1 = at least one incomplete/error/canceled/timeout observation; 2 = invalid input; 3 = nonordinary or unverified token; 4 = unavailable or failed stdout; 5 = internal failure. Scan work has a shared 120-second cancellation budget plus bounded worker teardown; an output consumer must drain stdout. Remaining inputs are reported canceled after cancellation. Ctrl+C/Break is supported when a console is attached; otherwise use the fixed budget. These are point-in-time observations, not live monitoring or action authority. GUI multi-selection, shared snapshot optimization and explicit bounded waiting remain planned.
+
+### Direct folder diagnostic CLI (next candidate)
+
+~~~powershell
+$p = Start-Process -FilePath .\LockPeek.exe -ArgumentList '--diagnose-folder "C:\Data"' -RedirectStandardOutput .\folder.jsonl -Wait -PassThru
+Get-Content .\folder.jsonl -Encoding utf8 | ForEach-Object { ConvertFrom-Json $_ }
+~~~
+
+A separate isolated worker enumerates the immediate children of an explicitly selected local fixed-drive directory (absolute supported path, no trailing slash, no drive root, no known reparse ancestors). Up to 14 regular files and 2048 directory entries, with the same shared scan budget. A schema-1 folder summary precedes individual file observations; it states enumeration errors, omitted subdirectories, skipped unsupported entries and limits. Subdirectories are outside this nonrecursive scope; handles to the directory itself are not inspected. Each selected file is scanned through the existing scanner and must match its enumerated volume and 128-bit File ID before holder evidence is attributed. Changed/unverifiable identity is an incomplete error. Enumeration and file observations are not atomic; file IDs may be reused, paths may change and directory entries can appear/disappear. Files beyond bounds or with unsupported identities are not silently reported as clear. No directory mutations or destructive actions. Exit 0 requires complete enumeration within the stated scope and complete per-file observations; exit 1 indicates incompleteness, error or cancellation. The explicit-file CLI remains unchanged.
 
 ## About, relocation and removal
 

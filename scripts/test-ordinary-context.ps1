@@ -76,10 +76,15 @@ try {
     if ($App) {
         $appExe = Join-Path $root 'LockPeek.exe'
         Copy-Item -LiteralPath (Resolve-Path -LiteralPath $App).Path -Destination $appExe
-        $first = Join-Path $temp 'first file.txt'
-        $second = Join-Path $temp 'второй файл.txt'
-        $alias = Join-Path $temp 'alias file.txt'
-        $missing = Join-Path $temp 'missing file.txt'
+        $folder = Join-Path $temp 'folder fixture'
+        New-Item -ItemType Directory -Path $folder | Out-Null
+        $first = Join-Path $folder 'first file.txt'
+        $second = Join-Path $folder 'второй файл.txt'
+        $alias = Join-Path $folder 'alias file.txt'
+        $missing = Join-Path $folder 'missing file.txt'
+        $subfolder = Join-Path $folder 'nested'
+        New-Item -ItemType Directory -Path $subfolder | Out-Null
+        Set-Content -LiteralPath (Join-Path $subfolder 'excluded.txt') -Value 'not in direct scope'
         Set-Content -LiteralPath $first -Value 'first disposable CLI fixture' -Encoding utf8
         Set-Content -LiteralPath $second -Value 'second disposable CLI fixture' -Encoding utf8
         New-Item -ItemType HardLink -Path $alias -Target $first | Out-Null
@@ -142,6 +147,41 @@ try {
             throw 'Diagnostic CLI did not reject option-like path'
         }
         Write-Host 'PASS: actual ordinary diagnostic CLI rejects action-like argument without observations'
+        $process.Dispose()
+        $process = $null
+        $folderOut = Join-Path $root 'folder.jsonl'
+        $folderErr = Join-Path $root 'folder-errors.txt'
+        $arguments = @('--cli-folder-fixture', ('"' + $appExe + '"'), ('"' + $first + '"'),
+            ('"' + $second + '"'), ('"' + $folder + '"'))
+        $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $folderOut -RedirectStandardError $folderErr -PassThru
+        if (!$process.WaitForExit(170000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw 'Ordinary folder diagnostic CLI fixture exceeded deadline'
+        }
+        if ($process.ExitCode -notin @(0,1)) { throw "Folder diagnostic CLI failed: $($process.ExitCode)" }
+        $folderRows = @(Get-Content -LiteralPath $folderOut -Encoding utf8 | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+        if ($folderRows.Count -ne 4 -or $folderRows[0].kind -ne 'folder' -or
+            $folderRows[0].path -cne $folder -or $folderRows[0].enumeration_incomplete -ne $false -or
+            $folderRows[0].files_selected -ne 3 -or $folderRows[0].subdirectories_excluded -ne 1 -or
+            $folderRows[0].recursive -ne $false -or $folderRows[0].directory_handles_inspected -ne $false) {
+            throw 'Folder diagnostic scope/summary invalid'
+        }
+        $children = @($folderRows | Select-Object -Skip 1)
+        foreach ($expected in @($first,$second,$alias)) {
+            $entry = @($children | Where-Object { $_.path -ceq $expected })
+            if ($entry.Count -ne 1 -or !$entry[0].target_identity_known -or
+                !(@($entry[0].holders | Where-Object { $_.pid -eq $process.Id -and $_.match -eq 'file_id' }).Count)) {
+                throw "Folder diagnostic missing enumerated owned file: $expected"
+            }
+        }
+        $duplicates = @($children | Where-Object { $null -ne $_.duplicate_of })
+        if ($duplicates.Count -ne 1 -or (Get-FileHash -LiteralPath $first).Hash -ne $firstHash -or
+            (Get-FileHash -LiteralPath $second).Hash -ne $secondHash) {
+            throw 'Folder diagnostic identity alias or nonmutation failed'
+        }
+        Write-Host 'PASS: actual ordinary folder CLI enumerates direct children, excludes nested scope and identifies held files/alias'
+        $folderRows | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath ($Report + '.folder.json') -Encoding utf8
     }
 } finally {
     if ($process) {

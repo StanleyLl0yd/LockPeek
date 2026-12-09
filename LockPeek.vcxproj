@@ -57,7 +57,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\main.cpp"/><ClCompile Include="src\app.cpp"/><ClCompile Include="src\scanner.cpp"/><ClCompile Include="src\diagnostic_cli.cpp"/><ClCompile Include="src\shell_integration.cpp"/><ClCompile Include="src\settings.cpp"/><ClCompile Include="src\placement.cpp"/>
-    <ClInclude Include="src\app.h"/><ClInclude Include="src\scanner.h"/><ClInclude Include="src\version.h"/><ClInclude Include="src\shell_integration.h"/><ClInclude Include="src\settings.h"/><ClInclude Include="src\placement.h"/><ClInclude Include="src\wait_observation.h"/><ClInclude Include="src\diagnostics.h"/><ClInclude Include="src\diagnostic_cli.h"/><ClInclude Include="src\completion_slot.h"/><ClInclude Include="src\integration_lock.h"/>
+    <ClInclude Include="src\app.h"/><ClInclude Include="src\scanner.h"/><ClInclude Include="src\version.h"/><ClInclude Include="src\shell_integration.h"/><ClInclude Include="src\settings.h"/><ClInclude Include="src\placement.h"/><ClInclude Include="src\wait_observation.h"/><ClInclude Include="src\diagnostics.h"/><ClInclude Include="src\diagnostic_cli.h"/><ClInclude Include="src\folder_diagnostics.h"/><ClInclude Include="src\completion_slot.h"/><ClInclude Include="src\integration_lock.h"/>
     <ResourceCompile Include="src\resources.rc" />
     <None Include="src\app.manifest" />
   </ItemGroup>

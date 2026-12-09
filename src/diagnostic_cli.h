@@ -11,5 +11,5 @@ bool DiagnosticComplete(const ScanResult& result) noexcept;
 // full precision; duplicateOf is an earlier input index or -1.
 std::string DiagnosticJsonLine(size_t index, std::wstring_view path,
                                const ScanResult& result, int duplicateOf = -1);
-int RunDiagnosticCli(std::span<const std::wstring> paths);
+int RunDiagnosticCli(std::span<const std::wstring> paths, const std::wstring& folder = {});
 }
