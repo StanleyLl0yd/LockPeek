@@ -55,7 +55,7 @@ Get-Content .\folder.jsonl -Encoding utf8 | ForEach-Object { ConvertFrom-Json $_
 
 A separate isolated worker enumerates the immediate children of an explicitly selected local fixed-drive directory (absolute supported path, no trailing slash, no drive root, no known reparse ancestors). Up to 14 regular files and 2048 directory entries, with the same shared scan budget. A schema-1 folder summary precedes individual file observations; it states enumeration errors, omitted subdirectories, skipped unsupported entries and limits. Subdirectories are outside this nonrecursive scope; handles to the directory itself are not inspected. Each selected file is scanned through the existing scanner and must match its enumerated volume and 128-bit File ID before holder evidence is attributed. Changed/unverifiable identity is an incomplete error. Enumeration and file observations are not atomic; file IDs may be reused, paths may change and directory entries can appear/disappear. Files beyond bounds or with unsupported identities are not silently reported as clear. No directory mutations or destructive actions. Exit 0 requires complete enumeration within the stated scope and complete per-file observations; exit 1 indicates incompleteness, error or cancellation. The explicit-file CLI remains unchanged.
 
-### Multi-file GUI (v0.5.2 candidate)
+### Multi-file GUI (introduced in v0.5.2)
 
 Choose two to eight files in the native file chooser or drop multiple supported files onto the main window. An independent nonresident read-only diagnostics window shows per-file progress, holder observations and uncertainty, with cancellation and a shared 120-second scan budget. Existing single-file selection and D3 remain separate; no action controls or elevation in the batch window. Use Ctrl+A/Ctrl+C inside the report to copy text. The same window can be opened explicitly with the command:
 
@@ -63,7 +63,15 @@ Choose two to eight files in the native file chooser or drop multiple supported 
 Start-Process -FilePath .\LockPeek.exe -ArgumentList '--files "C:\Data\a.txt" "C:\Data\b.txt"'
 ~~~
 
-The batch window uses separate isolated scans, not a simultaneous system snapshot. Folder GUI selection and shared-snapshot optimization remain planned.
+The batch window uses separate isolated scans, not a simultaneous system snapshot. Shared-snapshot optimization remains planned.
+
+### Folder GUI (v0.5.3 candidate)
+
+In ordinary mode use **Choose folder** in the main window or tray menu. The native Windows folder picker opens a separate read-only report using the same isolated direct-child enumeration and identity reconciliation as the folder CLI. Up to 14 files and 2048 entries; no recursion or inspection of directory handles. Progress, cancellation, limits and incomplete observations are shown. The single-file selection and actions remain separate. The same dialog is available with:
+
+~~~powershell
+Start-Process -FilePath .\LockPeek.exe -ArgumentList '--folder "C:\Data"'
+~~~
 
 ## About, relocation and removal
 
@@ -116,6 +124,6 @@ No license has been selected; do not assume permission to redistribute or relice
 
 LockPeek aims to combine the practical lock-resolution workflow of dedicated Windows unlockers with transparent diagnostics, a small portable native executable and conservative action boundaries. The intended audience is Windows users and IT administrators who want to identify file holders, understand uncertainty and resolve a lock without installing a larger utility suite.
 
-The capabilities of the checked-out source are described above; see the linked release notes for the actual published version. Planned improvements beyond the checked-out source include folder GUI selection, shared-snapshot efficiency, explicit bounded waiting, improved resolution workflows and client compatibility. Any operation that changes a file or another process requires a separate, explicit, appropriately verified user action; no automatic or bulk destructive actions. Foreign-handle closure is not a promised feature.
+The capabilities of the checked-out source are described above; see the linked release notes for the actual published version. Planned improvements beyond the checked-out source include shared-snapshot efficiency, explicit bounded waiting, improved resolution workflows and client compatibility. Any operation that changes a file or another process requires a separate, explicit, appropriately verified user action; no automatic or bulk destructive actions. Foreign-handle closure is not a promised feature.
 
 The [roadmap](ROADMAP.md#product-first-delivery-priorities) defines delivery priorities and known product gaps. [Development instructions](AGENTS.md) define the engineering strategy. LockHunter, PowerToys File Locksmith and other tools are reference points, not a feature-parity mandate or evidence of comparative performance.

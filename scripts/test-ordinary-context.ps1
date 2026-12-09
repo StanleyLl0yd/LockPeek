@@ -224,6 +224,25 @@ try {
             (Get-FileHash -LiteralPath $second).Hash -ne $secondHash) {
             throw 'Actual ordinary batch GUI fixture failed or changed files'
         }
+        $process.Dispose()
+        $process = $null
+        $folderGuiOut = Join-Path $root 'folder-gui.txt'
+        $folderGuiErr = Join-Path $root 'folder-gui-errors.txt'
+        $arguments = @('--folder-gui-fixture', ('"' + $appExe + '"'), ('"' + $first + '"'),
+            ('"' + $second + '"'), ('"' + $alias + '"'), ('"' + $folder + '"'))
+        $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $folderGuiOut -RedirectStandardError $folderGuiErr -PassThru
+        if (!$process.WaitForExit(170000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw 'Ordinary folder GUI fixture exceeded deadline'
+        }
+        $folderGui = Get-Content -LiteralPath $folderGuiOut
+        $folderGui | Write-Host
+        if ($process.ExitCode -ne 0 -or $folderGui -notcontains 'FOLDER GUI FAILURES: 0' -or
+            (Get-FileHash -LiteralPath $first).Hash -ne $firstHash -or
+            (Get-FileHash -LiteralPath $second).Hash -ne $secondHash) {
+            throw 'Actual ordinary folder GUI fixture failed or changed files'
+        }
     }
 } finally {
     if ($process) {
