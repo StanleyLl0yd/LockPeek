@@ -74,3 +74,13 @@ Release history and verified hashes are available from the release pages. [0.1.1
 See [roadmap](ROADMAP.md), [architecture](docs/ARCHITECTURE.md), [testing](docs/TESTING.md) and [known limitations](docs/LIMITATIONS.md).
 
 No license has been selected; do not assume permission to redistribute or relicense the sources.
+
+## Product direction
+
+**Find. Understand. Unlock.**
+
+LockPeek aims to combine the practical lock-resolution workflow of dedicated Windows unlockers with transparent diagnostics, a small portable native executable and conservative action boundaries. The intended audience is Windows users and IT administrators who want to identify file holders, understand uncertainty and resolve a lock without installing a larger utility suite.
+
+The capabilities of the checked-out source are described above; see the linked release notes for the actual published version. Planned improvements are not shipped features: folder and multi-file diagnostics, a read-only diagnostic CLI, improved resolution workflows and client compatibility. Any operation that changes a file or another process requires a separate, explicit, appropriately verified user action; no automatic or bulk destructive actions. Foreign-handle closure is not a promised feature.
+
+The [roadmap](ROADMAP.md#product-first-delivery-priorities) defines delivery priorities and known product gaps. [Development instructions](AGENTS.md) define the engineering strategy. LockHunter, PowerToys File Locksmith and other tools are reference points, not a feature-parity mandate or evidence of comparative performance.
