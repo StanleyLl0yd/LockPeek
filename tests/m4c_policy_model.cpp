@@ -1185,6 +1185,43 @@ int M4DOwnedClosureTests() {
         WaitForSingleObject(retained.value, 10000) == WAIT_OBJECT_0 &&
         GetExitCodeProcess(retained.value, &exitCode) && exitCode == 0,
         "child independently confirms target invalid and distinct control intact");
+    if (!failures) {
+        // Separate self-only failure fixture; never retry the remote operation.
+        OwnedReference source(open(targetPath));
+        const OwnedReference reference(duplicateLocal(source.value));
+        const OwnedReference localControl(open(controlPath));
+        const OwnedReference nonProcess(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        lockpeek::TargetIdentity sourceId{}, controlId{};
+        const bool setup = source.good() && reference.good() && nonProcess.good() &&
+            FixtureIdentity(source.value, sourceId) && sourceId == expected &&
+            compare(source.value, reference.value) &&
+            FixtureIdentity(localControl.value, controlId) && controlId == unrelated &&
+            CurrentContext(token.value) == Context::Ordinary;
+        check(setup, "separate self-only failure fixture has exact disposable references");
+        if (setup) {
+            const HANDLE localSlot = source.value;
+            source.value = nullptr; // do not close a slot after an uncertain operation
+            HANDLE unexpected = nullptr;
+            const BOOL returnedOk = DuplicateHandle(GetCurrentProcess(), localSlot,
+                nonProcess.value, &unexpected, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+            const DWORD returnedError = returnedOk ? ERROR_SUCCESS : GetLastError();
+            DWORD flags = 0;
+            const bool present = GetHandleInformation(localSlot, &flags) != FALSE;
+            const DWORD slotError = present ? ERROR_SUCCESS : GetLastError();
+            lockpeek::TargetIdentity afterId{}, afterControl{};
+            const bool absent = !present && slotError == ERROR_INVALID_HANDLE;
+            const bool same = present && compare(localSlot, reference.value) &&
+                FixtureIdentity(localSlot, afterId) && afterId == sourceId;
+            if (same) source.value = localSlot; // reclaim only verified local reference
+            std::printf("D4 SELF FAILURE returned=%d error=%lu source=%s slotError=%lu; no retry\n",
+                returnedOk != FALSE, returnedError, absent ? "absent" : same ? "retained" : "unknown", slotError);
+            check(!returnedOk && returnedError != ERROR_SUCCESS && !unexpected,
+                "self-only operation reports failure for a non-process destination");
+            check((absent || same) &&
+                FixtureIdentity(localControl.value, afterControl) && afterControl == controlId,
+                "independent self-only observation classifies actual source state and intact control");
+        }
+    }
     std::printf("D4 OWNED BASELINE FAILURES: %d\n", failures);
     return failures;
 }
