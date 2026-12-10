@@ -547,7 +547,7 @@ struct BatchState {
     bool english;
     Theme theme;
     DialogPalette palette;
-    volatile LONG cancel = 0, budgetExpired = 0;
+    volatile LONG cancel = 0, budgetExpired = 0, userCanceled = 0;
     std::thread worker;
     std::mutex mutex;
     std::wstring report;
@@ -629,11 +629,16 @@ struct BatchState {
                 CheckBudget();
                 if (Canceled()) { result.canceled = true; result.partial = true; }
                 if (result.canceled && InterlockedCompareExchange(&budgetExpired, 0, 0)) result.timeout = true;
+                const bool interrupted = result.canceled || result.timeout;
+                const bool explicitCancel = result.canceled && InterlockedCompareExchange(&userCanceled, 0, 0);
+                if (interrupted) result.hits.clear();
                 if (!folder.empty()) ReconcileFolderObservation(result, enumeration.wire, i);
                 std::wstring line = L"\r\n" + std::to_wstring(i + 1) + L". " + SafeBatchText(active[i]) + L"\r\n";
                 const bool complete = DiagnosticComplete(result);
-                if (result.timeout) line += Text(L"Timed out; result incomplete.", L"Лимит времени; результат неполный.");
-                else if (result.canceled) line += Text(L"Canceled; result incomplete.", L"Отменено; результат неполный.");
+                if (explicitCancel || (result.canceled && !result.timeout)) {
+                    line += Text(L"Canceled; result incomplete.", L"Отменено; результат неполный.");
+                    if (result.timeout) line += Text(L" Time limit also reached.", L" Также достигнут лимит времени.");
+                } else if (result.timeout) line += Text(L"Timed out; result incomplete.", L"Лимит времени; результат неполный.");
                 else if (result.win32Error || result.ntstatus) {
                     line += Text(L"Scan error; result incomplete.", L"Ошибка проверки; результат неполный.");
                     line += L" (Win32 " + std::to_wstring(result.win32Error) +
@@ -662,7 +667,10 @@ struct BatchState {
                     DiagnosticIdentityKnown(result) && !result.win32Error && !result.ntstatus &&
                     !result.canceled && !result.timeout)
                     inspected.push_back(active[i]);
-                line += Text(L"Observed holders: ", L"Наблюдаемые процессы: ") + std::to_wstring(result.hits.size()) + L"\r\n";
+                if (interrupted)
+                    line += Text(L"Holder observation not published for interrupted scan.\r\n",
+                                 L"Наблюдение процессов прерванной проверки не опубликовано.\r\n");
+                else line += Text(L"Observed holders: ", L"Наблюдаемые процессы: ") + std::to_wstring(result.hits.size()) + L"\r\n";
                 for (const auto& hit : result.hits) {
                     line += L"  PID " + std::to_wstring(hit.pid);
                     if (!hit.creation) line += Text(L" (unverified process identity)", L" (идентичность процесса не подтверждена)");
@@ -851,6 +859,7 @@ INT_PTR CALLBACK BatchDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) 
             done = state->done; complete = state->allComplete; failed = state->failed;
         }
         if (done) { EndDialog(dialog, failed ? 5 : (complete ? 0 : 1)); return TRUE; }
+        InterlockedExchange(&state->userCanceled, 1);
         InterlockedExchange(&state->cancel, 1);
         if (!state->stopping) {
             state->stopping = true;
