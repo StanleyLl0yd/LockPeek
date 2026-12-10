@@ -51,14 +51,22 @@ jobs:
           $sourceId = $null
           for ($attempt = 0; $attempt -lt 90; $attempt++) {
             $runs = Read-GitHubJson -Arguments @('api', '--method', 'GET',
-              "repos/$repo/actions/workflows/windows.yml/runs",
+              "repos/$repo/actions/runs",
               '-f', "head_sha=$sourceSha", '-f', 'event=pull_request',
-              '-f', 'status=success', '-f', 'per_page=20')
+              '-f', 'per_page=100')
             $qualified = @($runs.workflow_runs | Where-Object {
+              $_.path -ceq '.github/workflows/windows.yml' -and
               $_.head_sha -ceq $sourceSha -and $_.head_branch -ceq $env:SOURCE_BRANCH -and
+              $_.event -ceq 'pull_request' -and
               $_.status -ceq 'completed' -and $_.conclusion -ceq 'success'
             })
             if ($qualified.Count) { $sourceId = [string]$qualified[0].id; break }
+            if ($attempt -eq 0 -or $attempt % 15 -eq 14) {
+              Write-Host "Exact-head run discovery: attempt $($attempt + 1), returned $(@($runs.workflow_runs).Count), qualified $($qualified.Count)"
+              $runs.workflow_runs | ForEach-Object {
+                Write-Host "Run $($_.id) path=$($_.path) status=$($_.status) conclusion=$($_.conclusion)"
+              }
+            }
             Start-Sleep -Seconds 10
           }
           if (!$sourceId) { throw 'No successful exact-head Windows native CI PR run found' }
