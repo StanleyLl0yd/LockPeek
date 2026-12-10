@@ -2277,8 +2277,74 @@ bool ReportOwnedGuiHandleTypes(HWND window, const Child& child, const char* labe
     return OwnsLiveGui(child, window) && ReportHandleTypes(child.p, label, scans) && OwnsLiveGui(child, window);
 }
 
+struct ThreadObservation {
+    DWORD id = 0;
+    ULONGLONG creation = 0;
+    uintptr_t start = 0;
+};
+struct ThreadObservations {
+    std::array<ThreadObservation, 128> entries{};
+    size_t count = 0;
+    bool valid = false;
+};
+bool AddThreadObservation(ThreadObservations& observations, ThreadObservation entry) {
+    if (!entry.id || !entry.creation || observations.count >= observations.entries.size()) return false;
+    for (size_t i = 0; i < observations.count; ++i)
+        if (observations.entries[i].id == entry.id) return false;
+    observations.entries[observations.count++] = entry;
+    return true;
+}
+bool HasThreadObservation(const ThreadObservations& observations, const ThreadObservation& entry) {
+    for (size_t i = 0; i < observations.count; ++i)
+        if (observations.entries[i].id == entry.id &&
+            observations.entries[i].creation == entry.creation) return true;
+    return false;
+}
+struct ThreadChanges {
+    size_t retained = 0, added = 0, absent = 0, addedStartGroups = 0, unknownStarts = 0;
+};
+ThreadChanges CompareThreadObservations(const ThreadObservations& before,
+                                        const ThreadObservations& after) {
+    ThreadChanges result{};
+    for (size_t i = 0; i < before.count; ++i)
+        if (!HasThreadObservation(after, before.entries[i])) ++result.absent;
+    for (size_t i = 0; i < after.count; ++i) {
+        const auto& entry = after.entries[i];
+        if (HasThreadObservation(before, entry)) {
+            ++result.retained;
+            continue;
+        }
+        ++result.added;
+        if (!entry.start) {
+            ++result.unknownStarts;
+            continue;
+        }
+        bool counted = false;
+        for (size_t j = 0; j < i; ++j)
+            if (after.entries[j].start == entry.start &&
+                !HasThreadObservation(before, after.entries[j])) {
+                counted = true;
+                break;
+            }
+        if (!counted) ++result.addedStartGroups;
+    }
+    return result;
+}
+bool ReportThreadChanges(const ThreadObservations& before, const ThreadObservations& after,
+                         const char* comparison, unsigned scans) {
+    if (!before.valid || !after.valid) {
+        std::printf("SOAK thread-lifecycle unavailable comparison=%s scans=%u\n", comparison, scans);
+        return false;
+    }
+    const auto changes = CompareThreadObservations(before, after);
+    std::printf("SOAK thread-lifecycle comparison=%s scans=%u retained=%zu added=%zu absent=%zu added_start_groups=%zu unknown_starts=%zu\n",
+        comparison, scans, changes.retained, changes.added, changes.absent,
+        changes.addedStartGroups, changes.unknownStarts);
+    return true;
+}
 bool ReportOwnedGuiThreadCount(HWND window, const Child& child, const char* stage,
-                               unsigned scans, DWORD observed) {
+                               unsigned scans, DWORD observed, ThreadObservations& observations) {
+    observations = {};
     if (!OwnsLiveGui(child, window)) {
         std::printf("SOAK thread-count unavailable stage=%s scans=%u identity\n", stage, scans);
         return false;
@@ -2292,6 +2358,37 @@ bool ReportOwnedGuiThreadCount(HWND window, const Child& child, const char* stag
     }
     PSS_THREAD_INFORMATION info{};
     const DWORD query = PssQuerySnapshot(snapshot, PSS_QUERY_THREAD_INFORMATION, &info, sizeof(info));
+    DWORD walk = ERROR_INVALID_DATA;
+    size_t walked = 0, exited = 0;
+    if (query == ERROR_SUCCESS && info.ThreadsCaptured && !info.ContextLength &&
+        info.ThreadsCaptured <= observations.entries.size()) {
+        HPSSWALK marker = nullptr;
+        walk = PssWalkMarkerCreate(nullptr, &marker);
+        if (walk == ERROR_SUCCESS) {
+            for (;;) {
+                PSS_THREAD_ENTRY entry{};
+                walk = PssWalkSnapshot(snapshot, PSS_WALK_THREADS, marker, &entry, sizeof(entry));
+                if (walk != ERROR_SUCCESS) break;
+                if (++walked > info.ThreadsCaptured || entry.ProcessId != child.pid ||
+                    entry.SizeOfContextRecord) {
+                    walk = ERROR_INVALID_DATA;
+                    break;
+                }
+                if ((entry.Flags & PSS_THREAD_FLAGS_TERMINATED) || FileTimeTicks(entry.ExitTime)) {
+                    ++exited;
+                    continue;
+                }
+                if (!AddThreadObservation(observations, {entry.ThreadId, FileTimeTicks(entry.CreateTime),
+                        reinterpret_cast<uintptr_t>(entry.Win32StartAddress)})) {
+                    walk = ERROR_INVALID_DATA;
+                    break;
+                }
+            }
+            const DWORD markerError = PssWalkMarkerFree(marker);
+            if (walk == ERROR_NO_MORE_ITEMS)
+                walk = walked == info.ThreadsCaptured ? markerError : ERROR_INVALID_DATA;
+        }
+    }
     const DWORD released = PssFreeSnapshot(GetCurrentProcess(), snapshot);
     if (query != ERROR_SUCCESS || released != ERROR_SUCCESS || !info.ThreadsCaptured ||
         info.ContextLength || !OwnsLiveGui(child, window)) {
@@ -2301,8 +2398,15 @@ bool ReportOwnedGuiThreadCount(HWND window, const Child& child, const char* stag
     }
     std::printf("SOAK thread-count stage=%s scans=%u toolhelp=%lu pss=%lu\n",
                 stage, scans, observed, info.ThreadsCaptured);
+    observations.valid = walk == ERROR_SUCCESS && observations.count != 0;
+    if (observations.valid)
+        std::printf("SOAK thread-lifecycle stage=%s scans=%u active=%zu terminated=%zu\n",
+                    stage, scans, observations.count, exited);
+    else
+        std::printf("SOAK thread-lifecycle unavailable stage=%s scans=%u walk_error=%lu\n",
+                    stage, scans, walk);
     std::fflush(stdout);
-    return true;
+    return observations.valid;
 }
 
 bool AttributionScmQuery() {
@@ -2437,6 +2541,27 @@ bool LastFivePrivateIncreasing(const std::array<SIZE_T, 5>& history, size_t samp
     return true;
 }
 void GuiSoakScreeningTests() {
+    ThreadObservations before{}, after{};
+    Check(AddThreadObservation(before, {1, 100, 10}) &&
+          AddThreadObservation(before, {2, 200, 20}) &&
+          AddThreadObservation(after, {1, 100, 10}) &&
+          AddThreadObservation(after, {2, 201, 30}) &&
+          AddThreadObservation(after, {3, 300, 30}) &&
+          AddThreadObservation(after, {4, 400, 0}),
+          "thread observation admits valid sample identities");
+    const auto changes = CompareThreadObservations(before, after);
+    Check(changes.retained == 1 && changes.added == 3 && changes.absent == 1 &&
+          changes.addedStartGroups == 1 && changes.unknownStarts == 1,
+          "thread lifecycle separates reused ID, added groups and unknown starts");
+    Check(!AddThreadObservation(after, {2, 999, 99}) &&
+          !AddThreadObservation(after, {0, 100, 10}) &&
+          !AddThreadObservation(after, {5, 0, 10}),
+          "thread observation refuses ambiguous or missing identities");
+    ThreadObservations full{};
+    full.count = full.entries.size();
+    Check(!AddThreadObservation(full, {99, 99, 99}), "thread observation rejects capacity overflow");
+    Check(!ReportThreadChanges(before, after, "invalid-fixture", 0),
+          "thread lifecycle refuses unavailable snapshots");
     GuiSoakSample baseline{};
     baseline.gui = {100, 40, 30};
     baseline.threads = 3;
@@ -2509,6 +2634,9 @@ void GuiResourceSoak(HWND window, const Child& child, ResourceSoak mode,
     if (!warmed) return;
     PrintGuiSoakSample("baseline", 0, 0, baseline);
     Check(ReportOwnedGuiHandleTypes(window, child, "baseline", 0), "resource soak baseline owned handle-type diagnostics");
+    ThreadObservations baselineThreads{};
+    const bool baselineObserved = ReportOwnedGuiThreadCount(window, child, "baseline", 0,
+        baseline.threads, baselineThreads);
     const ULONGLONG start = GetTickCount64();
     ULONGLONG lastSample = start;
     unsigned scans = 0;
@@ -2548,7 +2676,11 @@ void GuiResourceSoak(HWND window, const Child& child, ResourceSoak mode,
             Check(ReportOwnedGuiHandleTypes(window, child, "sample", scans),
                   "resource soak sample owned handle-type diagnostics");
             if (!bounded) {
-                bool observed = ReportOwnedGuiThreadCount(window, child, "failure", scans, sample.threads);
+                ThreadObservations failureThreads{};
+                const bool failureObserved = ReportOwnedGuiThreadCount(window, child, "failure", scans,
+                    sample.threads, failureThreads);
+                const bool failureCompared = ReportThreadChanges(baselineThreads, failureThreads, "baseline-failure", scans);
+                bool observed = baselineObserved && failureObserved && failureCompared;
                 unsigned followups = 0;
                 for (DWORD delay : {10000UL, 50000UL}) {
                     Sleep(delay);
@@ -2560,8 +2692,12 @@ void GuiResourceSoak(HWND window, const Child& child, ResourceSoak mode,
                     PrintGuiSoakSample("failure-followup", scans, GetTickCount64() - start, followup);
                     Check(ReportOwnedGuiHandleTypes(window, child, "failure-followup", scans),
                           "resource soak follow-up owned handle-type diagnostics");
-                    const bool countReported = ReportOwnedGuiThreadCount(window, child, "failure-followup", scans, followup.threads);
-                    observed = observed && countReported;
+                    ThreadObservations idleThreads{};
+                    const bool countReported = ReportOwnedGuiThreadCount(window, child, "failure-followup", scans,
+                        followup.threads, idleThreads);
+                    const bool baselineCompared = ReportThreadChanges(baselineThreads, idleThreads, "baseline-idle", scans);
+                    const bool failureIdleCompared = ReportThreadChanges(failureThreads, idleThreads, "failure-idle", scans);
+                    observed = observed && countReported && baselineCompared && failureIdleCompared;
                     ++followups;
                 }
                 if (fixtureObserved && injected && observed && followups == 2) *fixtureObserved = true;
@@ -2824,13 +2960,15 @@ BOOL CALLBACK FindBatchWindow(HWND window, LPARAM data) {
 }
 bool ReadBatchReport(HWND window, std::wstring& text) {
     const HWND edit = GetDlgItem(window, 326);
-    DWORD_PTR length = 0, copied = 0;
+    DWORD_PTR length = 0, copied = 0, currentLength = 0;
     if (!edit || !(GetWindowLongPtrW(edit, GWL_STYLE) & ES_READONLY) ||
         !SendMessageTimeoutW(edit, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &length) ||
         length >= 2000000) return false;
     text.assign(static_cast<size_t>(length) + 1, L'\0');
     if (!SendMessageTimeoutW(edit, WM_GETTEXT, text.size(), reinterpret_cast<LPARAM>(text.data()),
-        SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &copied) || copied > length) return false;
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &copied) || copied > length ||
+        !SendMessageTimeoutW(edit, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                            1000, &currentLength) || currentLength != copied) return false;
     text.resize(static_cast<size_t>(copied));
     return true;
 }
@@ -2842,6 +2980,7 @@ bool AwaitBatchReport(const Child& child, BatchWindowSearch& search, std::wstrin
         if (!search.window) EnumWindows(FindBatchWindow, reinterpret_cast<LPARAM>(&search));
         DWORD owner = 0;
         if (search.window && GetWindowThreadProcessId(search.window, &owner) && owner == child.pid &&
+            (!requireFinished || IsWindowEnabled(GetDlgItem(search.window, 329))) &&
             ReadBatchReport(search.window, report)) {
             if (!requireFinished || report.starts_with(L"Finished: " + suffix) ||
                 report.starts_with(L"Завершено: " + suffix)) return true;
@@ -3001,12 +3140,12 @@ int FolderGuiFixture(wchar_t** argv) {
     const bool finished = AwaitBatchReport(child, search, report, 145000, true, 3);
     Check(finished, "actual ordinary folder GUI completes three direct file observations");
     if (finished) {
-        Check((report.find(L"Subdirectories excluded: 1") != std::wstring::npos ||
-               report.find(L"Исключено подпапок: 1") != std::wstring::npos) &&
-              report.find(L"excluded.txt") == std::wstring::npos &&
-              (report.find(L"Same file identity as an earlier entry.") != std::wstring::npos ||
-               report.find(L"Тот же идентификатор файла, что у предыдущей записи.") != std::wstring::npos),
-              "actual folder GUI reports direct scope and identity alias");
+        const bool directScope = (report.find(L"Subdirectories excluded: 1") != std::wstring::npos ||
+            report.find(L"Исключено подпапок: 1") != std::wstring::npos) &&
+            report.find(L"excluded.txt") == std::wstring::npos;
+        const bool alias = report.find(L"Same file identity as an earlier entry.") != std::wstring::npos ||
+            report.find(L"Тот же идентификатор файла, что у предыдущей записи.") != std::wstring::npos;
+        Check(directScope && alias, "actual folder GUI reports direct scope and identity alias");
         const auto marker = L"PID " + std::to_wstring(GetCurrentProcessId()) + L" [File ID]";
         std::vector<size_t> positions;
         for (int i = 3; i <= 5; ++i) positions.push_back(report.find(argv[i]));
@@ -3018,6 +3157,9 @@ int FolderGuiFixture(wchar_t** argv) {
             holders = hit != std::wstring::npos && (i + 1 == positions.size() || hit < positions[i + 1]);
         }
         Check(holders, "actual folder GUI attributes held files to their matching identities");
+        if (!(directScope && alias && holders))
+            std::fwprintf(stderr, L"Folder report: direct=%d alias=%d holders=%d length=%zu report=%ls\n",
+                          directScope, alias, holders, report.size(), report.c_str());
         DWORD_PTR count = 0;
         const HWND picker = GetDlgItem(search.window, 327);
         Check(picker && IsWindowEnabled(picker) && !IsWindowEnabled(GetDlgItem(search.window, 328)) &&
