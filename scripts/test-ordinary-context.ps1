@@ -350,6 +350,27 @@ try {
         Copy-Item -LiteralPath $benchmarkReport -Destination ($Report + '.benchmark.json')
         Write-Host 'PASS: actual ordinary benchmark records same-binary three-file comparison'
         if (!$menuPassed) { throw 'Actual ordinary Explorer menu fixture failed' }
+        $process.Dispose()
+        $process = $null
+        $waitScript = Join-Path $root 'test-wait-transitions.ps1'
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'test-wait-transitions.ps1') -Destination $waitScript
+        $transitionOut = Join-Path $root 'wait-transitions.txt'
+        $transitionErr = Join-Path $root 'wait-transitions-errors.txt'
+        $arguments = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
+            ('"' + $waitScript + '"'),'-Exe',('"' + $appExe + '"'),'-ExpectedSha256',$appHash)
+        $process = Start-Process -FilePath $powershell -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp; PSModulePath = $systemModules } -RedirectStandardOutput $transitionOut -RedirectStandardError $transitionErr -PassThru
+        if (!$process.WaitForExit(100000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw 'Ordinary wait transition fixture exceeded deadline'
+        }
+        $transitionResults = @(Get-Content -LiteralPath $transitionOut -Encoding utf8)
+        $transitionResults | Write-Host
+        Get-Content -LiteralPath $transitionErr | Write-Host
+        $transitionResults | Set-Content -LiteralPath ($Report + '.wait-transitions.txt') -Encoding utf8
+        if ($process.ExitCode -ne 0 -or $transitionResults -notcontains 'WAIT TRANSITION FAILURES: 0') {
+            throw 'Actual ordinary wait transition fixture failed'
+        }
     }
 } finally {
     if ($process) {
