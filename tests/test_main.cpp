@@ -2824,13 +2824,15 @@ BOOL CALLBACK FindBatchWindow(HWND window, LPARAM data) {
 }
 bool ReadBatchReport(HWND window, std::wstring& text) {
     const HWND edit = GetDlgItem(window, 326);
-    DWORD_PTR length = 0, copied = 0;
+    DWORD_PTR length = 0, copied = 0, currentLength = 0;
     if (!edit || !(GetWindowLongPtrW(edit, GWL_STYLE) & ES_READONLY) ||
         !SendMessageTimeoutW(edit, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &length) ||
         length >= 2000000) return false;
     text.assign(static_cast<size_t>(length) + 1, L'\0');
     if (!SendMessageTimeoutW(edit, WM_GETTEXT, text.size(), reinterpret_cast<LPARAM>(text.data()),
-        SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &copied) || copied > length) return false;
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &copied) || copied > length ||
+        !SendMessageTimeoutW(edit, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                            1000, &currentLength) || currentLength != copied) return false;
     text.resize(static_cast<size_t>(copied));
     return true;
 }
@@ -2842,6 +2844,7 @@ bool AwaitBatchReport(const Child& child, BatchWindowSearch& search, std::wstrin
         if (!search.window) EnumWindows(FindBatchWindow, reinterpret_cast<LPARAM>(&search));
         DWORD owner = 0;
         if (search.window && GetWindowThreadProcessId(search.window, &owner) && owner == child.pid &&
+            (!requireFinished || IsWindowEnabled(GetDlgItem(search.window, 329))) &&
             ReadBatchReport(search.window, report)) {
             if (!requireFinished || report.starts_with(L"Finished: " + suffix) ||
                 report.starts_with(L"Завершено: " + suffix)) return true;
@@ -3001,12 +3004,12 @@ int FolderGuiFixture(wchar_t** argv) {
     const bool finished = AwaitBatchReport(child, search, report, 145000, true, 3);
     Check(finished, "actual ordinary folder GUI completes three direct file observations");
     if (finished) {
-        Check((report.find(L"Subdirectories excluded: 1") != std::wstring::npos ||
-               report.find(L"Исключено подпапок: 1") != std::wstring::npos) &&
-              report.find(L"excluded.txt") == std::wstring::npos &&
-              (report.find(L"Same file identity as an earlier entry.") != std::wstring::npos ||
-               report.find(L"Тот же идентификатор файла, что у предыдущей записи.") != std::wstring::npos),
-              "actual folder GUI reports direct scope and identity alias");
+        const bool directScope = (report.find(L"Subdirectories excluded: 1") != std::wstring::npos ||
+            report.find(L"Исключено подпапок: 1") != std::wstring::npos) &&
+            report.find(L"excluded.txt") == std::wstring::npos;
+        const bool alias = report.find(L"Same file identity as an earlier entry.") != std::wstring::npos ||
+            report.find(L"Тот же идентификатор файла, что у предыдущей записи.") != std::wstring::npos;
+        Check(directScope && alias, "actual folder GUI reports direct scope and identity alias");
         const auto marker = L"PID " + std::to_wstring(GetCurrentProcessId()) + L" [File ID]";
         std::vector<size_t> positions;
         for (int i = 3; i <= 5; ++i) positions.push_back(report.find(argv[i]));
@@ -3018,6 +3021,9 @@ int FolderGuiFixture(wchar_t** argv) {
             holders = hit != std::wstring::npos && (i + 1 == positions.size() || hit < positions[i + 1]);
         }
         Check(holders, "actual folder GUI attributes held files to their matching identities");
+        if (!(directScope && alias && holders))
+            std::fwprintf(stderr, L"Folder report: direct=%d alias=%d holders=%d length=%zu report=%ls\n",
+                          directScope, alias, holders, report.size(), report.c_str());
         DWORD_PTR count = 0;
         const HWND picker = GetDlgItem(search.window, 327);
         Check(picker && IsWindowEnabled(picker) && !IsWindowEnabled(GetDlgItem(search.window, 328)) &&
