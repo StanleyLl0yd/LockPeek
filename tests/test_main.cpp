@@ -2409,6 +2409,12 @@ bool ReportOwnedGuiThreadCount(HWND window, const Child& child, const char* stag
     return observations.valid;
 }
 
+bool ReportOwnedGuiThreadCount(HWND window, const Child& child, const char* stage,
+                               unsigned scans, DWORD observed) {
+    ThreadObservations observations{};
+    return ReportOwnedGuiThreadCount(window, child, stage, scans, observed, observations);
+}
+
 bool AttributionScmQuery() {
     const SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
     if (!scm) return false;
