@@ -313,4 +313,4 @@ Exact-main #66 postmerge native 48596188969/job149329373972 failed the folder di
 
 ## Waiting identity provenance (v0.5.9 candidate)
 
-The native GUI wait-state regression covers path-only holder evidence before the first verified identity, a later positive identity pin, absence and counter-only partial absence, subsequent replacement, and reset on a new explicit wait. A later pin remains useful for detecting replacement but cannot strengthen the earlier path-only observation. This is a deterministic state regression, not a clean-client acceptance result. The CLI already requires a verified identity and remains unchanged.
+The native GUI wait-state regression covers path-only holder evidence before and after the first verified identity, a later positive identity pin, absence and counter-only partial absence, subsequent replacement, and reset on a new explicit wait. A later pin remains useful for detecting replacement but cannot strengthen the earlier path-only observation. This is a deterministic state regression, not a clean-client acceptance result. The CLI already requires a verified identity and remains unchanged.

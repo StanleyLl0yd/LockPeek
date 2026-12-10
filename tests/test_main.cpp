@@ -1137,6 +1137,10 @@ void UnitTests() {
         history.Begin(verified);
         Check(history.OriginalVerified() && !history.unverifiedMatches,
               "new explicit waiting session resets path-only history");
+        history.ObserveMatches(heuristic);
+        Check(history.pinned && !history.OriginalVerified(), "path-only matches after a pin also retain uncertainty");
+        Check(lockpeek::EvaluateWaitObservation(true, true, history, verified) == WaitObservation::MissingUnpinned,
+              "absence after an intervening unverifiable match is not original-file evidence");
         history.Begin(ScanResult{});
         history.ObserveMatches(heuristic);
         verified.hits.push_back({321, 0, Match::FileId, {}});

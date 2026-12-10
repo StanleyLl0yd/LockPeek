@@ -15,7 +15,7 @@ struct WaitIdentityHistory {
     void ObserveMatches(const ScanResult& result) noexcept {
         if (result.hits.empty()) return;
         if (!result.targetIdentityAvailable) {
-            if (!pinned) unverifiedMatches = true;
+            unverifiedMatches = true;
         } else if (!pinned) {
             pinned = true;
             volume = result.targetVolume;

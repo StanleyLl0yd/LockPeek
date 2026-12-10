@@ -596,8 +596,8 @@ class App {
         case WaitObservation::PartialUnpinned:
             summary = Text(L"No matching handles visible at this path",
                            L"По этому пути совпадающих дескрипторов не видно");
-            details = Text(L"Scan incomplete and original file identity unknown. It may still be held or replaced.",
-                           L"Проверка неполная, исходный файл не опознан. Он мог измениться или всё ещё удерживаться.");
+            details = Text(L"Scan incomplete; earlier matches could not all be linked to the original file. It may still be held or replaced.",
+                           L"Проверка неполная: не все прежние совпадения связаны с исходным файлом. Он мог быть заменён или всё ещё удерживаться.");
             break;
         case WaitObservation::MissingPinned:
             details = Text(L"Release cannot be guaranteed; deletion may still be blocked.",
@@ -606,8 +606,8 @@ class App {
         case WaitObservation::MissingUnpinned:
             summary = Text(L"No matching handles visible at this path",
                            L"По этому пути совпадающих дескрипторов не видно");
-            details = Text(L"The original file identity could not be verified; it may have changed.",
-                           L"Исходная идентичность файла не подтверждена. Он мог измениться.");
+            details = Text(L"Earlier matches could not all be linked to the original file; the path may have changed.",
+                           L"Не все прежние совпадения связаны с исходным файлом. Файл по этому пути мог быть заменён.");
             break;
         default: break;
         }
