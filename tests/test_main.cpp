@@ -1119,6 +1119,9 @@ void UnitTests() {
     observed.truncated = false;
     observed.win32Error = ERROR_ACCESS_DENIED;
     Check(!NoMatchingHandlesObserved(observed), "waiting ignores error scans");
+    observed.win32Error = ERROR_SUCCESS;
+    observed.ntstatus = 0xC0000001u;
+    Check(!NoMatchingHandlesObserved(observed), "waiting ignores NTSTATUS-only failed observations");
     ScanResult invalidMetadata{};
     invalidMetadata.hits.push_back({0, 0, Match::Path, {}});
     PopulateProcessNames(invalidMetadata);
@@ -1460,6 +1463,17 @@ void IntegrationTests() {
                   "verified SeDebugPrivilege uses elevated parallel scan");
             Check(single.targetIdentityAvailable, "test target identity captured across IPC");
             failures += M4COwnedHolderEvidenceTests(path, a.p, a.pid, single);
+            constexpr wchar_t confirmFault[] = L"LOCKPEEK_TEST_SCAN_FAULT";
+            if (SetEnvironmentVariableW(confirmFault, L"confirm-fail")) {
+                const auto failed = lockpeek::RunIsolatedScan(path, nullptr);
+                Check(SetEnvironmentVariableW(confirmFault, nullptr) != FALSE,
+                    "clear test-only confirmation failure mode");
+                Check(failed.win32Error && failed.ntstatus == 0xC0000001u && failed.partial &&
+                    failed.targetIdentityAvailable && failed.hits.empty() &&
+                    !lockpeek::NoMatchingHandlesObserved(failed) &&
+                    WaitForSingleObject(a.p, 0) == WAIT_TIMEOUT,
+                    "failed fresh snapshot discards owned initial candidates without claiming release");
+            } else Check(false, "set test-only confirmation failure mode");
             std::optional<lockpeek::D3Selection> reviewSelection;
             for (size_t i = 0; i < single.hits.size(); ++i)
                 if (single.hits[i].pid == a.pid)
