@@ -310,3 +310,7 @@ After the existing successful controlled child fixture, a separate local disposa
 ## Batch/folder report fixture observation boundary (candidate)
 
 Exact-main #66 postmerge native 48596188969/job149329373972 failed the folder direct-scope/alias and holder-attribution assertions despite a completed three-file report, enabled fresh-scan choices and normal exit. The actual report was not preserved; cause unknown. The unchanged product in #67 native passed. The test reader previously measured edit length, then read text into that buffer; if the report grew between messages it could accept a truncated final report. The candidate waits for the actual completed-report Copy control before reading a required final report and checks the length again after reading. Keep existing polling deadlines and all assertions, with explicit folder failure member/report diagnostics. This is a test-observation fix, not a proven explanation of the historical failure or a product change. No new hook or production dependency.
+
+## Waiting identity provenance (v0.5.9 candidate)
+
+The native GUI wait-state regression covers path-only holder evidence before the first verified identity, a later positive identity pin, absence and counter-only partial absence, subsequent replacement, and reset on a new explicit wait. A later pin remains useful for detecting replacement but cannot strengthen the earlier path-only observation. This is a deterministic state regression, not a clean-client acceptance result. The CLI already requires a verified identity and remains unchanged.

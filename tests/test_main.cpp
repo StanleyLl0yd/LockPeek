@@ -1081,7 +1081,8 @@ void UnitTests() {
         ScanResult result{};
         result.targetIdentityAvailable = true;
         auto evaluate = [&](bool waiting, bool had, bool pinned) {
-            return lockpeek::EvaluateWaitObservation(waiting, had, pinned, 0, id, result);
+            const lockpeek::WaitIdentityHistory history{pinned, false, 0, id};
+            return lockpeek::EvaluateWaitObservation(waiting, had, history, result);
         };
         Check(evaluate(false, true, true) == WaitObservation::None &&
               evaluate(true, false, true) == WaitObservation::None,
@@ -1111,6 +1112,36 @@ void UnitTests() {
         Check(evaluate(true, true, true) == WaitObservation::None &&
               evaluate(true, true, false) == WaitObservation::None,
               "no notification without current identity, even with prior matches");
+        lockpeek::WaitIdentityHistory history{};
+        ScanResult heuristic{};
+        heuristic.hits.push_back({321, 0, Match::Path, {}});
+        history.Begin(heuristic);
+        Check(!history.pinned && history.unverifiedMatches, "wait records initial path-only matches");
+        ScanResult verified{};
+        verified.targetIdentityAvailable = true;
+        verified.targetVolume = 7;
+        verified.targetFileId[0] = 9;
+        verified.hits.push_back({321, 0, Match::FileId, {}});
+        history.ObserveMatches(verified);
+        Check(history.pinned && !history.OriginalVerified(), "late pin cannot verify earlier heuristic matches");
+        verified.hits.clear();
+        Check(lockpeek::EvaluateWaitObservation(true, true, history, verified) == WaitObservation::MissingUnpinned,
+              "absence after late pin remains a path-only observation");
+        verified.skippedPathQueries = 1;
+        Check(lockpeek::EvaluateWaitObservation(true, true, history, verified) == WaitObservation::PartialUnpinned,
+              "counter-only uncertainty after late pin remains partial and path-only");
+        verified.targetFileId[0] = 10;
+        Check(lockpeek::EvaluateWaitObservation(true, true, history, verified) == WaitObservation::Replaced,
+              "late pin still detects a subsequent replacement");
+        verified.skippedPathQueries = 0;
+        history.Begin(verified);
+        Check(history.OriginalVerified() && !history.unverifiedMatches,
+              "new explicit waiting session resets path-only history");
+        history.Begin(ScanResult{});
+        history.ObserveMatches(heuristic);
+        verified.hits.push_back({321, 0, Match::FileId, {}});
+        history.ObserveMatches(verified);
+        Check(history.pinned && !history.OriginalVerified(), "first path-only match during waiting remains unverified");
         Check(!lockpeek::NotifyWaitObservation(false, WaitObservation::MissingPinned) &&
               !lockpeek::NotifyWaitObservation(true, WaitObservation::None) &&
               !lockpeek::NotifyWaitObservation(true, WaitObservation::Replaced) &&
