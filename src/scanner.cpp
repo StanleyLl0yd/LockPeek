@@ -303,7 +303,7 @@ bool ValidateExtendedHandleBuffer(const void* data, size_t capacity, size_t byte
 
 bool NoMatchingHandlesObserved(const ScanResult& result) noexcept {
     return result.targetIdentityAvailable && result.hits.empty() &&
-           !result.win32Error && !result.timeout && !result.canceled && !result.truncated;
+           !result.win32Error && !result.ntstatus && !result.timeout && !result.canceled && !result.truncated;
 }
 
 bool ValidWire(const WireResult& w) noexcept {
@@ -704,6 +704,7 @@ ScanResult ScanHandles(const std::wstring& file) {
     for (auto& thread : threads) thread.join();
     for (unsigned i = 0; i < workers; ++i) if (failures[i]) std::rethrow_exception(failures[i]);
     std::vector<Evidence> possible;
+    bool hasPossible = false;
     std::unordered_set<ULONG_PTR> inaccessiblePids;
     for (unsigned i = 0; i < workers; ++i) {
         auto& part = scratch[i];
@@ -730,7 +731,7 @@ ScanResult ScanHandles(const std::wstring& file) {
         }
         // Keep the total even when the individual diagnostic list is capped.
         inaccessiblePids.insert(part.inaccessiblePids.begin(), part.inaccessiblePids.end());
-        possible.insert(possible.end(), part.possible.begin(), part.possible.end());
+        hasPossible = hasPossible || !part.possible.empty();
     }
     result.inaccessible = static_cast<uint32_t>(inaccessiblePids.size());
     if (result.examinedHandles < result.eligibleHandles) {
@@ -741,19 +742,70 @@ ScanResult ScanHandles(const std::wstring& file) {
     // reject stale snapshot entries and reused handle values. A pinned process
     // handle additionally prevents its PID being silently recycled.
     Snapshot confirm;
-    if (!possible.empty()) {
-        if (TakeSnapshot(confirm)) {
-            std::unordered_set<EvidenceKey, EvidenceHasher> fresh;
+    if (hasPossible) {
+        bool confirmed = false;
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+        wchar_t fault[32]{};
+        const DWORD length = GetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", fault,
+            static_cast<DWORD>(std::size(fault)));
+        if (length && length < std::size(fault) && std::wstring_view(fault) == L"confirm-fail")
+            confirm.status = static_cast<LONG>(0xC0000001u);
+        else
+#endif
+            confirmed = TakeSnapshot(confirm);
+        if (confirmed) {
+            std::unordered_set<EvidenceKey, EvidenceHasher> wanted, fresh;
+            for (unsigned i = 0; i < workers; ++i)
+                for (const auto& e : scratch[i].possible)
+                    wanted.insert({e.pid, e.handle, e.object, e.type});
             for (size_t i = 0; i < confirm.count; ++i) {
                 const auto& h = confirm.handles[i];
-                if (h.typeIndex == fileType) fresh.insert({h.pid, h.handle, h.object, h.typeIndex});
+                if (h.typeIndex != fileType) continue;
+                const EvidenceKey key{h.pid, h.handle, h.object, h.typeIndex};
+                if (wanted.contains(key)) fresh.insert(key);
             }
-            std::erase_if(possible, [&fresh](const Evidence& e) {
-                return !fresh.contains({e.pid, e.handle, e.object, e.type});
-            });
+            for (unsigned i = 0; i < workers; ++i) {
+                const auto& part = scratch[i];
+                for (const auto& e : part.possible) {
+                    if (!fresh.contains({e.pid, e.handle, e.object, e.type})) {
+                        result.partial = true;
+                        continue;
+                    }
+                    // Ordinary snapshots may redact object pointers. A
+                    // fresh slot alone is then insufficient: re-observe
+                    // the target through the original retained process.
+                    if (!e.object) {
+                        result.partial = true;
+                        if (GetTickCount64() - started >= kInternalDeadlineMs) {
+                            result.timeout = true;
+                            continue;
+                        }
+                        const auto it = part.processes.find(e.pid);
+                        HANDLE raw = nullptr;
+                        if (it == part.processes.end() || !it->second.duplicator.valid() ||
+                            !DuplicateHandle(it->second.duplicator.get(), reinterpret_cast<HANDLE>(e.handle),
+                                GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS)) continue;
+                        const Handle copy(raw);
+                        if (GetFileType(copy.get()) != FILE_TYPE_DISK) continue;
+                        if (e.match == Match::FileId) {
+                            FILE_ID_INFO id{};
+                            if (!hasId || !FileIdentity(copy.get(), id) || !SameIdentity(id, targetId)) continue;
+                        } else {
+                            if (hasId) continue;
+                            const auto actual = NormalizePath(FinalPath(copy.get()));
+                            if (!SamePath(actual, physicalTarget) && !SamePath(actual, targetPath)) continue;
+                        }
+                    }
+                    possible.push_back(e);
+                }
+            }
         } else {
+            // Do not publish the initial candidates as current holders.
+            // This is a failed observation, never successful absence.
             result.partial = true;
             result.ntstatus = static_cast<uint32_t>(confirm.status);
+            result.win32Error = ToWin32(confirm.status);
+            if (!result.win32Error) result.win32Error = ERROR_GEN_FAILURE;
         }
     }
     // Deduplicate multiple handles owned by one process. Prefer file ID
