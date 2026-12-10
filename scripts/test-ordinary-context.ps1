@@ -73,6 +73,22 @@ try {
         if ($output -notcontains $marker) { throw "Missing required ordinary result: $marker" }
     }
     Write-Host 'Ordinary owned-target D3 backend and native UI PASS (hosted Windows Server; clean Win10/11 client matrix not tested)'
+    $process.Dispose()
+    $process = $null
+    $d4Out = Join-Path $root 'd4-owned.txt'
+    $d4Err = Join-Path $root 'd4-owned-errors.txt'
+    $process = Start-Process -FilePath $exe -ArgumentList '--m4d-owned-baseline' -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $d4Out -RedirectStandardError $d4Err -PassThru
+    if (!$process.WaitForExit(100000)) {
+        $process.Kill()
+        [void]$process.WaitForExit(5000)
+        throw 'D4 owned baseline exceeded deadline'
+    }
+    $d4Results = @(Get-Content -LiteralPath $d4Out)
+    $d4Results | Write-Host
+    Get-Content -LiteralPath $d4Err | Write-Host
+    $d4Results | Set-Content -LiteralPath ($Report + '.d4-owned.txt') -Encoding utf8
+    $d4Passed = $process.ExitCode -eq 0 -and $d4Results -contains 'D4 OWNED BASELINE FAILURES: 0'
+    if (!$d4Passed) { Write-Host 'D4 owned baseline failed; retain failure while running independent diagnostics' }
     if ($App) {
         $appExe = Join-Path $root 'LockPeek.exe'
         Copy-Item -LiteralPath (Resolve-Path -LiteralPath $App).Path -Destination $appExe
@@ -350,7 +366,29 @@ try {
         Copy-Item -LiteralPath $benchmarkReport -Destination ($Report + '.benchmark.json')
         Write-Host 'PASS: actual ordinary benchmark records same-binary three-file comparison'
         if (!$menuPassed) { throw 'Actual ordinary Explorer menu fixture failed' }
+        $process.Dispose()
+        $process = $null
+        $waitScript = Join-Path $root 'test-wait-transitions.ps1'
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'test-wait-transitions.ps1') -Destination $waitScript
+        $transitionOut = Join-Path $root 'wait-transitions.txt'
+        $transitionErr = Join-Path $root 'wait-transitions-errors.txt'
+        $arguments = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
+            ('"' + $waitScript + '"'),'-Exe',('"' + $appExe + '"'),'-ExpectedSha256',$appHash)
+        $process = Start-Process -FilePath $powershell -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp; PSModulePath = $systemModules } -RedirectStandardOutput $transitionOut -RedirectStandardError $transitionErr -PassThru
+        if (!$process.WaitForExit(100000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw 'Ordinary wait transition fixture exceeded deadline'
+        }
+        $transitionResults = @(Get-Content -LiteralPath $transitionOut -Encoding utf8)
+        $transitionResults | Write-Host
+        Get-Content -LiteralPath $transitionErr | Write-Host
+        $transitionResults | Set-Content -LiteralPath ($Report + '.wait-transitions.txt') -Encoding utf8
+        if ($process.ExitCode -ne 0 -or $transitionResults -notcontains 'WAIT TRANSITION FAILURES: 0') {
+            throw 'Actual ordinary wait transition fixture failed'
+        }
     }
+    if (!$d4Passed) { throw 'D4 owned baseline did not qualify' }
 } finally {
     if ($process) {
         if (!$process.HasExited) { $process.Kill(); [void]$process.WaitForExit(5000) }

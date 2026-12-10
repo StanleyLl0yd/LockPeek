@@ -1009,3 +1009,152 @@ int M4CScopedEvidenceTests(bool requireOrdinary) {
                 failures);
     return failures;
 }
+
+
+// Test-only lifecycle. Parent creates both disposable file references and
+// the child; there is no entry point accepting a foreign PID or source slot.
+int M4DOwnedChild(wchar_t** argv) {
+    std::array<HANDLE, 5> handles{};
+    for (size_t i = 0; i < handles.size(); ++i) {
+        handles[i] = ParseFixtureHandle(argv[i + 2]);
+        if (!handles[i]) return 2;
+        for (size_t j = 0; j < i; ++j) if (handles[j] == handles[i]) return 2;
+    }
+    const OwnedReference control(handles[1]), ready(handles[2]), inspect(handles[3]), finish(handles[4]);
+    // The target slot is intentionally not an RAII owner: its externally
+    // observed closure is the fixture's test truth. Process exit cleans up
+    // any reference still present on failure without closing a reused slot.
+    HANDLE tokenRaw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tokenRaw)) return 3;
+    const OwnedReference token(tokenRaw);
+    lockpeek::TargetIdentity targetId{}, controlId{};
+    if (CurrentContext(token.value) != Context::Ordinary ||
+        !FixtureIdentity(handles[0], targetId) || !FixtureIdentity(control.value, controlId) ||
+        targetId == controlId || !SetEvent(ready.value) ||
+        WaitForSingleObject(inspect.value, 30000) != WAIT_OBJECT_0) return 4;
+    DWORD flags = 0;
+    const bool targetPresent = GetHandleInformation(handles[0], &flags) != FALSE;
+    const DWORD targetError = targetPresent ? ERROR_SUCCESS : GetLastError();
+    lockpeek::TargetIdentity after{};
+    const bool controlUnchanged = FixtureIdentity(control.value, after) && after == controlId;
+    const bool passed = !targetPresent && targetError == ERROR_INVALID_HANDLE && controlUnchanged;
+    if (WaitForSingleObject(finish.value, 30000) != WAIT_OBJECT_0) return 5;
+    return passed ? 0 : 6;
+}
+
+int M4DOwnedClosureTests() {
+    int failures = 0;
+    const auto check = [&](bool ok, const char* message) {
+        std::printf("%s: D4 owned baseline: %s\n", ok ? "PASS" : "FAIL", message);
+        if (!ok) ++failures;
+    };
+    HANDLE raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) return 1;
+    const OwnedReference token(raw);
+    if (CurrentContext(token.value) != Context::Ordinary) {
+        std::puts("D4 OWNED NOT RUN: ordinary nondebug context required");
+        return 1;
+    }
+    const SystemModule module;
+    const auto compare = module.value ?
+        std::bit_cast<decltype(&CompareObjectHandles)>(GetProcAddress(module.value, "CompareObjectHandles")) : nullptr;
+    if (!compare) return 1;
+    wchar_t directory[MAX_PATH]{}, first[MAX_PATH]{}, second[MAX_PATH]{};
+    const DWORD length = GetTempPathW(MAX_PATH, directory);
+    if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpd", 0, first)) return 1;
+    FixturePath targetPath{first};
+    if (!GetTempFileNameW(directory, L"lpd", 0, second)) return 1;
+    FixturePath controlPath{second};
+    SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    constexpr DWORD shares = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const auto open = [&](const FixturePath& path) {
+        return CreateFileW(path.path.c_str(), GENERIC_READ, shares, &inherit,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    };
+    OwnedReference target(open(targetPath)), control(open(controlPath));
+    const OwnedReference ready(CreateEventW(&inherit, TRUE, FALSE, nullptr));
+    const OwnedReference inspect(CreateEventW(&inherit, TRUE, FALSE, nullptr));
+    const OwnedReference finish(CreateEventW(&inherit, TRUE, FALSE, nullptr));
+    lockpeek::TargetIdentity expected{}, unrelated{};
+    if (!FixtureIdentity(target.value, expected) || !FixtureIdentity(control.value, unrelated) ||
+        expected == unrelated || !ready.good() || !inspect.good() || !finish.good()) return 1;
+    const auto duplicateLocal = [](HANDLE source) {
+        HANDLE copy = nullptr;
+        return DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &copy,
+            0, FALSE, DUPLICATE_SAME_ACCESS) ? copy : nullptr;
+    };
+    const OwnedReference pin(duplicateLocal(target.value));
+    const OwnedReference independentFile(CreateFileW(targetPath.path.c_str(), GENERIC_READ,
+        shares, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    lockpeek::TargetIdentity sameFile{};
+    check(pin.good() && FixtureIdentity(independentFile.value, sameFile) && sameFile == expected &&
+        compare(target.value, pin.value) && !compare(pin.value, independentFile.value),
+        "retained object differs from independent open of same File ID");
+    if (failures) return failures;
+    std::wstring exe(32768, L'\0');
+    const DWORD exeLength = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    if (!exeLength || exeLength >= exe.size()) return 1;
+    exe.resize(exeLength);
+    std::array<HANDLE, 5> inherited{target.value, control.value, ready.value, inspect.value, finish.value};
+    AttributeList attributes;
+    if (!attributes.initialized || !UpdateProcThreadAttribute(attributes.value, 0,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(), sizeof(inherited), nullptr, nullptr)) return 1;
+    std::wstring command = lockpeek::QuoteArgument(exe) + L" --m4c-owned-d4";
+    for (HANDLE handle : inherited) command += L" " + std::to_wstring(reinterpret_cast<uintptr_t>(handle));
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.lpAttributeList = attributes.value;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, nullptr, &si.StartupInfo, &pi)) return 1;
+    const OwnedReference retained(pi.hProcess), thread(pi.hThread);
+    const CooperativeCleanup cleanup{retained.value, inspect.value, finish.value};
+    const HANDLE slot = target.value, controlSlot = control.value;
+    if (!CloseHandle(target.value)) return 1;
+    target.value = nullptr;
+    if (!CloseHandle(control.value)) return 1;
+    control.value = nullptr;
+    if (WaitForSingleObject(ready.value, 10000) != WAIT_OBJECT_0 ||
+        WaitForSingleObject(retained.value, 0) != WAIT_TIMEOUT) return 1;
+    const OwnedReference process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
+        PROCESS_DUP_HANDLE, FALSE, pi.dwProcessId));
+    if (!process.good() || !compare(retained.value, process.value) ||
+        CurrentContext(token.value) != Context::Ordinary) return 1;
+    // A read-only second observation must distinguish the exact kernel
+    // object from another independently opened object of the same file.
+    raw = nullptr;
+    if (!DuplicateHandle(process.value, slot, GetCurrentProcess(), &raw, 0, FALSE,
+        DUPLICATE_SAME_ACCESS)) return 1;
+    const OwnedReference fresh(raw);
+    lockpeek::TargetIdentity observed{};
+    check(fresh.good() && FixtureIdentity(fresh.value, observed) && observed == expected &&
+        compare(pin.value, fresh.value) && !compare(independentFile.value, fresh.value),
+        "fresh known owned slot matches retained object, not just File ID");
+    check(ObserveFixtureSlot(process.value, controlSlot, expected) == SlotObservation::DifferentFile,
+        "distinct owned control slot cannot satisfy selected File ID");
+    if (failures || CurrentContext(token.value) != Context::Ordinary ||
+        WaitForSingleObject(retained.value, 0) != WAIT_TIMEOUT ||
+        !compare(retained.value, process.value)) return 1;
+    // One deliberately synchronized, test-owned source close. No generic
+    // executor, production CLI, arbitrary selection, retry or claim of
+    // atomicity. The child independently checks both of its slots.
+    raw = nullptr;
+    const BOOL closed = DuplicateHandle(process.value, slot, GetCurrentProcess(), &raw,
+        0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+    const DWORD error = closed ? ERROR_SUCCESS : GetLastError();
+    const OwnedReference returned(raw);
+    std::printf("D4 OWNED operation returned=%d error=%lu; no retry\n", closed != FALSE, error);
+    check(closed && returned.good() && compare(returned.value, pin.value),
+        "single owned source-close returns selected object");
+    check(ObserveFixtureSlot(process.value, slot, expected) == SlotObservation::InvalidSlot &&
+        ObserveFixtureSlot(process.value, controlSlot, unrelated) == SlotObservation::Matches &&
+        WaitForSingleObject(retained.value, 0) == WAIT_TIMEOUT,
+        "owned source slot absent, control file unchanged, child remains alive");
+    DWORD exitCode = 0;
+    check(SetEvent(inspect.value) && SetEvent(finish.value) &&
+        WaitForSingleObject(retained.value, 10000) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(retained.value, &exitCode) && exitCode == 0,
+        "child independently confirms target invalid and distinct control intact");
+    std::printf("D4 OWNED BASELINE FAILURES: %d\n", failures);
+    return failures;
+}
