@@ -63,7 +63,7 @@ constexpr Decision Assess(Action action, const Model& model) noexcept {
             return Decision::Refused;
         break;
     case Action::FileHandle:
-        if (!model.handleOptIn ||
+        if (model.tokenMode != TokenMode::Ordinary || !model.handleOptIn ||
             model.reportCoverage != ReportCoverage::Complete ||
             model.exactHandleIdentity != Evidence::Satisfied ||
             model.reviewedSlotRisk != Evidence::Satisfied) return Decision::Refused;
@@ -95,7 +95,9 @@ constexpr bool RefusalMatrix() noexcept {
         for (const auto mode : modes) {
             auto positive = SyntheticSatisfied();
             positive.tokenMode = mode;
-            if (Assess(action, positive) != Decision::ReviewOnly) return false;
+            const auto expected = action == Action::FileHandle && mode != TokenMode::Ordinary ?
+                Decision::Refused : Decision::ReviewOnly;
+            if (Assess(action, positive) != expected) return false;
             for (size_t i = 0; i < count; ++i) {
                 for (const auto value : invalid) {
                     auto model = positive;
@@ -155,8 +157,9 @@ constexpr bool CoverageMatrix() noexcept {
                 auto positive = SyntheticSatisfied();
                 positive.tokenMode = mode;
                 positive.reportCoverage = report;
-                const bool admitted = report == ReportCoverage::Complete ||
-                    (action == Action::Process && report == ReportCoverage::UnrelatedGaps);
+                const bool admitted = (action != Action::FileHandle || mode == TokenMode::Ordinary) &&
+                    (report == ReportCoverage::Complete ||
+                     (action == Action::Process && report == ReportCoverage::UnrelatedGaps));
                 if (Assess(action, positive) !=
                     (admitted ? Decision::ReviewOnly : Decision::Refused)) return false;
                 for (size_t i = 0; i < count; ++i) {
@@ -1132,6 +1135,28 @@ int M4DOwnedClosureTests() {
         "fresh known owned slot matches retained object, not just File ID");
     check(ObserveFixtureSlot(process.value, controlSlot, expected) == SlotObservation::DifferentFile,
         "distinct owned control slot cannot satisfy selected File ID");
+    auto model = SyntheticSatisfied();
+    const auto exactObjectEvidence = [&](const OwnedReference& observation) {
+        lockpeek::TargetIdentity identity{};
+        if (!observation.good() || !FixtureIdentity(observation.value, identity)) return Evidence::Unknown;
+        return identity == expected && compare(pin.value, observation.value) ?
+            Evidence::Satisfied : Evidence::Rejected;
+    };
+    model.exactHandleIdentity = exactObjectEvidence(fresh);
+    check(model.exactHandleIdentity == Evidence::Satisfied &&
+        Assess(Action::FileHandle, model) == Decision::ReviewOnly,
+        "actual owned object observation permits synthetic review only");
+    model.exactHandleIdentity = exactObjectEvidence(independentFile);
+    check(model.exactHandleIdentity == Evidence::Rejected &&
+        Assess(Action::FileHandle, model) == Decision::Refused,
+        "actual independent object of same File ID refuses synthetic review");
+    model.exactHandleIdentity = exactObjectEvidence(fresh);
+    model.tokenMode = TokenMode::ElevatedCaller;
+    check(Assess(Action::FileHandle, model) == Decision::Refused,
+        "synthetic elevated-caller review refused even with exact owned evidence");
+    model.tokenMode = TokenMode::ElevatedBoth;
+    check(Assess(Action::FileHandle, model) == Decision::Refused,
+        "synthetic elevated-both review refused even with exact owned evidence");
     if (failures || CurrentContext(token.value) != Context::Ordinary ||
         WaitForSingleObject(retained.value, 0) != WAIT_TIMEOUT ||
         !compare(retained.value, process.value)) return 1;
@@ -1146,10 +1171,15 @@ int M4DOwnedClosureTests() {
     std::printf("D4 OWNED operation returned=%d error=%lu; no retry\n", closed != FALSE, error);
     check(closed && returned.good() && compare(returned.value, pin.value),
         "single owned source-close returns selected object");
-    check(ObserveFixtureSlot(process.value, slot, expected) == SlotObservation::InvalidSlot &&
+    const auto after = ObserveFixtureSlot(process.value, slot, expected);
+    check(after == SlotObservation::InvalidSlot &&
         ObserveFixtureSlot(process.value, controlSlot, unrelated) == SlotObservation::Matches &&
         WaitForSingleObject(retained.value, 0) == WAIT_TIMEOUT,
         "owned source slot absent, control file unchanged, child remains alive");
+    model.tokenMode = TokenMode::Ordinary;
+    model.exactHandleIdentity = after == SlotObservation::InvalidSlot ? Evidence::Rejected : Evidence::Unknown;
+    check(Assess(Action::FileHandle, model) == Decision::Refused,
+        "observed absent owned source slot refuses synthetic review");
     DWORD exitCode = 0;
     check(SetEvent(inspect.value) && SetEvent(finish.value) &&
         WaitForSingleObject(retained.value, 10000) == WAIT_OBJECT_0 &&
