@@ -146,9 +146,23 @@ class App {
     int regressionD3Stage_ = 0; // 1 Settings, 2 No, 3 Yes and result
     bool regressionD3Warning_ = false, regressionD3Result_ = false;
     static constexpr UINT_PTR kRegressionModalTimer = 4;
-    static ScanResult RegressionScan(const std::wstring& path) {
+    unsigned regressionWaitSamples_ = 0;
+    ScanResult RegressionScan(const std::wstring& path) {
         if (path == L"fixture:allocation") throw std::bad_alloc{};
         ScanResult result{};
+        if (path == L"fixture:wait-provenance") {
+            const unsigned sample = ++regressionWaitSamples_;
+            if (sample == 1) {
+                result.hits.push_back({GetCurrentProcessId(), 1, Match::Path, L"fixture", {}});
+            } else {
+                result.targetIdentityAvailable = true;
+                result.targetVolume = 3;
+                result.targetFileId[0] = 3;
+                if (sample == 2)
+                    result.hits.push_back({GetCurrentProcessId(), 1, Match::FileId, L"fixture", {}});
+            }
+            return result;
+        }
         result.targetIdentityAvailable = true;
         result.targetVolume = path == L"fixture:B" ? 2 : 1;
         result.targetFileId[0] = path == L"fixture:B" ? 2 : 1;
@@ -1991,6 +2005,28 @@ class App {
             check(regressionModalCompleted_ && !settingsOpen_ && IsWindowEnabled(window_),
                   "real settings modal dispatches recovery timer and restores owner");
         }
+        if (settingsOpen_ || !PumpRegressionCompletion()) return;
+
+        Select(L"fixture:wait-provenance");
+        const bool initial = PumpRegressionCompletion() && !result_.targetIdentityAvailable &&
+            result_.hits.size() == 1 && result_.hits.front().match == Match::Path;
+        check(initial, "native wait fixture begins with path-only holder evidence");
+        if (!initial) return;
+        SendMessageW(window_, WM_COMMAND, MAKEWPARAM(kWait, BN_CLICKED), reinterpret_cast<LPARAM>(wait_));
+        const bool latePin = PumpRegressionCompletion() && waiting_ && waitIdentity_.pinned &&
+            !waitIdentity_.OriginalVerified() && result_.targetIdentityAvailable &&
+            ListView_GetItemCount(list_) == 1;
+        check(latePin, "native waiting retains earlier uncertainty after a verified positive scan");
+        if (!latePin) { if (waiting_) ToggleWait(); return; }
+        SendMessageW(window_, WM_TIMER, kWaitTimer, 0);
+        const bool finished = PumpRegressionCompletion();
+        wchar_t summary[256]{};
+        GetWindowTextW(status_, summary, static_cast<int>(std::size(summary)));
+        check(finished && !waiting_ && statusKind_ == StatusKind::WaitObserved &&
+            statusObservation_ == WaitObservation::MissingUnpinned && ListView_GetItemCount(list_) == 0 &&
+            std::wstring_view(summary) == Text(L"No matching handles visible at this path",
+                L"По этому пути совпадающих дескрипторов не видно"),
+            "native wait completion displays path-only absence after late identity pin");
     }
 #endif
 
