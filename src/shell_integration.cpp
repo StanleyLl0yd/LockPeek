@@ -14,7 +14,8 @@
 
 namespace lockpeek {
 namespace {
-constexpr wchar_t kVerb[] = L"Software\\Classes\\*\\shell\\StanleyLl0yd.LockPeek.CheckFile";
+constexpr wchar_t kFileVerb[] = L"Software\\Classes\\*\\shell\\StanleyLl0yd.LockPeek.CheckFile";
+constexpr wchar_t kFolderVerb[] = L"Software\\Classes\\Directory\\shell\\StanleyLl0yd.LockPeek.CheckFolder";
 constexpr wchar_t kSettings[] = L"Software\\StanleyLl0yd\\LockPeek";
 constexpr wchar_t kDisabled[] = L"ExplorerMenuDisabled";
 constexpr wchar_t kOwnerName[] = L"LockPeekOwner";
@@ -55,7 +56,52 @@ DWORD RememberDisabled(bool disabled) {
         reinterpret_cast<const BYTE*>(&value), sizeof(value)));
 }
 
-DWORD InstallVerb() {
+DWORD QueryVerb(const wchar_t* path, bool& owned, bool* ready = nullptr) {
+    owned = false;
+    if (ready) *ready = false;
+    Key verb;
+    const LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_QUERY_VALUE, &verb.value);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
+    if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
+    const DWORD owner = VerifyOwner(verb.value);
+    owned = !owner;
+    if (owner || !ready) return owner;
+    // Ownership allows repair/removal, not a claim that the command
+    // survived an interrupted registration. Check the actual static
+    // command and single-selection model independently.
+    wchar_t model[16]{};
+    DWORD bytes = sizeof(model);
+    if (RegGetValueW(verb.value, nullptr, L"MultiSelectModel", RRF_RT_REG_SZ,
+                    nullptr, model, &bytes) != ERROR_SUCCESS ||
+        bytes != sizeof(L"Single") || std::wcscmp(model, L"Single") != 0)
+        return ERROR_SUCCESS;
+    Key commandKey;
+    if (RegOpenKeyExW(verb.value, L"command", 0, KEY_QUERY_VALUE, &commandKey.value) != ERROR_SUCCESS)
+        return ERROR_SUCCESS;
+    DWORD commandBytes = 0, type = 0;
+    if (RegQueryValueExW(commandKey.value, nullptr, nullptr, &type,
+                        nullptr, &commandBytes) != ERROR_SUCCESS ||
+        type != REG_SZ || commandBytes < sizeof(wchar_t) * 2 ||
+        commandBytes > 32768 * sizeof(wchar_t) || commandBytes % sizeof(wchar_t))
+        return ERROR_SUCCESS;
+    std::wstring command(commandBytes / sizeof(wchar_t), L'\0');
+    DWORD used = commandBytes;
+    if (RegQueryValueExW(commandKey.value, nullptr, nullptr, &type,
+                        reinterpret_cast<BYTE*>(command.data()), &used) != ERROR_SUCCESS ||
+        type != REG_SZ || used != commandBytes || command.back() != L'\0') return ERROR_SUCCESS;
+    command.pop_back();
+    if (command.find(L'\0') != std::wstring::npos || command.empty() || command.front() != L'"')
+        return ERROR_SUCCESS;
+    const auto quote = command.find(L'"', 1);
+    if (quote == std::wstring::npos || quote == 1) return ERROR_SUCCESS;
+    const auto executable = command.substr(1, quote - 1);
+    const auto arguments = std::wstring_view(command).substr(quote + 1);
+    *ready = RevealPathEligible(executable) && executable.find(L'%') == std::wstring::npos &&
+        arguments == (std::wcscmp(path, kFolderVerb) == 0 ? L" --folder \"%1\"" : L" --file \"%1\"");
+    return ERROR_SUCCESS;
+}
+
+DWORD InstallVerb(const wchar_t* path, bool folder) {
     std::wstring exe(32768, L'\0');
     const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
     if (!length || length >= exe.size()) return ERROR_BAD_PATHNAME;
@@ -64,14 +110,15 @@ DWORD InstallVerb() {
     if (exe.find(L'%') != std::wstring::npos) return ERROR_INVALID_NAME;
     Key verb;
     DWORD disposition = 0;
-    LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, kVerb, 0, nullptr, 0,
+    LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, nullptr, 0,
         KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_CREATE_SUB_KEY, nullptr, &verb.value, &disposition);
     if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
     const bool created = disposition == REG_CREATED_NEW_KEY;
     DWORD error = created ? WriteString(verb.value, kOwnerName, kOwner) : VerifyOwner(verb.value);
     const bool russian = !PreferencesEnglish(LoadPreferences());
-    if (!error) error = WriteString(verb.value, L"MUIVerb",
-        russian ? L"Проверить, кем занят файл (LockPeek)" : L"Check what is using this file (LockPeek)");
+    if (!error) error = WriteString(verb.value, L"MUIVerb", folder ?
+        (russian ? L"Проверить файлы в папке (LockPeek)" : L"Check files in this folder (LockPeek)") :
+        (russian ? L"Проверить, кем занят файл (LockPeek)" : L"Check what is using this file (LockPeek)"));
     if (!error) error = WriteString(verb.value, L"Icon", QuoteArgument(exe) + L",0");
     if (!error) error = WriteString(verb.value, L"MultiSelectModel", L"Single");
     if (!error) {
@@ -79,7 +126,8 @@ DWORD InstallVerb() {
         status = RegCreateKeyExW(verb.value, L"command", 0, nullptr, 0, KEY_SET_VALUE,
                                  nullptr, &command.value, nullptr);
         error = static_cast<DWORD>(status);
-        if (!error) error = WriteString(command.value, nullptr, QuoteArgument(exe) + L" --file \"%1\"");
+        if (!error) error = WriteString(command.value, nullptr, QuoteArgument(exe) +
+            (folder ? L" --folder \"%1\"" : L" --file \"%1\""));
     }
     // A failed installation may leave partial state. Do not recursively
     // delete a path that an external writer could have replaced.
@@ -87,30 +135,39 @@ DWORD InstallVerb() {
     return error;
 }
 
-DWORD RemoveVerb() {
+DWORD RemoveVerb(const wchar_t* path) {
     Key verb;
-    const LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, kVerb, 0, KEY_QUERY_VALUE, &verb.value);
+    const LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_QUERY_VALUE, &verb.value);
     if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
     if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
     const DWORD owner = VerifyOwner(verb.value);
     if (owner) return owner;
     RegCloseKey(verb.value);
     verb.value = nullptr;
-    const DWORD error = static_cast<DWORD>(RegDeleteTreeW(HKEY_CURRENT_USER, kVerb));
+    const DWORD error = static_cast<DWORD>(RegDeleteTreeW(HKEY_CURRENT_USER, path));
     if (!error) SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return error;
 }
+
+DWORD InstallVerbs() {
+    // Refuse a known collision before modifying either entry. Installation
+    // remains non-atomic against external same-user registry writers.
+    bool file = false, folder = false;
+    const DWORD fileError = QueryVerb(kFileVerb, file);
+    const DWORD folderError = QueryVerb(kFolderVerb, folder);
+    if (fileError || folderError) return fileError ? fileError : folderError;
+    const DWORD error = InstallVerb(kFileVerb, false);
+    return error ? error : InstallVerb(kFolderVerb, true);
+}
 } // namespace
 
-DWORD QueryExplorerMenu(bool& registered) {
-    registered = false;
-    Key verb;
-    const LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, kVerb, 0, KEY_QUERY_VALUE, &verb.value);
-    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
-    if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
-    const DWORD owner = VerifyOwner(verb.value);
-    if (!owner) registered = true;
-    return owner;
+DWORD QueryExplorerMenu(bool& registered, bool* complete) {
+    bool file = false, folder = false, fileReady = false, folderReady = false;
+    const DWORD fileError = QueryVerb(kFileVerb, file, &fileReady);
+    const DWORD folderError = QueryVerb(kFolderVerb, folder, &folderReady);
+    registered = file || folder;
+    if (complete) *complete = fileReady && folderReady;
+    return fileError ? fileError : folderError;
 }
 
 DWORD EnsureExplorerMenu() {
@@ -124,7 +181,7 @@ DWORD EnsureExplorerMenu() {
     if (status == ERROR_SUCCESS && disabled) return ERROR_SUCCESS;
     if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND)
         return static_cast<DWORD>(status);
-    return InstallVerb();
+    return InstallVerbs();
 }
 
 DWORD SetExplorerMenu(bool enabled) {
@@ -132,9 +189,17 @@ DWORD SetExplorerMenu(bool enabled) {
     if (token) return token;
     const IntegrationLock lock;
     if (lock.error()) return lock.error();
-    const DWORD error = enabled ? InstallVerb() : RemoveVerb();
-    if (error) return error;
-    return RememberDisabled(!enabled);
+    if (enabled) {
+        const DWORD error = InstallVerbs();
+        return error ? error : RememberDisabled(false);
+    }
+    // Preserve explicit opt-out even if one entry cannot be removed.
+    // Each owned entry can be removed independently of a conflicting one.
+    const DWORD disabled = RememberDisabled(true);
+    if (disabled) return disabled;
+    const DWORD file = RemoveVerb(kFileVerb);
+    const DWORD folder = RemoveVerb(kFolderVerb);
+    return file ? file : folder;
 }
 HRESULT RevealRecordedExecutable(const std::wstring& path) {
     const DWORD token = RequireOrdinaryToken();

@@ -235,15 +235,16 @@ void ErrorBox(HWND dialog, const DialogState& state, DWORD error) {
 }
 
 void RefreshIntegration(HWND dialog, DialogState& state) {
-    bool registered = false;
-    const DWORD menuError = QueryExplorerMenu(registered);
+    bool registered = false, complete = false;
+    const DWORD menuError = QueryExplorerMenu(registered, &complete);
     std::wstring menu = state.Text(L"Explorer menu: ", L"Меню Проводника: ");
     menu += menuError ? state.Text(L"unavailable", L"недоступно") :
-        registered ? state.Text(L"registered", L"зарегистрировано") : state.Text(L"not registered", L"не зарегистрировано");
+        complete ? state.Text(L"files and folders", L"файлы и папки") :
+        registered ? state.Text(L"partly registered", L"частично добавлено") : state.Text(L"not registered", L"не зарегистрировано");
     if (menuError) menu += L" (" + std::to_wstring(menuError) + L")";
     SetDlgItemTextW(dialog, kMenuLabel, menu.c_str());
     EnableWindow(GetDlgItem(dialog, kMenuAdd), !state.readOnly && !menuError);
-    EnableWindow(GetDlgItem(dialog, kMenuRemove), !state.readOnly && !menuError && registered);
+    EnableWindow(GetDlgItem(dialog, kMenuRemove), !state.readOnly && registered);
 
     state.startupError = QueryAutostart(state.startupEnabled);
     std::wstring startup = state.Text(L"Windows startup: ", L"Автозапуск Windows: ");
@@ -899,7 +900,7 @@ void ShowAboutDialog(HWND owner, bool english, Theme theme) {
         L"Matching handles do not prove a deletion lock. Incomplete results may miss holders; "
         L"wait notifications never prove deletion is safe.\r\n\r\n"
         L"Before moving or deleting the EXE, use ordinary Settings to disable Windows startup "
-        L"and remove the Explorer menu. Close separate windows and Exit from the tray. "
+        L"and remove the Explorer menu entries. Close separate windows and Exit from the tray. "
         L"After moving, explicitly enable integrations again if wanted. Preferences may remain.\r\n\r\n"
         L"No application telemetry, dedicated network client, service or driver. Windows may access remote files "
         L"or authenticate when resolving selected UNC or redirected paths. No forced foreign-handle closure. "
@@ -914,7 +915,7 @@ void ShowAboutDialog(HWND owner, bool english, Theme theme) {
         L"Найденные дескрипторы не доказывают блокировку удаления. Неполная проверка может пропустить "
         L"процессы; уведомление не гарантирует безопасное удаление.\r\n\r\n"
         L"Перед переносом или удалением EXE в обычных настройках отключите автозапуск Windows "
-        L"и удалите пункт Проводника. Закройте отдельные окна и выберите «Выход» в трее. "
+        L"и удалите пункты меню Проводника. Закройте отдельные окна и выберите «Выход» в трее. "
         L"После переноса включите интеграции снова, если нужны. Настройки могут сохраниться.\r\n\r\n"
         L"Без телеметрии приложения, отдельного сетевого клиента, служб и драйверов. Windows может обращаться "
         L"к удалённым файлам или выполнять аутентификацию для выбранных UNC или перенаправленных путей. "

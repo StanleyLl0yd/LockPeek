@@ -291,6 +291,65 @@ try {
             (Get-FileHash -LiteralPath $second).Hash -ne $secondHash) {
             throw 'Actual ordinary folder GUI fixture failed or changed files'
         }
+        $process.Dispose()
+        $process = $null
+        $menuOut = Join-Path $root 'menu-stdout.txt'
+        $menuErr = Join-Path $root 'menu-stderr.txt'
+        $arguments = @('--explorer-menu-fixture', ('"' + $appExe + '"'))
+        $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $menuOut -RedirectStandardError $menuErr -PassThru
+        if (!$process.WaitForExit(90000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw 'Ordinary Explorer menu fixture exceeded deadline'
+        }
+        $menuResults = @(Get-Content -LiteralPath $menuOut)
+        $menuResults | Write-Host
+        Get-Content -LiteralPath $menuErr | Write-Host
+        $menuResults | Set-Content -LiteralPath ($Report + '.menu.txt') -Encoding utf8
+        $menuPassed = $process.ExitCode -eq 0 -and $menuResults -contains 'EXPLORER MENU FAILURES: 0'
+        if (!$menuPassed) { Write-Host 'Explorer menu fixture failed; retain failure while running independent benchmark' }
+        # Exercise the optional benchmark on the exact built application,
+        # in the existing disposable ordinary account. No performance gate.
+        $process.Dispose()
+        $process = $null
+        $benchmarkScript = Join-Path $root 'benchmark-diagnostics.ps1'
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'benchmark-diagnostics.ps1') -Destination $benchmarkScript
+        $benchmarkReport = Join-Path $temp 'benchmark-smoke.json'
+        $benchmarkOut = Join-Path $root 'benchmark-stdout.txt'
+        $benchmarkErr = Join-Path $root 'benchmark-stderr.txt'
+        $appHash = (Get-FileHash -LiteralPath $appExe -Algorithm SHA256).Hash
+        $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $arguments = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
+            ('"' + $benchmarkScript + '"'),'-Exe',('"' + $appExe + '"'),'-ExpectedSha256',$appHash,
+            '-Rounds','1','-FileCounts','3','-ReportPath',('"' + $benchmarkReport + '"'))
+        # The parent runs pwsh; its inherited module search path is not a
+        # usable Windows PowerShell 5.1 module path for the alternate user.
+        # Restrict this fixture to the inbox modules of the chosen host.
+        $systemModules = Join-Path (Split-Path -Parent $powershell) 'Modules'
+        if (!(Test-Path -LiteralPath (Join-Path $systemModules 'Microsoft.PowerShell.Utility'))) {
+            throw 'Windows PowerShell system modules unavailable'
+        }
+        $process = Start-Process -FilePath $powershell -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp; PSModulePath = $systemModules } -RedirectStandardOutput $benchmarkOut -RedirectStandardError $benchmarkErr -PassThru
+        if (!$process.WaitForExit(180000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw 'Ordinary benchmark smoke exceeded fixture deadline'
+        }
+        Get-Content -LiteralPath $benchmarkOut | Write-Host
+        Get-Content -LiteralPath $benchmarkErr | Write-Host
+        if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $benchmarkReport)) {
+            throw 'Ordinary benchmark smoke failed'
+        }
+        $benchmark = Get-Content -LiteralPath $benchmarkReport -Raw -Encoding utf8 | ConvertFrom-Json
+        if ($benchmark.exe_sha256 -ine $appHash -or $benchmark.host_kind -ne 'server' -or
+            $benchmark.rounds -ne 1 -or @($benchmark.summary).Count -ne 1 -or
+            $benchmark.summary[0].file_count -ne 3 -or $benchmark.summary[0].reported_shared_snapshots -ne 2 -or
+            @($benchmark.samples).Count -ne 2) {
+            throw 'Ordinary benchmark smoke report provenance or scope mismatch'
+        }
+        Copy-Item -LiteralPath $benchmarkReport -Destination ($Report + '.benchmark.json')
+        Write-Host 'PASS: actual ordinary benchmark records same-binary three-file comparison'
+        if (!$menuPassed) { throw 'Actual ordinary Explorer menu fixture failed' }
     }
 } finally {
     if ($process) {

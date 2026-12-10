@@ -12,6 +12,7 @@
 #include "../src/completion_slot.h"
 #include "../src/app.h"
 #include "../src/integration_lock.h"
+#include "../src/shell_integration.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <sddl.h>
@@ -3015,6 +3016,138 @@ int FolderEnumerationFixture(wchar_t** argv) {
     return failures ? 1 : 0;
 }
 
+
+int ExplorerMenuFixture(const std::wstring& exe) {
+    using namespace lockpeek;
+    if (RequireOrdinaryToken() != ERROR_SUCCESS) return 20;
+    constexpr wchar_t fileKey[] = L"Software\\Classes\\*\\shell\\StanleyLl0yd.LockPeek.CheckFile";
+    constexpr wchar_t folderKey[] = L"Software\\Classes\\Directory\\shell\\StanleyLl0yd.LockPeek.CheckFolder";
+    constexpr wchar_t prefs[] = L"Software\\StanleyLl0yd\\LockPeek";
+    const auto absent = [](const wchar_t* path) {
+        HKEY key = nullptr;
+        const auto status = RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_QUERY_VALUE, &key);
+        if (key) RegCloseKey(key);
+        return status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND;
+    };
+    const auto read = [](const std::wstring& path, const wchar_t* name) {
+        wchar_t value[32768]{};
+        DWORD bytes = sizeof(value);
+        return RegGetValueW(HKEY_CURRENT_USER, path.c_str(), name, RRF_RT_REG_SZ,
+            nullptr, value, &bytes) == ERROR_SUCCESS ? std::wstring(value) : std::wstring{};
+    };
+    const auto command = [&](const wchar_t* key, const wchar_t* mode) {
+        const auto actual = read(std::wstring(key) + L"\\command", nullptr);
+        const auto expected = QuoteArgument(exe) + mode;
+        const auto owner = read(key, L"LockPeekOwner");
+        const auto model = read(key, L"MultiSelectModel");
+        const bool same = actual == expected;
+        std::printf("MENU command %ls exact=%d owner=%d model=%d\n",
+            mode, same, owner == L"StanleyLl0yd/LockPeek", model == L"Single");
+        if (!same) std::printf("MENU command actual=[%ls] expected=[%ls]\n",
+            actual.c_str(), expected.c_str());
+        return same && owner == L"StanleyLl0yd/LockPeek" && model == L"Single";
+    };
+    const auto run = [&](const wchar_t* mode, DWORD expected) {
+        Child child;
+        DWORD code = UINT32_MAX;
+        const bool launched = LaunchApp(exe, mode, child);
+        const DWORD wait = launched ? WaitForSingleObject(child.p, 10000) : WAIT_FAILED;
+        const bool observed = wait == WAIT_OBJECT_0 && GetExitCodeProcess(child.p, &code);
+        std::printf("MENU mode=%ls launched=%d wait=%lu observed=%d code=%lu expected=%lu\n",
+            mode, launched, static_cast<unsigned long>(wait), observed,
+            static_cast<unsigned long>(code), static_cast<unsigned long>(expected));
+        return observed && code == expected;
+    };
+    const auto optedOut = [&] {
+        DWORD value = 0, bytes = sizeof(value);
+        return RegGetValueW(HKEY_CURRENT_USER, prefs, L"ExplorerMenuDisabled", RRF_RT_REG_DWORD,
+            nullptr, &value, &bytes) == ERROR_SUCCESS && value == 1;
+    };
+    // Only the explicit disposable ordinary-profile CI invokes this fixture.
+    // Refuse preexisting verb paths or an existing opt-out record.
+    DWORD value = 0, bytes = sizeof(value);
+    const auto prefStatus = RegGetValueW(HKEY_CURRENT_USER, prefs, L"ExplorerMenuDisabled",
+        RRF_RT_REG_DWORD, nullptr, &value, &bytes);
+    if (!absent(fileKey) || !absent(folderKey) ||
+        (prefStatus != ERROR_FILE_NOT_FOUND && prefStatus != ERROR_PATH_NOT_FOUND)) return 21;
+    bool registered = false, complete = false;
+    const auto completeRegistration = [&] {
+        const DWORD status = QueryExplorerMenu(registered, &complete);
+        std::printf("MENU query status=%lu owned=%d complete=%d\n",
+            static_cast<unsigned long>(status), registered, complete);
+        return status == ERROR_SUCCESS && registered && complete;
+    };
+    Check(run(L"--register-menu", ERROR_SUCCESS), "actual ordinary EXE registers menu");
+    Check(command(fileKey, L" --file \"%1\""), "exact owned single-selection file command");
+    Check(command(folderKey, L" --folder \"%1\""), "exact owned single-selection folder command");
+    Check(completeRegistration(), "combined registration reports complete");
+    // Remove only the test-created folder command in the disposable profile;
+    // the owner marker remains, but the menu is no longer fully installed.
+    Check(RegDeleteKeyW(HKEY_CURRENT_USER, (std::wstring(folderKey) + L"\\command").c_str()) == ERROR_SUCCESS &&
+        QueryExplorerMenu(registered, &complete) == ERROR_SUCCESS && registered && !complete,
+        "owned marker without command reports partial registration");
+    Check(run(L"--register-menu", ERROR_SUCCESS), "actual EXE refresh succeeds");
+    Check(command(folderKey, L" --folder \"%1\""), "refresh repairs exact folder command");
+    Check(completeRegistration(), "refresh restores complete status");
+    Check(run(L"--unregister-menu", ERROR_SUCCESS) && absent(fileKey) && absent(folderKey) && optedOut(),
+        "actual ordinary EXE removes both entries and remembers opt-out");
+    Check(EnsureExplorerMenu() == ERROR_SUCCESS && absent(fileKey) && absent(folderKey),
+        "ordinary tray registration respects previous opt-out");
+    if (failures) {
+        std::printf("EXPLORER MENU FAILURES: %d\n", failures);
+        return 1;
+    }
+    HKEY collision = nullptr;
+    DWORD disposition = 0;
+    const auto created = RegCreateKeyExW(HKEY_CURRENT_USER, folderKey, 0, nullptr, 0,
+        KEY_SET_VALUE, nullptr, &collision, &disposition);
+    constexpr wchar_t sentinel[] = L"LockPeek-owned-test-collision";
+    if (created != ERROR_SUCCESS || disposition != REG_CREATED_NEW_KEY) {
+        if (collision) RegCloseKey(collision);
+        return 22;
+    }
+    const auto written = RegSetValueExW(collision, L"LockPeekOwner", 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(sentinel), sizeof(sentinel));
+    RegCloseKey(collision);
+    if (written != ERROR_SUCCESS) return 23;
+    Check(run(L"--register-menu", ERROR_ACCESS_DENIED) && absent(fileKey) &&
+        read(folderKey, L"LockPeekOwner") == sentinel && optedOut(),
+        "known foreign folder entry refuses installation without changing file entry");
+    // Simulate an interrupted earlier file-only installation in this
+    // disposable profile. A foreign folder must not prevent owned cleanup.
+    HKEY partial = nullptr;
+    disposition = 0;
+    const auto partialCreated = RegCreateKeyExW(HKEY_CURRENT_USER, fileKey, 0, nullptr, 0,
+        KEY_SET_VALUE, nullptr, &partial, &disposition);
+    constexpr wchar_t owner[] = L"StanleyLl0yd/LockPeek";
+    if (partialCreated != ERROR_SUCCESS || disposition != REG_CREATED_NEW_KEY) {
+        if (partial) RegCloseKey(partial);
+        return 24;
+    }
+    const auto partialWritten = RegSetValueExW(partial, L"LockPeekOwner", 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(owner), sizeof(owner));
+    RegCloseKey(partial);
+    if (partialWritten != ERROR_SUCCESS) return 25;
+    Check(QueryExplorerMenu(registered, &complete) == ERROR_ACCESS_DENIED && registered && !complete,
+        "query retains owned partial status despite foreign entry");
+    Check(run(L"--unregister-menu", ERROR_ACCESS_DENIED) && absent(fileKey) &&
+        read(folderKey, L"LockPeekOwner") == sentinel && optedOut(),
+        "owned file entry is removed; foreign folder entry and opt-out remain");
+    // Delete only the test-created leaf with its exact marker, never a tree.
+    Check(read(folderKey, L"LockPeekOwner") == sentinel &&
+        RegDeleteKeyW(HKEY_CURRENT_USER, folderKey) == ERROR_SUCCESS,
+        "remove only owned collision fixture leaf");
+    if (!failures) {
+        Check(run(L"--register-menu", ERROR_SUCCESS) &&
+            command(fileKey, L" --file \"%1\"") && command(folderKey, L" --folder \"%1\""),
+            "explicit re-enable restores both owned entries");
+        Check(run(L"--unregister-menu", ERROR_SUCCESS) && absent(fileKey) && absent(folderKey) && optedOut(),
+            "finish with both owned entries removed");
+    }
+    std::printf("EXPLORER MENU FAILURES: %d\n", failures);
+    return failures ? 1 : 0;
+}
+
 int DiagnosticOwnedFixture(wchar_t** argv) {
     using namespace lockpeek;
     if (RequireOrdinaryToken() != ERROR_SUCCESS) return 20;
@@ -3124,6 +3257,8 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--explorer-menu-fixture")
+        return ExplorerMenuFixture(argv[2]);
     if ((argc == 7 && std::wstring_view(argv[1]) == L"--cli-owned-fixture") ||
         (argc == 6 && (std::wstring_view(argv[1]) == L"--cli-folder-fixture" ||
                        std::wstring_view(argv[1]) == L"--cli-wait-fixture")))
