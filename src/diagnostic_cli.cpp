@@ -146,7 +146,10 @@ std::string DiagnosticJsonLine(size_t index, std::wstring_view path,
     out += ",\"partial\":"; Bool(out, result.partial);
     out += ",\"timed_out\":"; Bool(out, result.timeout);
     out += ",\"canceled\":"; Bool(out, result.canceled);
+    const bool interrupted = result.canceled || result.timeout;
+    out += ",\"holders_omitted_due_to_interruption\":"; Bool(out, interrupted);
     out += ",\"lock_release_guaranteed\":false,\"holders\":[";
+    if (interrupted) { out += "]}\n"; return out; }
     bool first = true;
     for (const auto& hit : result.hits) {
         if (!first) out += ',';

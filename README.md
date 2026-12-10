@@ -44,7 +44,7 @@ Get-Content .\result.jsonl -Encoding utf8 | ForEach-Object { ConvertFrom-Json $_
 $p.ExitCode
 ~~~
 
-Exit codes: 0 = all observations complete (not proof of release); 1 = at least one incomplete/error/canceled/timeout observation; 2 = invalid input; 3 = nonordinary or unverified token; 4 = unavailable or failed stdout; 5 = internal failure. Scan work has a shared 120-second cancellation budget plus bounded worker teardown; an output consumer must drain stdout. Remaining inputs are reported canceled after cancellation. Ctrl+C/Break is supported when a console is attached; otherwise use the fixed budget. These are point-in-time observations, not live monitoring or action authority.
+Exit codes: 0 = all observations complete (not proof of release); 1 = at least one incomplete/error/canceled/timeout observation; 2 = invalid input; 3 = nonordinary or unverified token; 4 = unavailable or failed stdout; 5 = internal failure. Scan work has a shared 120-second cancellation budget plus bounded worker teardown; an output consumer must drain stdout. Remaining inputs are reported canceled after cancellation. Starting with v0.5.8, file observations (including wait) add the schema-1 boolean `holders_omitted_due_to_interruption`: true for cancellation or timeout, with an empty holders array that does not represent an absence observation. Previously emitted records are unchanged. Ctrl+C/Break is supported when a console is attached; otherwise use the fixed budget. These are point-in-time observations, not live monitoring or action authority.
 
 ### Explicit bounded waiting (v0.5.4 candidate)
 

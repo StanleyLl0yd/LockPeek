@@ -205,6 +205,7 @@ try {
             !$waitRows[0].previous_matches_observed -or $waitRows[0].scan_attempts -lt 2 -or
             !$waitRows[0].pinned_file_id -or $null -eq $waitRows[0].pinned_volume -or
             !$waitRows[0].incomplete -or $waitRows[0].lock_release_guaranteed -ne $false -or
+            !$waitRows[0].holders_omitted_due_to_interruption -or @($waitRows[0].holders).Count -ne 0 -or
             (Get-FileHash -LiteralPath $first).Hash -ne $firstHash -or
             (Get-FileHash -LiteralPath $second).Hash -ne $secondHash) {
             throw 'Ordinary wait CLI deadline/uncertainty/nonmutation fixture failed'

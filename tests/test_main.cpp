@@ -485,17 +485,33 @@ void DiagnosticCliTests() {
         json.find("\"duplicate_of\":0") != std::string::npos &&
         json.find("\\u0442\\u0435\\u0441\\u0442") != std::string::npos &&
         json.find("a\\\"b.exe") != std::string::npos &&
+        json.find("\"holders_omitted_due_to_interruption\":false") != std::string::npos &&
+        json.find("\"pid\":42") != std::string::npos &&
         json.find("\"lock_release_guaranteed\":false") != std::string::npos,
         "diagnostic CLI JSON preserves identity precision, escapes text and reports uncertainty");
     observed.inaccessible = 1;
     Check(!DiagnosticComplete(observed) && DiagnosticJsonLine(0, paths[0], observed).find(
         "\"status\":\"incomplete\"") != std::string::npos, "diagnostic CLI reports incomplete evidence");
     observed.canceled = true;
-    Check(DiagnosticJsonLine(0, paths[0], observed).find("\"status\":\"canceled\"") != std::string::npos,
-          "diagnostic CLI reports cancellation");
+    const auto canceledJson = DiagnosticJsonLine(0, paths[0], observed);
+    Check(canceledJson.find("\"status\":\"canceled\"") != std::string::npos &&
+          canceledJson.find("\"holders_omitted_due_to_interruption\":true") != std::string::npos &&
+          canceledJson.find("\"holders\":[]") != std::string::npos &&
+          canceledJson.find("\"pid\":") == std::string::npos,
+          "diagnostic CLI reports cancellation without publishing interrupted holders");
     observed.timeout = true;
-    Check(DiagnosticJsonLine(0, paths[0], observed).find("\"status\":\"timeout\"") != std::string::npos,
-          "diagnostic CLI reports timeout");
+    const auto bothJson = DiagnosticJsonLine(0, paths[0], observed);
+    Check(bothJson.find("\"status\":\"timeout\"") != std::string::npos &&
+          bothJson.find("\"canceled\":true") != std::string::npos &&
+          bothJson.find("\"holders_omitted_due_to_interruption\":true") != std::string::npos &&
+          bothJson.find("\"holders\":[]") != std::string::npos,
+          "diagnostic CLI retains both interruption flags without publishing holders");
+    observed.canceled = false;
+    const auto timeoutJson = DiagnosticJsonLine(0, paths[0], observed);
+    Check(timeoutJson.find("\"status\":\"timeout\"") != std::string::npos &&
+          timeoutJson.find("\"holders_omitted_due_to_interruption\":true") != std::string::npos &&
+          timeoutJson.find("\"holders\":[]") != std::string::npos,
+          "diagnostic CLI reports standalone timeout without publishing interrupted holders");
     Check(!DiagnosticComplete(ScanResult{}), "diagnostic CLI requires verified identity");
     Check(ParseDiagnosticWaitMs(L"1") == 1000 && ParseDiagnosticWaitMs(L"120") == 120000,
           "bounded wait accepts explicit finite duration");
@@ -2855,8 +2871,16 @@ void BatchCancellationFixture(const std::wstring& first, const std::wstring& sec
     const bool finished = requested && AwaitBatchReport(child, search, report, 10000, true);
     const auto canceled = report.find(L"Canceled; result incomplete.") != std::wstring::npos ||
                           report.find(L"Отменено; результат неполный.") != std::wstring::npos;
-    Check(finished && canceled && report.find(L"PID ") == std::wstring::npos,
-          "actual batch Cancel stops bounded scan work and reports incomplete observations");
+    const auto notPublished = report.find(L"Holder observation not published for interrupted scan.") != std::wstring::npos ||
+                              report.find(L"Наблюдение процессов прерванной проверки не опубликовано.") != std::wstring::npos;
+    const bool noHolders = report.find(L"PID ") == std::wstring::npos &&
+        report.find(L"Observed holders: ") == std::wstring::npos &&
+        report.find(L"Наблюдаемые процессы: ") == std::wstring::npos;
+    if (!(finished && canceled && notPublished && noHolders))
+        std::fwprintf(stderr, L"Batch cancellation: requested=%d finished=%d canceled=%d omitted=%d noHolders=%d report=%ls\n",
+                      requested, finished, canceled, notPublished, noHolders, report.c_str());
+    Check(finished && canceled && notPublished && noHolders,
+          "actual batch Cancel stops bounded scan work and reports incomplete observations without publishing interrupted holders");
     if (finished) Check(ClickOwnedButton(search.window, IDOK), "close canceled batch report");
     DWORD code = 0;
     Check(WaitForSingleObject(child.p, 5000) == WAIT_OBJECT_0 && GetExitCodeProcess(child.p, &code) && code == 1,
