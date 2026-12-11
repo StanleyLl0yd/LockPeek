@@ -640,6 +640,53 @@ void UnitTests() {
         Check(!D3SelectionFor(d3, 0, 7, 42) && !D3SelectionFor(d3, 1, 7, 99),
               "D3 refuses self and invalid selection");
         Check(D3SelectionFor(d3, 0, 8, 99) != selection, "D3 selection is generation bound");
+        Check(!D4ReviewSelectionFor(d3, 0, 7, 99, true),
+              "D4 refuses D3-permitted partial report even for a verified positive");
+        auto d4 = d3;
+        d4.partial = false;
+        const auto d4Review = D4ReviewSelectionFor(d4, 0, 7, 99, true);
+        Check(d4Review && selection && d4Review->process == selection->process &&
+              d4Review->file == selection->file && d4Review->generation == 7,
+              "D4 complete ordinary selection supplies read-only review input only");
+        Check(!D4ReviewSelectionFor(d4, 0, 7, 99, false) &&
+              !D4ReviewSelectionFor(d4, 0, 7, 42, true) &&
+              !D4ReviewSelectionFor(d4, 1, 7, 99, true) &&
+              !D4ReviewSelectionFor(d4, 0, 0, 99, true) &&
+              D4ReviewSelectionFor(d4, 0, 8, 99, true) != d4Review,
+              "D4 rejects unsupported context, own process, invalid row and missing generation");
+        for (const auto counter : {&ScanResult::inaccessible, &ScanResult::uninspectable,
+                                   &ScanResult::skippedPathQueries,
+                                   &ScanResult::ntstatus, &ScanResult::debugPrivilegeError}) {
+            auto incomplete = d4;
+            incomplete.*counter = 1;
+            Check(!D4ReviewSelectionFor(incomplete, 0, 7, 99, true),
+                  "D4 counter-only uncertainty refuses review selection");
+        }
+        auto failedD4 = d4;
+        failedD4.win32Error = ERROR_ACCESS_DENIED;
+        Check(!D4ReviewSelectionFor(failedD4, 0, 7, 99, true), "D4 rejects scan error");
+        for (const auto flag : {&ScanResult::partial, &ScanResult::truncated, &ScanResult::timeout,
+                                &ScanResult::canceled}) {
+            auto incomplete = d4;
+            incomplete.*flag = true;
+            Check(!D4ReviewSelectionFor(incomplete, 0, 7, 99, true),
+                  "D4 incomplete status refuses review selection");
+        }
+        for (const auto status : {DebugPrivilegeStatus::Enabled, DebugPrivilegeStatus::NotAssigned,
+                                  DebugPrivilegeStatus::Failed, static_cast<DebugPrivilegeStatus>(255)}) {
+            auto nonordinary = d4;
+            nonordinary.debugPrivilegeStatus = status;
+            Check(!D4ReviewSelectionFor(nonordinary, 0, 7, 99, true),
+                  "D4 rejects nonordinary or unknown recorded debug context");
+        }
+        d4.hits[0].match = Match::Path;
+        Check(!D4ReviewSelectionFor(d4, 0, 7, 99, true), "D4 refuses heuristic match");
+        d4.hits[0].match = Match::FileId;
+        d4.hits[0].service = L"service";
+        Check(!D4ReviewSelectionFor(d4, 0, 7, 99, true), "D4 refuses known service");
+        d4.hits[0].service.clear();
+        d4.hits.push_back(d4.hits.front());
+        Check(!D4ReviewSelectionFor(d4, 0, 7, 99, true), "D4 refuses ambiguous selected PID");
         if (selection) {
             auto different = *selection;
             ++different.process.creation;

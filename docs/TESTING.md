@@ -322,3 +322,7 @@ Extend the existing controlled child with a second inherited, independently open
 ## Waiting report consistency (prepared)
 
 The single-file copied report includes the same terminal waiting observation and caveat as the status panel (including file replacement), or an explicit latest-scan-only label during active waiting. A new scan/selection must not inherit a prior wait outcome. The existing deterministic native wait fixture checks active and final report text against the actual controls and verifies reset after selecting another file. No clipboard access is required by this test; the real report builder is exercised. No changes to scan, action authority, or wait notification behavior.
+
+## D4 production review selection boundary (prepared)
+
+The separate typed D4 read-only selection input reuses the existing exact file/process/generation selection checks but refuses incomplete reports (including counter-only indicators), unsupported ordinary context and any nonordinary or unknown recorded debug status. This is not a selected handle object, a live token check, action readiness or confirmation. Unit regressions exercise complete versus D3-permitted partial evidence, all recorded incompleteness indicators, debug states, known service, heuristic match, own process, duplicate PID and generation binding. No dispatch or source closure is added; retain independent real context/role/object checks and actual owned qualification for subsequent implementation.

@@ -127,6 +127,22 @@ inline std::optional<D3Selection> D3SelectionFor(const ScanResult& result, size_
             [&](const Hit& other) { return other.pid == hit.pid; }) != 1) return {};
     return D3Selection{{hit.pid, hit.creation}, {result.targetVolume, result.targetFileId}, generation};
 }
+struct D4ReviewSelection {
+    ServiceIdentity process{};
+    TargetIdentity file{};
+    uint64_t generation = 0;
+    bool operator==(const D4ReviewSelection&) const = default;
+};
+// Selection is read-only review input, not a handle identity or action authority.
+inline std::optional<D4ReviewSelection> D4ReviewSelectionFor(const ScanResult& result, size_t index,
+        uint64_t generation, DWORD self, bool ordinaryContext) noexcept {
+    if (!ordinaryContext || DiagnosticIncomplete(result) ||
+        result.debugPrivilegeStatus != DebugPrivilegeStatus::NotElevated || result.debugPrivilegeError)
+        return {};
+    const auto selected = D3SelectionFor(result, index, generation, self);
+    if (!selected) return {};
+    return D4ReviewSelection{selected->process, selected->file, selected->generation};
+}
 inline bool D3ConfirmationCurrent(const D3Selection& confirmed, const D3Selection& current,
                                   ULONGLONG started, ULONGLONG now, bool optedIn) noexcept {
     return optedIn && confirmed.generation != 0 && confirmed == current &&
