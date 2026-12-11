@@ -130,9 +130,7 @@ class App {
     bool pending_ = false;
     bool waiting_ = false;
     bool hadMatches_ = false;
-    bool waitIdentityPinned_ = false;
-    uint64_t waitVolume_ = 0;
-    std::array<uint8_t, 16> waitFileId_{};
+    WaitIdentityHistory waitIdentity_{};
     bool english_ = true;
     uint64_t generation_ = 0;
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
@@ -148,9 +146,23 @@ class App {
     int regressionD3Stage_ = 0; // 1 Settings, 2 No, 3 Yes and result
     bool regressionD3Warning_ = false, regressionD3Result_ = false;
     static constexpr UINT_PTR kRegressionModalTimer = 4;
-    static ScanResult RegressionScan(const std::wstring& path) {
+    unsigned regressionWaitSamples_ = 0;
+    ScanResult RegressionScan(const std::wstring& path) {
         if (path == L"fixture:allocation") throw std::bad_alloc{};
         ScanResult result{};
+        if (path == L"fixture:wait-provenance") {
+            const unsigned sample = ++regressionWaitSamples_;
+            if (sample == 1) {
+                result.hits.push_back({GetCurrentProcessId(), 1, Match::Path, L"fixture", {}});
+            } else {
+                result.targetIdentityAvailable = true;
+                result.targetVolume = 3;
+                result.targetFileId[0] = 3;
+                if (sample == 2)
+                    result.hits.push_back({GetCurrentProcessId(), 1, Match::FileId, L"fixture", {}});
+            }
+            return result;
+        }
         result.targetIdentityAvailable = true;
         result.targetVolume = path == L"fixture:B" ? 2 : 1;
         result.targetFileId[0] = path == L"fixture:B" ? 2 : 1;
@@ -596,8 +608,10 @@ class App {
                            L"Проверка неполная. Файл может всё ещё удерживаться. Удаление не гарантировано.");
             break;
         case WaitObservation::PartialUnpinned:
-            details = Text(L"Scan incomplete and original file identity unknown. It may still be held or replaced.",
-                           L"Проверка неполная, исходный файл не опознан. Он мог измениться или всё ещё удерживаться.");
+            summary = Text(L"No matching handles visible at this path",
+                           L"По этому пути совпадающих дескрипторов не видно");
+            details = Text(L"Scan incomplete; earlier matches could not all be linked to the original file. It may still be held or replaced.",
+                           L"Проверка неполная: не все прежние совпадения связаны с исходным файлом. Он мог быть заменён или всё ещё удерживаться.");
             break;
         case WaitObservation::MissingPinned:
             details = Text(L"Release cannot be guaranteed; deletion may still be blocked.",
@@ -606,8 +620,8 @@ class App {
         case WaitObservation::MissingUnpinned:
             summary = Text(L"No matching handles visible at this path",
                            L"По этому пути совпадающих дескрипторов не видно");
-            details = Text(L"The original file identity could not be verified; it may have changed.",
-                           L"Исходная идентичность файла не подтверждена. Он мог измениться.");
+            details = Text(L"Earlier matches could not all be linked to the original file; the path may have changed.",
+                           L"Не все прежние совпадения связаны с исходным файлом. Файл по этому пути мог быть заменён.");
             break;
         default: break;
         }
@@ -674,8 +688,7 @@ class App {
             return;
         }
         RefreshList();
-        const auto observation = EvaluateWaitObservation(waiting_, hadMatches_, waitIdentityPinned_,
-            waitVolume_, waitFileId_, result_);
+        const auto observation = EvaluateWaitObservation(waiting_, hadMatches_, waitIdentity_, result_);
         if (observation == WaitObservation::Replaced) {
             waiting_ = false;
             KillTimer(window_, kWaitTimer);
@@ -684,12 +697,7 @@ class App {
             UpdateButtons();
             return;
         }
-        if (waiting_ && !waitIdentityPinned_ && result_.targetIdentityAvailable &&
-            !result_.hits.empty()) {
-            waitVolume_ = result_.targetVolume;
-            waitFileId_ = result_.targetFileId;
-            waitIdentityPinned_ = true;
-        }
+        if (waiting_) waitIdentity_.ObserveMatches(result_);
         if (observation != WaitObservation::None) {
             waiting_ = false;
             KillTimer(window_, kWaitTimer);
@@ -1023,7 +1031,7 @@ class App {
         result_ = {};
         deleteProbe_ = {};
         hadMatches_ = false;
-        waitIdentityPinned_ = false;
+        waitIdentity_ = {};
         SetWindowTextW(file_, selected_.c_str());
         ListView_DeleteAllItems(list_);
         Start();
@@ -1159,11 +1167,7 @@ class App {
             }
             waiting_ = true;
             hadMatches_ = !result_.hits.empty();
-            waitIdentityPinned_ = result_.targetIdentityAvailable;
-            if (waitIdentityPinned_) {
-                waitVolume_ = result_.targetVolume;
-                waitFileId_ = result_.targetFileId;
-            }
+            waitIdentity_.Begin(result_);
             if (!busy_) Start();
         }
         UpdateButtons();
@@ -1932,10 +1936,10 @@ class App {
               !result_.targetIdentityAvailable && result_.hits.empty(),
               "superseded A completion is discarded before starting B");
         SendMessageW(window_, WM_COMMAND, MAKEWPARAM(kWait, BN_CLICKED), reinterpret_cast<LPARAM>(wait_));
-        check(waiting_ && !waitIdentityPinned_ && !hadMatches_, "wait during B scan cannot pin A identity");
+        check(waiting_ && !waitIdentity_.pinned && !hadMatches_, "wait during B scan cannot pin A identity");
         if (thread_.joinable()) thread_.join();
         check(PumpRegressionCompletion(), "native recovery timer drains B without a posted wakeup");
-        check(waiting_ && waitIdentityPinned_ && waitVolume_ == 2 && waitFileId_[0] == 2 &&
+        check(waiting_ && waitIdentity_.OriginalVerified() && waitIdentity_.volume == 2 && waitIdentity_.fileId[0] == 2 &&
               result_.targetVolume == 2 && ListView_GetItemCount(list_) == 1,
               "only B evidence reaches waiting state and result list");
         if (waiting_) ToggleWait();
@@ -2001,6 +2005,28 @@ class App {
             check(regressionModalCompleted_ && !settingsOpen_ && IsWindowEnabled(window_),
                   "real settings modal dispatches recovery timer and restores owner");
         }
+        if (settingsOpen_ || !PumpRegressionCompletion()) return;
+
+        Select(L"fixture:wait-provenance");
+        const bool initial = PumpRegressionCompletion() && !result_.targetIdentityAvailable &&
+            result_.hits.size() == 1 && result_.hits.front().match == Match::Path;
+        check(initial, "native wait fixture begins with path-only holder evidence");
+        if (!initial) return;
+        SendMessageW(window_, WM_COMMAND, MAKEWPARAM(kWait, BN_CLICKED), reinterpret_cast<LPARAM>(wait_));
+        const bool latePin = PumpRegressionCompletion() && waiting_ && waitIdentity_.pinned &&
+            !waitIdentity_.OriginalVerified() && result_.targetIdentityAvailable &&
+            ListView_GetItemCount(list_) == 1;
+        check(latePin, "native waiting retains earlier uncertainty after a verified positive scan");
+        if (!latePin) { if (waiting_) ToggleWait(); return; }
+        SendMessageW(window_, WM_TIMER, kWaitTimer, 0);
+        const bool finished = PumpRegressionCompletion();
+        wchar_t summary[256]{};
+        GetWindowTextW(status_, summary, static_cast<int>(std::size(summary)));
+        check(finished && !waiting_ && statusKind_ == StatusKind::WaitObserved &&
+            statusObservation_ == WaitObservation::MissingUnpinned && ListView_GetItemCount(list_) == 0 &&
+            std::wstring_view(summary) == Text(L"No matching handles visible at this path",
+                L"По этому пути совпадающих дескрипторов не видно"),
+            "native wait completion displays path-only absence after late identity pin");
     }
 #endif
 

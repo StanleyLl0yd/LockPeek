@@ -6,19 +6,46 @@ enum class WaitObservation {
     None, Replaced, MissingPinned, MissingUnpinned, PartialPinned, PartialUnpinned
 };
 
-// Preserve the existing wait state semantics. This is only an observation,
-// never proof that the original file is released or safe to delete.
-inline WaitObservation EvaluateWaitObservation(bool waiting, bool hadMatches, bool pinned,
-    uint64_t volume, const std::array<uint8_t, 16>& fileId, const ScanResult& result) noexcept {
+struct WaitIdentityHistory {
+    bool pinned = false;
+    bool unverifiedMatches = false;
+    uint64_t volume = 0;
+    std::array<uint8_t, 16> fileId{};
+
+    void ObserveMatches(const ScanResult& result) noexcept {
+        if (result.hits.empty()) return;
+        if (!result.targetIdentityAvailable) {
+            unverifiedMatches = true;
+        } else if (!pinned) {
+            pinned = true;
+            volume = result.targetVolume;
+            fileId = result.targetFileId;
+        }
+    }
+    void Begin(const ScanResult& result) noexcept {
+        *this = {};
+        if (result.targetIdentityAvailable) {
+            pinned = true;
+            volume = result.targetVolume;
+            fileId = result.targetFileId;
+        }
+        ObserveMatches(result);
+    }
+    bool OriginalVerified() const noexcept { return pinned && !unverifiedMatches; }
+};
+
+// A later pin detects subsequent replacement but cannot verify earlier path-only matches.
+inline WaitObservation EvaluateWaitObservation(bool waiting, bool hadMatches, const WaitIdentityHistory& history,
+    const ScanResult& result) noexcept {
     if (!waiting) return WaitObservation::None;
-    if (pinned && result.targetIdentityAvailable &&
-        (volume != result.targetVolume || fileId != result.targetFileId))
+    if (history.pinned && result.targetIdentityAvailable &&
+        (history.volume != result.targetVolume || history.fileId != result.targetFileId))
         return WaitObservation::Replaced;
     if (!hadMatches || !NoMatchingHandlesObserved(result) || result.ntstatus)
         return WaitObservation::None;
-    if (result.partial || result.inaccessible || result.uninspectable)
-        return pinned ? WaitObservation::PartialPinned : WaitObservation::PartialUnpinned;
-    return pinned ? WaitObservation::MissingPinned : WaitObservation::MissingUnpinned;
+    if (result.partial || result.inaccessible || result.uninspectable || result.skippedPathQueries)
+        return history.OriginalVerified() ? WaitObservation::PartialPinned : WaitObservation::PartialUnpinned;
+    return history.OriginalVerified() ? WaitObservation::MissingPinned : WaitObservation::MissingUnpinned;
 }
 constexpr bool NotifyWaitObservation(bool enabled, WaitObservation observation) noexcept {
     return enabled && observation != WaitObservation::None && observation != WaitObservation::Replaced;
