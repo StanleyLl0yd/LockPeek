@@ -318,3 +318,7 @@ The native GUI wait-state regression covers path-only holder evidence before and
 ## D4 alternate owned child object (candidate)
 
 Extend the existing controlled child with a second inherited, independently opened object of the same regular file. A read-only observation of that alternate slot must match the file identity and its independent retained reference but refuse the selected-object synthetic review. Re-observe the alternate object after the existing single owned source-close; both child controls must remain intact. No additional closure, arbitrary PID or slot input, race injection, product action or new privilege. This covers actual remote wrong-object evidence at a distinct slot, not same-slot reuse or production admission; the existing failure and race limitations remain.
+
+## Waiting report consistency (prepared)
+
+The single-file copied report includes the same terminal waiting observation and caveat as the status panel (including file replacement), or an explicit latest-scan-only label during active waiting. A new scan/selection must not inherit a prior wait outcome. The existing deterministic native wait fixture checks active and final report text against the actual controls and verifies reset after selecting another file. No clipboard access is required by this test; the real report builder is exercised. No changes to scan, action authority, or wait notification behavior.
