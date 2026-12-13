@@ -16,7 +16,7 @@
 
 - When the initially selected file cannot be opened even for attributes (e.g. exclusive sharing), LockPeek cannot pin its file ID. If waiting observes path-only matches before or after pinning an identity, subsequent successful identity observations cannot verify those earlier matches. A later absence is reported **at the path**, even if a later pin detects subsequent replacements. The message remains explicitly weaker than an original pinned-ID result.
 
-- A partial scan may show that previously detected handles are no longer visible and stop polling with an **explicitly uncertain** notice; this is not proof of release. Errors, timeouts, truncation, and missing current target identity never trigger this observation. Manual Win10/11 GUI verification remains required.
+- A partial scan may show that previously detected handles are no longer visible and stop polling with an **explicitly uncertain** notice; this is not proof of release. The v0.5.10 candidate includes the waiting observation and its caveat in the copied single-file report; while waiting is active, the report describes only the latest recorded scan. Errors, timeouts, truncation, and missing current target identity never trigger this observation. Manual Win10/11 GUI verification remains required.
 
 - Optional wait notifications are best effort; Windows can suppress them. The ordinary resident requests a notification on its existing icon, while standalone/elevated windows request bounded taskbar attention. No filename or path is included. Closing/hiding stops repeated waiting; notification settings do not enable implicit monitoring. A notification never guarantees release.
 
