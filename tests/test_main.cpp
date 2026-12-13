@@ -33,6 +33,7 @@
 #include <string>
 #include <vector>
 
+int ScanProgressContractTests();
 int M4CReadOnlyEvidenceTests();
 int M4CScopedEvidenceTests(bool requireOrdinary);
 int M4CScopedChild(wchar_t** argv);
@@ -3791,6 +3792,7 @@ int wmain(int argc, wchar_t** argv) {
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SERVICE_FAULT", nullptr);
     UnitTests();
+    failures += ScanProgressContractTests();
     failures += M4CReadOnlyEvidenceTests();
     failures += M4CScopedEvidenceTests(false);
     D3OwnedExecutionTests(false);
