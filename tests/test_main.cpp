@@ -160,7 +160,7 @@ void OwnedMappedPathTests() {
             Check(DeleteFileW(path) != FALSE, "remove owned mapping fixture");
         }
     } cleanup{temporary};
-    std::wstring target, openedPath;
+    NativeMappingPaths target;
     {
         const Handle file(CreateFileW(temporary, GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -171,11 +171,6 @@ void OwnedMappedPathTests() {
             Check(false, "size own mapping file"); return;
         }
         target = NativeMappingTargetPath(file.get());
-        openedPath.resize(32768);
-        const DWORD openedLength = GetFinalPathNameByHandleW(file.get(), openedPath.data(),
-            static_cast<DWORD>(openedPath.size()), VOLUME_NAME_NT | FILE_NAME_OPENED);
-        if (!openedLength || openedLength >= openedPath.size()) openedPath.clear();
-        else openedPath.resize(openedLength);
         const Handle mapping(CreateFileMappingW(file.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
         if (!mapping.good()) { Check(false, "create own read-only mapping"); return; }
         cleanup.view = MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0);
@@ -200,10 +195,10 @@ void OwnedMappedPathTests() {
     std::printf("MAPPING OWNED DIRECT query=%d queryError=%lu state=0x%lX type=0x%lX mappedError=%lu normalizedLength=%zu openedLength=%zu mappedLength=%zu normalizedExact=%d normalizedIgnoreCase=%d openedExact=%d openedIgnoreCase=%d\n",
         queryBytes == sizeof(direct), static_cast<unsigned long>(queryError),
         static_cast<unsigned long>(direct.State), static_cast<unsigned long>(direct.Type),
-        static_cast<unsigned long>(mappedError), target.size(), openedPath.size(), mappedName.size(),
-        !mappedName.empty() && target == mappedName, sameIgnoringCase(target),
-        !mappedName.empty() && openedPath == mappedName, sameIgnoringCase(openedPath));
-    Check(queryBytes == sizeof(direct) && direct.Type == MEM_MAPPED && !mappedName.empty(),
+        static_cast<unsigned long>(mappedError), target.normalized.size(), target.opened.size(), mappedName.size(),
+        !mappedName.empty() && target.normalized == mappedName, sameIgnoringCase(target.normalized),
+        !mappedName.empty() && target.opened == mappedName, sameIgnoringCase(target.opened));
+    Check(queryBytes == sizeof(direct) && direct.Type == MEM_MAPPED && target.matches(mappedName),
           "owned view reports mapped memory and a native path after handle closure");
     const auto data = ObserveMappedPath(process.get(), target, 65536, 5000);
     Check(data.dataMatches > 0 && !data.imageMatches && !data.error && !data.canceled,
@@ -211,7 +206,7 @@ void OwnedMappedPathTests() {
     std::printf("MAPPING OWNED data regions=%u candidates=%u image=%u data=%u uncertain=%u error=%lu limited=%d timedOut=%d\n",
         data.regions, data.candidates, data.imageMatches, data.dataMatches, data.uncertain,
         static_cast<unsigned long>(data.error), data.limited, data.timedOut);
-    std::wstring imagePath;
+    NativeMappingPaths imagePath;
     {
         const Handle image(CreateFileW(Self().c_str(), FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -228,8 +223,15 @@ void OwnedMappedPathTests() {
     const auto limited = ObserveMappedPath(process.get(), target, 1, 5000);
     Check(limited.regions == 1 && limited.limited && !limited.error,
           "mapping observation respects region cap");
-    Check(ObserveMappedPath(process.get(), L"", 1, 5000).error == ERROR_INVALID_PARAMETER,
+    Check(ObserveMappedPath(process.get(), {}, 1, 5000).error == ERROR_INVALID_PARAMETER,
           "mapping observation refuses missing native target");
+    const NativeMappingPaths aliases{L"\\Device\\Volume\\Normalized", L"\\Device\\Volume\\Opened"};
+    Check(aliases.matches(aliases.normalized) && aliases.matches(aliases.opened) &&
+          !aliases.matches(L"\\Device\\Volume\\opened") && !aliases.matches(L"") &&
+          !aliases.matches(L"\\Device\\Volume\\Opened2"),
+          "mapping matches either exact path form without case folding or prefix matches");
+    Check(ObserveMappedPath(process.get(), {aliases.normalized, L"invalid"}, 1, 5000).error ==
+          ERROR_INVALID_PARAMETER, "mapping rejects invalid alternate path");
 }
 void OwnedRemoteMappingTests(bool requireOrdinary) {
     using namespace lockpeek;
@@ -251,7 +253,7 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
             Check(DeleteFileW(data.c_str()) != FALSE, "remove owned remote mapping data");
         }
     } files{temporary, {}, {}};
-    std::wstring target;
+    NativeMappingPaths target;
     {
         const Handle data(CreateFileW(files.data.c_str(), GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -269,7 +271,7 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
     }
     files.exe = exe;
     const auto controlPath = files.data + L"-control";
-    std::wstring negative;
+    NativeMappingPaths negative;
     {
         const Handle control(CreateFileW(controlPath.c_str(), FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_NEW,
@@ -278,15 +280,18 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
         files.control = controlPath;
         negative = NativeMappingTargetPath(control.get());
     }
-    std::wstring imagePath;
+    NativeMappingPaths imagePath;
     {
         const Handle image(CreateFileW(files.exe.c_str(), FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL, nullptr));
         if (image.good()) imagePath = NativeMappingTargetPath(image.get());
     }
+    const auto overlaps = [](const NativeMappingPaths& x, const NativeMappingPaths& y) {
+        return x.matches(y.normalized) || x.matches(y.opened);
+    };
     if (target.empty() || negative.empty() || imagePath.empty() ||
-        target == negative || target == imagePath || negative == imagePath) {
+        overlaps(target, negative) || overlaps(target, imagePath) || overlaps(negative, imagePath)) {
         Check(false, "capture distinct owned mapping paths"); return;
     }
     const auto prefix = std::wstring(L"Local\\LockPeek-Mapping-") + std::to_wstring(GetCurrentProcessId()) +

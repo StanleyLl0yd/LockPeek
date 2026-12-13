@@ -13,7 +13,14 @@ struct MappedPathObservation {
 
 // Exact native path observation only; never File ID or action authority.
 // Call only in a bounded isolated diagnostic worker or an owned test fixture.
-std::wstring NativeMappingTargetPath(HANDLE file);
-MappedPathObservation ObserveMappedPath(HANDLE process, std::wstring_view target,
+struct NativeMappingPaths {
+    std::wstring normalized, opened;
+    bool empty() const noexcept { return normalized.empty() && opened.empty(); }
+    bool matches(std::wstring_view path) const noexcept {
+        return !path.empty() && (path == normalized || path == opened);
+    }
+};
+NativeMappingPaths NativeMappingTargetPath(HANDLE file);
+MappedPathObservation ObserveMappedPath(HANDLE process, const NativeMappingPaths& target,
     uint32_t maxRegions, DWORD budgetMs, const volatile LONG* cancel = nullptr);
 }

@@ -8,20 +8,32 @@
 #include <limits>
 
 namespace lockpeek {
-std::wstring NativeMappingTargetPath(HANDLE file) {
+namespace {
+bool ValidNativePath(std::wstring_view path) noexcept {
+    return path.size() < 32768 && path.starts_with(L"\\Device\\") &&
+        path.find(L'\0') == std::wstring_view::npos;
+}
+std::wstring NativePath(HANDLE file, DWORD nameKind) {
     std::wstring path(32768, L'\0');
     const DWORD length = GetFinalPathNameByHandleW(file, path.data(),
-        static_cast<DWORD>(path.size()), VOLUME_NAME_NT | FILE_NAME_NORMALIZED);
+        static_cast<DWORD>(path.size()), VOLUME_NAME_NT | nameKind);
     if (!length || length >= path.size()) return {};
     path.resize(length);
+    if (!ValidNativePath(path)) return {};
     return path;
 }
+}
+NativeMappingPaths NativeMappingTargetPath(HANDLE file) {
+    return {NativePath(file, FILE_NAME_NORMALIZED), NativePath(file, FILE_NAME_OPENED)};
+}
 
-MappedPathObservation ObserveMappedPath(HANDLE process, std::wstring_view target,
+MappedPathObservation ObserveMappedPath(HANDLE process, const NativeMappingPaths& target,
     uint32_t maxRegions, DWORD budgetMs, const volatile LONG* cancel) {
     MappedPathObservation result{};
-    if (!process || process == INVALID_HANDLE_VALUE || target.empty() || target.size() >= 32768 ||
-        !target.starts_with(L"\\Device\\") || !maxRegions || maxRegions > 65536 ||
+    if (!process || process == INVALID_HANDLE_VALUE || target.empty() ||
+        (!target.normalized.empty() && !ValidNativePath(target.normalized)) ||
+        (!target.opened.empty() && !ValidNativePath(target.opened)) ||
+        !maxRegions || maxRegions > 65536 ||
         !budgetMs || budgetMs > 5000) {
         result.error = ERROR_INVALID_PARAMETER;
         return result;
@@ -64,8 +76,9 @@ MappedPathObservation ObserveMappedPath(HANDLE process, std::wstring_view target
             ++result.candidates;
             const DWORD length = K32GetMappedFileNameW(process, region.BaseAddress, name.data(),
                 static_cast<DWORD>(name.size()));
-            if (!length || length >= name.size()) ++result.uncertain;
-            else if (std::wstring_view(name.data(), length) == target) {
+            if (!length || length >= name.size() || !ValidNativePath(std::wstring_view(name.data(), length)))
+                ++result.uncertain;
+            else if (target.matches(std::wstring_view(name.data(), length))) {
                 if (region.Type == MEM_IMAGE) ++result.imageMatches;
                 else ++result.dataMatches;
             }
