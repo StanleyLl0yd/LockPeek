@@ -127,6 +127,8 @@ int HoldFile(const wchar_t* filename, const wchar_t* ready, const wchar_t* stop,
 }
 void OwnedMappedPathTests() {
     using namespace lockpeek;
+    const Handle process(OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId()));
+    if (!process.good()) { Check(false, "open owned process for mapping metadata only"); return; }
     wchar_t directory[MAX_PATH + 1]{}, temporary[MAX_PATH + 1]{};
     const DWORD length = GetTempPathW(MAX_PATH, directory);
     if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpm", 0, temporary)) {
@@ -158,7 +160,7 @@ void OwnedMappedPathTests() {
     }
     // Both owned source handles are closed; only the view remains.
     Check(!target.empty(), "capture owned file native path before closing handles");
-    const auto data = ObserveMappedPath(GetCurrentProcess(), target, 65536, 5000);
+    const auto data = ObserveMappedPath(process.get(), target, 65536, 5000);
     Check(data.dataMatches > 0 && !data.imageMatches && !data.error && !data.canceled,
           "actual retained data view detected after original handles close");
     std::printf("MAPPING OWNED data regions=%u candidates=%u image=%u data=%u uncertain=%u error=%lu limited=%d timedOut=%d\n",
@@ -171,17 +173,17 @@ void OwnedMappedPathTests() {
             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
         if (image.good()) imagePath = NativeMappingTargetPath(image.get());
     }
-    const auto image = ObserveMappedPath(GetCurrentProcess(), imagePath, 65536, 5000);
+    const auto image = ObserveMappedPath(process.get(), imagePath, 65536, 5000);
     Check(image.imageMatches > 0 && !image.error && !image.canceled,
           "actual running owned executable image detected by native mapped path");
     volatile LONG canceled = 1;
-    const auto stopped = ObserveMappedPath(GetCurrentProcess(), target, 65536, 5000, &canceled);
+    const auto stopped = ObserveMappedPath(process.get(), target, 65536, 5000, &canceled);
     Check(stopped.canceled && !stopped.regions && !stopped.imageMatches && !stopped.dataMatches,
           "mapping observation honors preexisting cancellation");
-    const auto limited = ObserveMappedPath(GetCurrentProcess(), target, 1, 5000);
+    const auto limited = ObserveMappedPath(process.get(), target, 1, 5000);
     Check(limited.regions == 1 && limited.limited && !limited.error,
           "mapping observation respects region cap");
-    Check(ObserveMappedPath(GetCurrentProcess(), L"", 1, 5000).error == ERROR_INVALID_PARAMETER,
+    Check(ObserveMappedPath(process.get(), L"", 1, 5000).error == ERROR_INVALID_PARAMETER,
           "mapping observation refuses missing native target");
 }
 void CheckHolderExit(const Child& child) {
