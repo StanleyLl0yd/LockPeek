@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "../src/scanner.h"
+#include "../src/mapping_scan.h"
 #include "../src/version.h"
 #include "../src/settings.h"
 #include "../src/placement.h"
@@ -123,6 +124,65 @@ int HoldFile(const wchar_t* filename, const wchar_t* ready, const wchar_t* stop,
     // Several sequential isolated scans can each consume their watchdog.
     // Keep an independent finite lifetime in case the test parent disappears.
     return WaitForSingleObject(stopEvent.get(), 300000) == WAIT_OBJECT_0 ? 0 : 5;
+}
+void OwnedMappedPathTests() {
+    using namespace lockpeek;
+    wchar_t directory[MAX_PATH + 1]{}, temporary[MAX_PATH + 1]{};
+    const DWORD length = GetTempPathW(MAX_PATH, directory);
+    if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpm", 0, temporary)) {
+        Check(false, "create owned mapping fixture"); return;
+    }
+    struct Cleanup {
+        const wchar_t* path;
+        void* view = nullptr;
+        ~Cleanup() {
+            if (view) Check(UnmapViewOfFile(view) != FALSE, "unmap owned data view");
+            Check(DeleteFileW(path) != FALSE, "remove owned mapping fixture");
+        }
+    } cleanup{temporary};
+    std::wstring target;
+    {
+        const Handle file(CreateFileW(temporary, GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        LARGE_INTEGER size{}; size.QuadPart = 4096;
+        if (!file.good() || !SetFilePointerEx(file.get(), size, nullptr, FILE_BEGIN) ||
+            !SetEndOfFile(file.get())) {
+            Check(false, "size own mapping file"); return;
+        }
+        target = NativeMappingTargetPath(file.get());
+        const Handle mapping(CreateFileMappingW(file.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+        if (!mapping.good()) { Check(false, "create own read-only mapping"); return; }
+        cleanup.view = MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0);
+        if (!cleanup.view) { Check(false, "retain own read-only view"); return; }
+    }
+    // Both owned source handles are closed; only the view remains.
+    Check(!target.empty(), "capture owned file native path before closing handles");
+    const auto data = ObserveMappedPath(GetCurrentProcess(), target, 65536, 5000);
+    Check(data.dataMatches > 0 && !data.imageMatches && !data.error && !data.canceled,
+          "actual retained data view detected after original handles close");
+    std::printf("MAPPING OWNED data regions=%u candidates=%u image=%u data=%u uncertain=%u error=%lu limited=%d timedOut=%d\n",
+        data.regions, data.candidates, data.imageMatches, data.dataMatches, data.uncertain,
+        static_cast<unsigned long>(data.error), data.limited, data.timedOut);
+    std::wstring imagePath;
+    {
+        const Handle image(CreateFileW(Self().c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (image.good()) imagePath = NativeMappingTargetPath(image.get());
+    }
+    const auto image = ObserveMappedPath(GetCurrentProcess(), imagePath, 65536, 5000);
+    Check(image.imageMatches > 0 && !image.error && !image.canceled,
+          "actual running owned executable image detected by native mapped path");
+    volatile LONG canceled = 1;
+    const auto stopped = ObserveMappedPath(GetCurrentProcess(), target, 65536, 5000, &canceled);
+    Check(stopped.canceled && !stopped.regions && !stopped.imageMatches && !stopped.dataMatches,
+          "mapping observation honors preexisting cancellation");
+    const auto limited = ObserveMappedPath(GetCurrentProcess(), target, 1, 5000);
+    Check(limited.regions == 1 && limited.limited && !limited.error,
+          "mapping observation respects region cap");
+    Check(ObserveMappedPath(GetCurrentProcess(), L"", 1, 5000).error == ERROR_INVALID_PARAMETER,
+          "mapping observation refuses missing native target");
 }
 void CheckHolderExit(const Child& child) {
     if (!child.p) return;
@@ -3791,6 +3851,7 @@ int wmain(int argc, wchar_t** argv) {
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SERVICE_FAULT", nullptr);
     UnitTests();
+    OwnedMappedPathTests();
     failures += M4CReadOnlyEvidenceTests();
     failures += M4CScopedEvidenceTests(false);
     D3OwnedExecutionTests(false);
