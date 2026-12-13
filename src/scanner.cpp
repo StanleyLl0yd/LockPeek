@@ -989,7 +989,7 @@ int RunDeleteProbeWorker(const std::wstring& filename, const std::wstring& ident
 }
 
 namespace {
-constexpr uint32_t kD3ReviewMagic = 0x3252444C; // LDR2
+constexpr uint32_t kD3ReviewMagic = 0x3352444C; // LDR3
 constexpr DWORD kD3ReviewDeadlineMs = 8000;
 struct WireD3Review {
     uint32_t magic = kD3ReviewMagic, size = 0, status = 0, error = ERROR_GEN_FAILURE;
@@ -997,8 +997,9 @@ struct WireD3Review {
     uint64_t creation = 0;
     uint32_t pid = 0, reserved = 0;
     ULONGLONG observedAt = 0;
+    ScopedHolderObservation scope{};
 };
-static_assert(sizeof(WireD3Review) == 64);
+static_assert(sizeof(WireD3Review) == 80);
 WireD3Review D3Reply(D3ReviewStatus status, DWORD error, const D3Selection* verified = nullptr) noexcept {
     WireD3Review out{};
     out.size = sizeof(out);
@@ -1020,8 +1021,11 @@ bool ValidD3Review(const WireD3Review& w, const D3Selection& expected, bool forc
         return !w.error && w.observedAt && w.observedAt <= GetTickCount64() &&
             (status != D3ReviewStatus::ForceReady || force) &&
             (status != D3ReviewStatus::HolderObserved || !force) &&
-            w.file == expected.file && w.pid == expected.process.pid && w.creation == expected.process.creation;
-    if (!w.error || w.file != TargetIdentity{} || w.pid || w.creation || w.observedAt) return false;
+            w.file == expected.file && w.pid == expected.process.pid && w.creation == expected.process.creation &&
+            (force ? w.scope == ScopedHolderObservation{} :
+                ValidScopedHolderObservation(w.scope, status == D3ReviewStatus::HolderObserved));
+    if (!w.error || w.file != TargetIdentity{} || w.pid || w.creation || w.observedAt ||
+        w.scope != ScopedHolderObservation{}) return false;
     return status == D3ReviewStatus::Unavailable || status == D3ReviewStatus::FileChanged ||
            status == D3ReviewStatus::ProcessChanged || status == D3ReviewStatus::Excluded ||
            status == D3ReviewStatus::ContextUnsupported ||
@@ -1327,7 +1331,8 @@ bool D3SameProcessObject(HANDLE first, HANDLE second) noexcept {
 }
 // Scope the existing scanner primitive to one independently bound process.
 // No names, contents, source closure, global negative cache or privilege fallback.
-D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection& selection) {
+D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection& selection,
+                              ScopedHolderObservation* scope) {
     const Handle duplicateAccess(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
         PROCESS_DUP_HANDLE, FALSE, selection.process.pid));
     if (!duplicateAccess.valid()) return {D3ReviewStatus::Unavailable, GetLastError()};
@@ -1349,26 +1354,55 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
         }
     }
     if (!fileType) return {D3ReviewStatus::Unavailable, ERROR_NOT_SUPPORTED};
+    if (scope) scope->flags = 1u;
+    const auto uncertain = [&] { if (scope) ++scope->uncertain; };
     for (size_t i = 0; i < snapshot.count; ++i) {
         const auto& item = snapshot.handles[i];
-        if (item.pid != selection.process.pid || item.typeIndex != fileType ||
-            !item.handle || reinterpret_cast<intptr_t>(reinterpret_cast<HANDLE>(item.handle)) <= 0) continue;
+        if (item.pid != selection.process.pid ||
+            (item.typeIndex != fileType && (!scope || item.typeIndex != 0))) continue;
+        if (scope) {
+            if (scope->candidates == kScopedReviewCandidateLimit) {
+                scope->flags |= 2u;
+                break;
+            }
+            ++scope->candidates;
+        }
+        if (item.typeIndex != fileType || !item.handle ||
+            reinterpret_cast<intptr_t>(reinterpret_cast<HANDLE>(item.handle)) <= 0) {
+            uncertain();
+            continue;
+        }
         HANDLE raw = nullptr;
         if (!DuplicateHandle(duplicateAccess.get(), reinterpret_cast<HANDLE>(item.handle),
-                             GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS)) continue;
+                             GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            uncertain();
+            continue;
+        }
         const Handle copy(raw);
-        if (!copy.valid() || GetFileType(copy.get()) != FILE_TYPE_DISK) continue;
+        if (!copy.valid()) { uncertain(); continue; }
+        const auto kind = GetFileType(copy.get());
+        if (kind != FILE_TYPE_DISK) {
+            if (!IsDefiniteNonDiskType(kind)) uncertain();
+            continue;
+        }
         FILE_ATTRIBUTE_TAG_INFO attributes{};
         FILE_ID_INFO actual{};
         if (!GetFileInformationByHandleEx(copy.get(), FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
             (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-            !FileIdentity(copy.get(), actual) || IdentityValue(actual) != selection.file) continue;
-        // A successful live duplicate is a positive observation at that instant.
-        // The source slot can subsequently change; nothing is retained or authorized.
-        return {D3ReviewStatus::HolderObserved, ERROR_SUCCESS};
+            !FileIdentity(copy.get(), actual)) {
+            uncertain();
+            continue;
+        }
+        const auto observed = IdentityValue(actual);
+        if (scope && !UsableIdentity(observed)) { uncertain(); continue; }
+        if (observed != selection.file) continue;
+        // Positive observations are point-in-time, not retained objects or authority.
+        if (!scope) return {D3ReviewStatus::HolderObserved, ERROR_SUCCESS};
+        ++scope->matches;
     }
     // Skipped/unknown candidates and changing handles forbid an absence claim.
-    return {D3ReviewStatus::HolderNotObserved, ERROR_SUCCESS};
+    return {scope && scope->matches ? D3ReviewStatus::HolderObserved : D3ReviewStatus::HolderNotObserved,
+            ERROR_SUCCESS};
 }
 WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& selection,
                               const std::wstring& expectedImage) {
@@ -1421,7 +1455,8 @@ WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& 
     if (force && (!D3InteractiveToken(caller.get(), callerFacts) || !D3InteractiveToken(target.get(), targetFacts)))
         return fail(D3ReviewStatus::Excluded, ERROR_ACCESS_DENIED);
     const ULONGLONG evidenceStarted = GetTickCount64();
-    const auto holder = ObserveD3Holder(process.get(), pinned.get(), selection);
+    ScopedHolderObservation scope{};
+    const auto holder = ObserveD3Holder(process.get(), pinned.get(), selection, force ? nullptr : &scope);
     if (holder.status != D3ReviewStatus::HolderObserved && holder.status != D3ReviewStatus::HolderNotObserved)
         return fail(holder.status, holder.error);
     error = CheckProbePath(filename);
@@ -1452,8 +1487,11 @@ WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& 
     if (freshProtection.status != D3ReviewStatus::IdentityOnly) return fail(freshProtection.status, freshProtection.error);
     const auto freshIdentity = D3ProcessIdentity(process.get(), selection.process);
     if (freshIdentity.status != D3ReviewStatus::IdentityOnly) return fail(freshIdentity.status, freshIdentity.error);
-    if (!force || holder.status != D3ReviewStatus::HolderObserved)
-        return D3Reply(holder.status, ERROR_SUCCESS, &selection);
+    if (!force || holder.status != D3ReviewStatus::HolderObserved) {
+        auto reply = D3Reply(holder.status, ERROR_SUCCESS, &selection);
+        reply.scope = scope;
+        return reply;
+    }
     if (!D3InteractiveToken(currentCaller.get(), freshCaller) ||
         !D3InteractiveToken(currentTarget.get(), freshTarget))
         return fail(D3ReviewStatus::Excluded, ERROR_ACCESS_DENIED);
@@ -2106,7 +2144,7 @@ D3ReviewResult RunD3ReviewTransport(const std::wstring& filename, const D3Select
     if (transport.timeout) return {D3ReviewStatus::TimedOut, ERROR_TIMEOUT};
     if (transport.win32Error) return {D3ReviewStatus::Unavailable, transport.win32Error};
     if (!ValidD3Review(wire, selection, force)) return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
-    return {static_cast<D3ReviewStatus>(wire.status), wire.error, wire.observedAt};
+    return {static_cast<D3ReviewStatus>(wire.status), wire.error, wire.observedAt, wire.scope};
 }
 bool D3Canceled(const volatile LONG* cancel) noexcept {
     return cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0);

@@ -182,6 +182,17 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
         detail = text(L"Required identity evidence is unavailable.", L"Необходимые сведения об идентичности недоступны."); break;
     }
     if (review.error) detail += text(L" (Win32: ", L" (Win32: ") + std::to_wstring(review.error) + L")";
+    if (review.scope.available()) {
+        detail += text(L"\r\n\r\nSelected process snapshot: examined candidate records: ",
+                       L"\r\n\r\nСнимок выбранного процесса: обработано записей-кандидатов: ");
+        detail += std::to_wstring(review.scope.candidates);
+        detail += text(L"; matching File ID: ", L"; совпадения File ID: ") + std::to_wstring(review.scope.matches);
+        detail += text(L"; uncertain: ", L"; непроверенные: ") + std::to_wstring(review.scope.uncertain);
+        if (review.scope.limited())
+            detail += text(L"; inspection limit reached", L"; достигнут лимит проверки");
+        detail += text(L". The snapshot can change; these are observations, not proof of complete coverage or safe handle closure.",
+                       L". Снимок может измениться; наблюдения не доказывают полноту проверки или безопасность закрытия.");
+    }
     if (review.status == D3ReviewStatus::Excluded || review.status == D3ReviewStatus::ContextUnsupported ||
         review.status == D3ReviewStatus::RoleUnavailable || review.status == D3ReviewStatus::ActionDenied)
         detail += text(L"\r\n\r\nLeave this process running.", L"\r\n\r\nОставьте этот процесс запущенным.");
