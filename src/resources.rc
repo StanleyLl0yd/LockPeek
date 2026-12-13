@@ -2,6 +2,7 @@
 #include "version.h"
 1 RT_MANIFEST "src\\app.manifest"
 201 ICON "src\\lockpeek.ico"
+401 RCDATA "LICENSE"
 
 1 VERSIONINFO
 FILEVERSION LOCKPEEK_VERSION_NUMERIC
@@ -19,6 +20,8 @@ BEGIN
             VALUE "FileDescription", "LockPeek\0"
             VALUE "FileVersion", LOCKPEEK_VERSION_TEXT
             VALUE "InternalName", "LockPeek\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 LockPeek contributors\0"
+            VALUE "Comments", "GPL-3.0-or-later; no warranty\0"
             VALUE "OriginalFilename", "LockPeek.exe\0"
             VALUE "ProductName", "LockPeek\0"
             VALUE "ProductVersion", LOCKPEEK_VERSION_TEXT
