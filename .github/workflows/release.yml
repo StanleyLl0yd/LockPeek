@@ -87,7 +87,25 @@ jobs:
             abort "CI qualification regression: #{outcome}/#{job_outcome}: #{error}" unless
               status.success? == expected && output == (expected ? '123' : '')
           end
-          puts 'Release permission, Bash syntax and CI fail-closed regression PASS (no publication)'
+          packaging = script[/^test -s LICENSE && test -s COPYRIGHT\.md\n.*?^\)\n/m] or abort 'Missing license/source packaging block'
+          packaging_harness = <<~'BASH'
+            set -euo pipefail
+            export LC_ALL=C
+            repo=StanleyLl0yd/LockPeek
+            sha="$(git rev-parse HEAD)"
+            version="$(sed -n 's/^#define LOCKPEEK_VERSION_TEXT "\([0-9.]*\)"$/\1/p' src/version.h)"
+            tag="v$version"
+            notes="docs/releases/$tag.md"
+            run=123
+            test ! -e dist
+            mkdir dist
+            trap 'rm -rf dist' EXIT
+            printf 'non-executable packaging review fixture\n' >dist/LockPeek.exe
+            hash="$(sha256sum dist/LockPeek.exe | cut -d' ' -f1)"
+          BASH
+          _, error, status = Open3.capture3('bash', '-c', [packaging_harness, packaging].join("\n"))
+          abort "License/source packaging regression: #{error}" unless status.success?
+          puts 'Release permission, Bash syntax, CI fail-closed and license/source packaging regression PASS (no publication)'
           RUBY
 
   qualify:

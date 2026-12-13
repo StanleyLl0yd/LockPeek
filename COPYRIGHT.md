@@ -6,7 +6,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 LockPeek project-owned source code and original assets are free software: you may redistribute and/or modify them under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
-LockPeek is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
+LockPeek is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text (LICENSE.txt in the binary ZIP).
 
 Third-party material remains subject to its own terms; this notice does not grant rights the contributors do not own. Windows APIs, SDK and compiler/runtime components are not relicensed by this project. Check applicable redistribution conditions before publishing binaries.
 

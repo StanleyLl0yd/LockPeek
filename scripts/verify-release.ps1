@@ -11,6 +11,49 @@ if (!(Test-Path -LiteralPath $Exe)) { throw "Missing EXE: $Exe" }
 $File=Get-Item -LiteralPath $Exe
 $Bytes=$File.Length
 $Hash=(Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
+$LicensePath=Join-Path (Split-Path -Parent $PSScriptRoot) 'LICENSE'
+if (!('LockPeekLicenseResourceVerifier' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+public static class LockPeekLicenseResourceVerifier {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern IntPtr LoadLibraryExW(string path, IntPtr reserved, uint flags);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern bool FreeLibrary(IntPtr module);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern IntPtr FindResourceW(IntPtr module, IntPtr name, IntPtr type);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern uint SizeofResource(IntPtr module, IntPtr resource);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LockResource(IntPtr loaded);
+    public static void Verify(string executable, string license) {
+        byte[] expected = File.ReadAllBytes(license);
+        if (expected.Length == 0 || expected.Length > 65536)
+            throw new InvalidDataException("Invalid license length");
+        IntPtr module = LoadLibraryExW(executable, IntPtr.Zero, 0x22);
+        if (module == IntPtr.Zero) throw new InvalidDataException("Cannot map EXE as data");
+        try {
+            IntPtr resource = FindResourceW(module, new IntPtr(401), new IntPtr(10));
+            if (resource == IntPtr.Zero || SizeofResource(module, resource) != expected.Length)
+                throw new InvalidDataException("License resource missing or incorrect length");
+            IntPtr loaded = LoadResource(module, resource);
+            IntPtr data = loaded == IntPtr.Zero ? IntPtr.Zero : LockResource(loaded);
+            if (data == IntPtr.Zero) throw new InvalidDataException("Cannot read license resource");
+            byte[] actual = new byte[expected.Length];
+            Marshal.Copy(data, actual, 0, actual.Length);
+            for (int i = 0; i < actual.Length; ++i)
+                if (actual[i] != expected[i]) throw new InvalidDataException("License resource mismatch");
+        } finally { FreeLibrary(module); }
+    }
+}
+'@
+}
+[LockPeekLicenseResourceVerifier]::Verify($File.FullName, $LicensePath)
+Write-Host 'PASS: embedded license equals exact source LICENSE bytes'
 . (Join-Path $PSScriptRoot 'msvc-toolchain.ps1')
 $Selected=Get-MsvcToolchain -VcVars $VcVars
 $Minor=$Selected.Minor
