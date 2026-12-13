@@ -160,7 +160,7 @@ void OwnedMappedPathTests() {
             Check(DeleteFileW(path) != FALSE, "remove owned mapping fixture");
         }
     } cleanup{temporary};
-    std::wstring target;
+    std::wstring target, openedPath;
     {
         const Handle file(CreateFileW(temporary, GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -171,6 +171,11 @@ void OwnedMappedPathTests() {
             Check(false, "size own mapping file"); return;
         }
         target = NativeMappingTargetPath(file.get());
+        openedPath.resize(32768);
+        const DWORD openedLength = GetFinalPathNameByHandleW(file.get(), openedPath.data(),
+            static_cast<DWORD>(openedPath.size()), VOLUME_NAME_NT | FILE_NAME_OPENED);
+        if (!openedLength || openedLength >= openedPath.size()) openedPath.clear();
+        else openedPath.resize(openedLength);
         const Handle mapping(CreateFileMappingW(file.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
         if (!mapping.good()) { Check(false, "create own read-only mapping"); return; }
         cleanup.view = MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0);
@@ -178,6 +183,28 @@ void OwnedMappedPathTests() {
     }
     // Both owned source handles are closed; only the view remains.
     Check(!target.empty(), "capture owned file native path before closing handles");
+    MEMORY_BASIC_INFORMATION direct{};
+    const SIZE_T queryBytes = VirtualQueryEx(process.get(), cleanup.view, &direct, sizeof(direct));
+    const DWORD queryError = queryBytes == sizeof(direct) ? ERROR_SUCCESS : GetLastError();
+    std::wstring mappedName(32768, L'\0');
+    const DWORD mappedLength = K32GetMappedFileNameW(process.get(), cleanup.view, mappedName.data(),
+        static_cast<DWORD>(mappedName.size()));
+    const DWORD mappedError = mappedLength ? ERROR_SUCCESS : GetLastError();
+    if (!mappedLength || mappedLength >= mappedName.size()) mappedName.clear();
+    else mappedName.resize(mappedLength);
+    const auto sameIgnoringCase = [&](const std::wstring& candidate) {
+        return !candidate.empty() && !mappedName.empty() &&
+            CompareStringOrdinal(candidate.data(), static_cast<int>(candidate.size()),
+                mappedName.data(), static_cast<int>(mappedName.size()), TRUE) == CSTR_EQUAL;
+    };
+    std::printf("MAPPING OWNED DIRECT query=%d queryError=%lu state=0x%lX type=0x%lX mappedError=%lu normalizedLength=%zu openedLength=%zu mappedLength=%zu normalizedExact=%d normalizedIgnoreCase=%d openedExact=%d openedIgnoreCase=%d\n",
+        queryBytes == sizeof(direct), static_cast<unsigned long>(queryError),
+        static_cast<unsigned long>(direct.State), static_cast<unsigned long>(direct.Type),
+        static_cast<unsigned long>(mappedError), target.size(), openedPath.size(), mappedName.size(),
+        !mappedName.empty() && target == mappedName, sameIgnoringCase(target),
+        !mappedName.empty() && openedPath == mappedName, sameIgnoringCase(openedPath));
+    Check(queryBytes == sizeof(direct) && direct.Type == MEM_MAPPED && !mappedName.empty(),
+          "owned view reports mapped memory and a native path after handle closure");
     const auto data = ObserveMappedPath(process.get(), target, 65536, 5000);
     Check(data.dataMatches > 0 && !data.imageMatches && !data.error && !data.canceled,
           "actual retained data view detected after original handles close");
