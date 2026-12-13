@@ -18,11 +18,11 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 public static class LockPeekLicenseResourceVerifier {
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
     private static extern IntPtr LoadLibraryExW(string path, IntPtr reserved, uint flags);
     [DllImport("kernel32.dll", SetLastError=true)]
     private static extern bool FreeLibrary(IntPtr module);
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
     private static extern IntPtr FindResourceW(IntPtr module, IntPtr name, IntPtr type);
     [DllImport("kernel32.dll", SetLastError=true)]
     private static extern uint SizeofResource(IntPtr module, IntPtr resource);

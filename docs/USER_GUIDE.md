@@ -4,7 +4,7 @@
 
 [Official project page](https://stanleyll0yd.github.io/en/apps/lockpeek/)
 
-LockPeek is a diagnostic tool. An open file handle **does not prove** that a process is preventing deletion, moving or renaming. Inaccessible processes, driver handles, share flags, remote filesystems and permissions may make the result incomplete.
+LockPeek is a diagnostic tool. An open file handle **does not prove** that a process is preventing deletion, moving or renaming. Current handle-only scans can miss executable images, loaded DLLs and retained file mappings. Hard worker interruption can lose in-flight observations; see [known limitations](LIMITATIONS.md). Inaccessible processes, driver handles, share flags, remote filesystems and permissions may make the result incomplete.
 
 ## Features
 
