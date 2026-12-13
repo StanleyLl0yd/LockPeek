@@ -125,6 +125,24 @@ int HoldFile(const wchar_t* filename, const wchar_t* ready, const wchar_t* stop,
     // Keep an independent finite lifetime in case the test parent disappears.
     return WaitForSingleObject(stopEvent.get(), 300000) == WAIT_OBJECT_0 ? 0 : 5;
 }
+int HoldMappedFile(const wchar_t* filename, const wchar_t* ready, const wchar_t* stop) {
+    void* view = nullptr;
+    {
+        const Handle file(CreateFileW(filename, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
+            FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!file.good()) return 3;
+        const Handle mapping(CreateFileMappingW(file.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+        if (!mapping.good()) return 4;
+        view = MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0);
+        if (!view) return 5;
+    }
+    struct Unmap { void* view; ~Unmap() { UnmapViewOfFile(view); } } unmap{view};
+    const Handle readyEvent(OpenEventW(EVENT_MODIFY_STATE, FALSE, ready));
+    const Handle stopEvent(OpenEventW(SYNCHRONIZE, FALSE, stop));
+    if (!readyEvent.good() || !stopEvent.good() || !SetEvent(readyEvent.get())) return 6;
+    return WaitForSingleObject(stopEvent.get(), 60000) == WAIT_OBJECT_0 ? 0 : 7;
+}
+
 void OwnedMappedPathTests() {
     using namespace lockpeek;
     const Handle process(OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId()));
@@ -186,6 +204,111 @@ void OwnedMappedPathTests() {
     Check(ObserveMappedPath(process.get(), L"", 1, 5000).error == ERROR_INVALID_PARAMETER,
           "mapping observation refuses missing native target");
 }
+void OwnedRemoteMappingTests(bool requireOrdinary) {
+    using namespace lockpeek;
+    if (QueryTokenMode().mode != TokenMode::Ordinary) {
+        std::puts("MAPPING OWNED REMOTE NOT RUN: ordinary context required");
+        if (requireOrdinary) Check(false, "ordinary mapping acceptance requires ordinary context");
+        return;
+    }
+    wchar_t directory[MAX_PATH + 1]{}, temporary[MAX_PATH + 1]{};
+    const DWORD length = GetTempPathW(MAX_PATH, directory);
+    if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpr", 0, temporary)) {
+        Check(false, "create owned remote mapping fixture"); return;
+    }
+    struct Cleanup {
+        std::wstring data, exe, control;
+        ~Cleanup() {
+            if (!control.empty()) Check(DeleteFileW(control.c_str()) != FALSE, "remove owned mapping control");
+            if (!exe.empty()) Check(DeleteFileW(exe.c_str()) != FALSE, "remove owned mapping executable");
+            Check(DeleteFileW(data.c_str()) != FALSE, "remove owned remote mapping data");
+        }
+    } files{temporary, {}, {}};
+    std::wstring target;
+    {
+        const Handle data(CreateFileW(files.data.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr));
+        LARGE_INTEGER size{}; size.QuadPart = 4096;
+        if (!data.good() || !SetFilePointerEx(data.get(), size, nullptr, FILE_BEGIN) ||
+            !SetEndOfFile(data.get())) {
+            Check(false, "size own remote mapping file"); return;
+        }
+        target = NativeMappingTargetPath(data.get());
+    }
+    const auto exe = files.data + L"-mapping.exe";
+    if (!CopyFileW(Self().c_str(), exe.c_str(), TRUE)) {
+        Check(false, "copy owned remote mapping executable"); return;
+    }
+    files.exe = exe;
+    const auto controlPath = files.data + L"-control";
+    std::wstring negative;
+    {
+        const Handle control(CreateFileW(controlPath.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!control.good()) { Check(false, "create own unmapped control"); return; }
+        files.control = controlPath;
+        negative = NativeMappingTargetPath(control.get());
+    }
+    std::wstring imagePath;
+    {
+        const Handle image(CreateFileW(files.exe.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (image.good()) imagePath = NativeMappingTargetPath(image.get());
+    }
+    if (target.empty() || negative.empty() || imagePath.empty() ||
+        target == negative || target == imagePath) {
+        Check(false, "capture distinct owned mapping paths"); return;
+    }
+    const auto prefix = std::wstring(L"Local\\LockPeek-Mapping-") + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64());
+    const auto readyName = prefix + L"-ready", stopName = prefix + L"-stop";
+    const Handle ready(CreateEventW(nullptr, TRUE, FALSE, readyName.c_str()));
+    const Handle stop(CreateEventW(nullptr, TRUE, FALSE, stopName.c_str()));
+    if (!ready.good() || !stop.good()) { Check(false, "create owned mapping events"); return; }
+    Child child;
+    struct Release { HANDLE event; ~Release() { SetEvent(event); } } release{stop.get()};
+    std::wstring command = QuoteArgument(files.exe) + L" --hold-mapping " +
+        QuoteArgument(files.data) + L" " + QuoteArgument(readyName) + L" " + QuoteArgument(stopName);
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(files.exe.c_str(), command.data(), nullptr, nullptr, FALSE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        Check(false, "launch owned mapping child"); return;
+    }
+    child.p = pi.hProcess; child.t = pi.hThread; child.pid = pi.dwProcessId;
+    if (WaitForSingleObject(ready.get(), 10000) != WAIT_OBJECT_0) {
+        Check(false, "owned child ready after closing file and mapping handles"); return;
+    }
+    HANDLE raw = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), child.p, GetCurrentProcess(), &raw,
+        PROCESS_QUERY_INFORMATION, FALSE, 0)) {
+        Check(false, "derive query-only reference to retained owned child"); return;
+    }
+    const Handle query(raw);
+    const auto data = ObserveMappedPath(query.get(), target, 65536, 5000);
+    const auto image = ObserveMappedPath(query.get(), imagePath, 65536, 5000);
+    const auto absent = ObserveMappedPath(query.get(), negative, 65536, 5000);
+    Check(data.dataMatches > 0 && !data.imageMatches && !data.error && !data.canceled,
+          "actual ordinary remote retained data view detected without source handles");
+    Check(image.imageMatches > 0 && !image.error && !image.canceled,
+          "actual ordinary remote owned executable image detected");
+    Check(!absent.imageMatches && !absent.dataMatches && !absent.error && !absent.canceled &&
+          !absent.timedOut && !absent.limited,
+          "distinct unmapped control has no observed match in owned child");
+    Check(WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "mapping observations leave owned child running");
+    std::printf("MAPPING OWNED REMOTE data=%u image=%u control=%u uncertain=%u/%u/%u limited=%d/%d/%d timedOut=%d/%d/%d\\n",
+        data.dataMatches, image.imageMatches, absent.imageMatches + absent.dataMatches,
+        data.uncertain, image.uncertain, absent.uncertain, data.limited, image.limited, absent.limited,
+        data.timedOut, image.timedOut, absent.timedOut);
+    SetEvent(stop.get());
+    DWORD code = 0;
+    Check(WaitForSingleObject(child.p, 10000) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(child.p, &code) && code == 0, "owned mapping child exits cooperatively");
+}
+
 void CheckHolderExit(const Child& child) {
     if (!child.p) return;
     DWORD code = 0;
@@ -3702,6 +3825,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring_view(argv[1]) == L"--m4d-owned-baseline")
         return M4DOwnedClosureTests() ? 1 : 0;
     if (argc == 2 && std::wstring_view(argv[1]) == L"--m4c-ci") {
+        OwnedRemoteMappingTests(true);
         failures += M4CScopedEvidenceTests(true);
         D3OwnedExecutionTests(true);
         if (!failures) D3ClientUiFixture({}, true);
@@ -3845,6 +3969,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         return lockpeek::RunScanWorker(argv[2]);
     }
+    if (argc == 5 && std::wstring_view(argv[1]) == L"--hold-mapping")
+        return HoldMappedFile(argv[2], argv[3], argv[4]);
     if ((argc == 5 || argc == 6) && std::wstring(argv[1]) == L"--hold") {
         if (argc == 6 && std::wstring(argv[5]) != L"--allow-delete") return 2;
         return HoldFile(argv[2], argv[3], argv[4], argc == 6);
@@ -3854,6 +3980,7 @@ int wmain(int argc, wchar_t** argv) {
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SERVICE_FAULT", nullptr);
     UnitTests();
     OwnedMappedPathTests();
+    OwnedRemoteMappingTests(false);
     failures += M4CReadOnlyEvidenceTests();
     failures += M4CScopedEvidenceTests(false);
     D3OwnedExecutionTests(false);
