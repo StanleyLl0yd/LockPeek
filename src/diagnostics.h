@@ -191,13 +191,27 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
         if (review.scope.limited())
             detail += text(L"; inspection limit reached", L"; достигнут лимит проверки");
         if (review.scope.uncertain) {
-            detail += text(L". Uncertainty breakdown: invalid records ", L". Причины неопределённости: некорректные записи ");
-            detail += std::to_wstring(review.scope.invalidRecords);
-            detail += text(L"; duplication failures ", L"; ошибки дублирования ") + std::to_wstring(review.scope.duplicateFailures);
-            detail += text(L"; unknown types ", L"; неизвестные типы ") + std::to_wstring(review.scope.unknownTypes);
-            detail += text(L"; attribute failures ", L"; ошибки атрибутов ") + std::to_wstring(review.scope.attributeFailures);
-            detail += text(L"; unsupported objects ", L"; неподдерживаемые объекты ") + std::to_wstring(review.scope.unsupportedObjects);
-            detail += text(L"; identity failures ", L"; ошибки идентификации ") + std::to_wstring(review.scope.identityFailures);
+            detail += text(L". Uncertainty breakdown: ", L". Причины неопределённости: ");
+            bool firstReason = true;
+            const auto reason = [&](uint32_t count, const wchar_t* en, const wchar_t* ru) {
+                if (!count) return;
+                if (!firstReason) detail += L"; ";
+                firstReason = false;
+                detail += text(en, ru) + std::to_wstring(count);
+            };
+            reason(review.scope.invalidRecords, L"invalid records ", L"некорректные записи ");
+            reason(review.scope.duplicateFailures, L"duplication failures ", L"ошибки дублирования ");
+            reason(review.scope.unknownTypes, L"unknown types ", L"неизвестные типы ");
+            reason(review.scope.attributeFailures, L"attribute failures ", L"ошибки атрибутов ");
+            if (review.scope.attributeFailures) {
+                detail += text(L" (first Win32 error: ", L" (первая ошибка Win32: ") +
+                    std::to_wstring(review.scope.firstAttributeError);
+                if (review.scope.mixedAttributeErrors)
+                    detail += text(L"; multiple error codes", L"; разные коды ошибок");
+                detail += L")";
+            }
+            reason(review.scope.unsupportedObjects, L"unsupported objects ", L"неподдерживаемые объекты ");
+            reason(review.scope.identityFailures, L"identity failures ", L"ошибки идентификации ");
         }
         detail += text(L". The snapshot can change; these are observations, not proof of complete coverage or safe handle closure.",
                        L". Снимок может измениться; наблюдения не доказывают полноту проверки или безопасность закрытия.");
