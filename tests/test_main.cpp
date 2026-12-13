@@ -137,6 +137,47 @@ int HoldMappedFile(const wchar_t* filename, const wchar_t* ready, const wchar_t*
         if (!view) return 5;
     }
     struct Unmap { void* view; ~Unmap() { UnmapViewOfFile(view); } } unmap{view};
+    // Only the project-built fixture embedded in this test executable is loaded.
+    const std::wstring dllPath = std::wstring(filename) + L"-fixture.dll";
+    struct FixtureModule {
+        const std::wstring& path;
+        HMODULE module = nullptr;
+        bool owned = false;
+        ~FixtureModule() {
+            if (module) FreeLibrary(module);
+            if (owned) DeleteFileW(path.c_str());
+        }
+    } fixture{dllPath};
+    const auto resource = FindResourceW(nullptr, MAKEINTRESOURCEW(501), RT_RCDATA);
+    const auto bytes = resource ? SizeofResource(nullptr, resource) : 0;
+    const auto loaded = resource ? LoadResource(nullptr, resource) : nullptr;
+    const auto data = loaded ? LockResource(loaded) : nullptr;
+    if (!data || !bytes || bytes > 1048576) return 8;
+    {
+        const Handle file(CreateFileW(dllPath.c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!file.good()) return 9;
+        fixture.owned = true;
+        DWORD written = 0;
+        if (!WriteFile(file.get(), data, bytes, &written, nullptr) || written != bytes) return 10;
+    }
+    {
+        const Handle pinned(CreateFileW(dllPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        if (!pinned.good()) return 11;
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        LARGE_INTEGER size{};
+        if (!GetFileInformationByHandleEx(pinned.get(), FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
+            (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            !GetFileSizeEx(pinned.get(), &size) || size.QuadPart != bytes) return 12;
+        std::vector<std::byte> actual(bytes);
+        DWORD read = 0;
+        if (!ReadFile(pinned.get(), actual.data(), bytes, &read, nullptr) ||
+            read != bytes || std::memcmp(actual.data(), data, bytes) != 0) return 13;
+        fixture.module = LoadLibraryExW(dllPath.c_str(), nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!fixture.module || !GetProcAddress(fixture.module, "LockPeekMappingFixtureMarker")) return 14;
+    }
     const Handle readyEvent(OpenEventW(EVENT_MODIFY_STATE, FALSE, ready));
     const Handle stopEvent(OpenEventW(SYNCHRONIZE, FALSE, stop));
     if (!readyEvent.good() || !stopEvent.good() || !SetEvent(readyEvent.get())) return 6;
@@ -320,13 +361,28 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
         Check(false, "derive query-only reference to retained owned child"); return;
     }
     const Handle query(raw);
+    NativeMappingPaths dllNative;
+    {
+        const auto dllPath = files.data + L"-fixture.dll";
+        const Handle dll(CreateFileW(dllPath.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (dll.good()) dllNative = NativeMappingTargetPath(dll.get());
+    }
+    if (dllNative.empty() || overlaps(dllNative, target) || overlaps(dllNative, imagePath) ||
+        overlaps(dllNative, negative)) {
+        Check(false, "capture distinct project-built loaded DLL path"); return;
+    }
     const auto data = ObserveMappedPath(query.get(), target, 65536, 5000);
     const auto image = ObserveMappedPath(query.get(), imagePath, 65536, 5000);
+    const auto dll = ObserveMappedPath(query.get(), dllNative, 65536, 5000);
     const auto absent = ObserveMappedPath(query.get(), negative, 65536, 5000);
     Check(data.dataMatches > 0 && !data.imageMatches && !data.error && !data.canceled,
           "actual ordinary remote retained data view detected without source handles");
     Check(image.imageMatches > 0 && !image.error && !image.canceled,
           "actual ordinary remote owned executable image detected");
+    Check(dll.imageMatches > 0 && !dll.dataMatches && !dll.error && !dll.canceled,
+          "actual ordinary remote project-built loaded DLL detected");
     Check(!absent.imageMatches && !absent.dataMatches && !absent.error && !absent.canceled &&
           !absent.timedOut && !absent.limited,
           "distinct unmapped control has no observed match in owned child");
@@ -335,10 +391,16 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
         data.dataMatches, image.imageMatches, absent.imageMatches + absent.dataMatches,
         data.uncertain, image.uncertain, absent.uncertain, data.limited, image.limited, absent.limited,
         data.timedOut, image.timedOut, absent.timedOut);
+    std::printf("MAPPING OWNED DLL image=%u data=%u uncertain=%u error=%lu limited=%d timedOut=%d\n",
+        dll.imageMatches, dll.dataMatches, dll.uncertain, static_cast<unsigned long>(dll.error),
+        dll.limited, dll.timedOut);
     SetEvent(stop.get());
     DWORD code = 0;
     Check(WaitForSingleObject(child.p, 10000) == WAIT_OBJECT_0 &&
         GetExitCodeProcess(child.p, &code) && code == 0, "owned mapping child exits cooperatively");
+    const auto dllPath = files.data + L"-fixture.dll";
+    Check(GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES &&
+          GetLastError() == ERROR_FILE_NOT_FOUND, "owned loaded DLL fixture removed on child exit");
 }
 
 void CheckHolderExit(const Child& child) {
