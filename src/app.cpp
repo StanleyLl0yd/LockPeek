@@ -598,7 +598,12 @@ class App {
         flash.uCount = 3;
         FlashWindowEx(&flash);
     }
-    void RenderWaitStatus(bool notify) {
+    std::pair<const wchar_t*, const wchar_t*> WaitStatusText() const {
+        if (statusKind_ == StatusKind::WaitReplaced)
+            return {Text(L"Waiting stopped: file changed", L"Ожидание остановлено: файл заменён"),
+                    Text(L"The selected path now refers to a different file. No release is implied.",
+                         L"По выбранному пути находится другой файл. Освобождение исходного файла не подтверждено.")};
+        if (statusKind_ != StatusKind::WaitObserved) return {};
         const wchar_t* summary = Text(L"Previously found handles are no longer visible",
                                       L"Ранее найденные дескрипторы больше не видны");
         const wchar_t* details = nullptr;
@@ -625,9 +630,14 @@ class App {
             break;
         default: break;
         }
-        if (details) {
+        return {summary, details};
+    }
+    void RenderWaitStatus(bool notify) {
+        const auto [summary, details] = WaitStatusText();
+        if (summary && details) {
             ShowStatus(summary, details);
-            if (notify) NotifyWait(summary, details, statusObservation_);
+            if (notify && statusKind_ == StatusKind::WaitObserved)
+                NotifyWait(summary, details, statusObservation_);
         }
     }
     void RenderStatus(bool notify = false) {
@@ -663,10 +673,6 @@ class App {
                        Text(L"Explicit open only; no deletion or rename.", L"Только открытие; без удаления и переименования."), Tone::Active);
             break;
         case StatusKind::WaitReplaced:
-            ShowStatus(Text(L"Waiting stopped: file changed", L"Ожидание остановлено: файл заменён"),
-                       Text(L"The selected path now refers to a different file. No release is implied.",
-                            L"По выбранному пути находится другой файл. Освобождение исходного файла не подтверждено."));
-            break;
         case StatusKind::WaitObserved: RenderWaitStatus(notify); break;
         case StatusKind::WaitStopped: ShowStatus(Text(L"Waiting stopped.", L"Ожидание остановлено.")); break;
         case StatusKind::WaitFailed:
@@ -1175,6 +1181,17 @@ class App {
     std::wstring Report() const {
         std::wstring report = L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n";
         report += Text(L"File: ", L"Файл: ") + selected_ + L"\r\n";
+        const auto [waitSummary, waitDetails] = WaitStatusText();
+        if (waitSummary && waitDetails) {
+            report += Text(L"Waiting observation: ", L"Результат ожидания: ");
+            report += waitSummary;
+            report += L"\r\n";
+            report += waitDetails;
+            report += L"\r\n";
+        } else if (waiting_) {
+            report += Text(L"Waiting active; report reflects the latest recorded scan only.\r\n",
+                           L"Ожидание продолжается; отчёт отражает только последнюю проверку.\r\n");
+        }
         report += Text(L"Explicit DELETE-access check: ", L"Явная проверка DELETE-доступа: ");
         report += DeleteProbeDescription(deleteProbe_, english_) + L"\r\n";
         report += Text(L"Matching processes: ", L"Совпадающих процессов: ") +
@@ -2018,6 +2035,9 @@ class App {
             ListView_GetItemCount(list_) == 1;
         check(latePin, "native waiting retains earlier uncertainty after a verified positive scan");
         if (!latePin) { if (waiting_) ToggleWait(); return; }
+        check(Report().find(Text(L"Waiting active; report reflects the latest recorded scan only.",
+            L"Ожидание продолжается; отчёт отражает только последнюю проверку.")) != std::wstring::npos,
+            "native report labels an active wait as the latest observation only");
         SendMessageW(window_, WM_TIMER, kWaitTimer, 0);
         const bool finished = PumpRegressionCompletion();
         wchar_t summary[256]{};
@@ -2027,6 +2047,17 @@ class App {
             std::wstring_view(summary) == Text(L"No matching handles visible at this path",
                 L"По этому пути совпадающих дескрипторов не видно"),
             "native wait completion displays path-only absence after late identity pin");
+        if (!finished) return;
+        wchar_t details[512]{};
+        GetWindowTextW(statusDetails_, details, static_cast<int>(std::size(details)));
+        const auto report = Report();
+        check(*summary && *details && report.find(summary) != std::wstring::npos &&
+            report.find(details) != std::wstring::npos,
+            "native report includes actual wait status and identity uncertainty");
+        Select(L"fixture:A");
+        const bool next = PumpRegressionCompletion();
+        check(next && Report().find(Text(L"Waiting observation: ", L"Результат ожидания: ")) == std::wstring::npos,
+            "new file observation does not retain previous wait report status");
     }
 #endif
 
