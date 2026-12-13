@@ -1905,6 +1905,21 @@ class App {
             ListView_SetItemState(list_, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         check(RegressionD3TargetCurrent(), "D3 actual native scan selects exact retained owned holder");
         if (!RegressionD3TargetCurrent()) return;
+        // Observe the actual ordinary scan already obtained for the owned fixture.
+        const auto d4Index = ProcessIndex(ListView_GetNextItem(list_, -1, LVNI_SELECTED));
+        if (!d4Index) { check(false, "D4 actual owned scan selection available"); return; }
+        const bool ordinaryContext = RequireOrdinaryToken() == ERROR_SUCCESS;
+        const bool incomplete = DiagnosticIncomplete(result_);
+        const bool ordinaryScan = result_.debugPrivilegeStatus == DebugPrivilegeStatus::NotElevated &&
+            !result_.debugPrivilegeError;
+        const auto d4Review = D4ReviewSelectionFor(result_, *d4Index, generation_, GetCurrentProcessId(), ordinaryContext);
+        std::printf("D4 REVIEW COVERAGE ordinary=%d incomplete=%d inaccessible=%lu uninspectable=%lu skippedPaths=%lu debug=%u eligible=%d\n",
+            ordinaryContext, incomplete, static_cast<unsigned long>(result_.inaccessible),
+            static_cast<unsigned long>(result_.uninspectable), static_cast<unsigned long>(result_.skippedPathQueries),
+            static_cast<unsigned>(result_.debugPrivilegeStatus), d4Review.has_value());
+        check(d4Review.has_value() == (ordinaryContext && ordinaryScan && !incomplete) &&
+            WaitForSingleObject(regressionD3Owned_, 0) == WAIT_TIMEOUT,
+            "D4 actual ordinary owned scan respects complete-evidence review gate without action");
         check(!D3ForceRequested(), "D3 native action refuses without opt-in");
         regressionD3Stage_ = 1;
         regressionModalDeadline_ = GetTickCount64() + 10000;
