@@ -708,6 +708,21 @@ void UnitTests() {
               D3ReviewDescription(sampled, false).find(L"ошибки дублирования 1") != std::wstring::npos &&
               D3ReviewDescription(sampled, true).find(L"not proof of complete coverage or safe handle closure") != std::wstring::npos,
               "localized read-only details preserve scoped uncertainty and disclaim action authority");
+        const D3ReviewResult attributeSample{D3ReviewStatus::HolderObserved, ERROR_SUCCESS, 1,
+            {8, 1, 2, 1, 0, 0, 0, 2, 0, 0, ERROR_ACCESS_DENIED, 1}};
+        const auto attributeEnglish = D3ReviewDescription(attributeSample, true);
+        const auto attributeRussian = D3ReviewDescription(attributeSample, false);
+        Check(attributeEnglish.find(L"attribute failures 2 (first Win32 error: 5; multiple error codes)") != std::wstring::npos &&
+              attributeRussian.find(L"ошибки атрибутов 2 (первая ошибка Win32: 5; разные коды ошибок)") != std::wstring::npos &&
+              attributeEnglish.find(L"invalid records") == std::wstring::npos &&
+              attributeEnglish.find(L"duplication failures") == std::wstring::npos &&
+              attributeEnglish.find(L"identity failures") == std::wstring::npos &&
+              attributeEnglish.find(L"not proof of complete coverage or safe handle closure") != std::wstring::npos,
+              "localized attribute error details show actual nonzero categories and mixed-error warning");
+        auto singleError = attributeSample;
+        singleError.scope.mixedAttributeErrors = 0;
+        Check(D3ReviewDescription(singleError, true).find(L"multiple error codes") == std::wstring::npos,
+              "single recorded attribute error code does not imply mixed errors");
         const auto selection = D3SelectionFor(d3, 0, 7, 99);
         Check(selection && selection->process.pid == 42 && selection->generation == 7,
               "D3 partial report permits read-only review of one selected File ID hit, not action");
