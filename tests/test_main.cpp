@@ -209,6 +209,41 @@ void D3OwnedExecutionFixture(bool requireOrdinary, bool replacementCase) {
         scoped.scope.candidates, scoped.scope.matches, scoped.scope.uncertain, scoped.scope.flags,
         scoped.scope.invalidRecords, scoped.scope.duplicateFailures, scoped.scope.unknownTypes,
         scoped.scope.attributeFailures, scoped.scope.unsupportedObjects, scoped.scope.identityFailures);
+    if (!replacementCase && scoped.status == D3ReviewStatus::HolderObserved) {
+        const auto controlPath = files.data + L"-review-control";
+        struct ReviewControlCleanup {
+            const std::wstring& path;
+            bool owned = false;
+            ~ReviewControlCleanup() {
+                if (owned) Check(DeleteFileW(path.c_str()) != FALSE, "remove own review control");
+            }
+        } controlCleanup{controlPath};
+        const Handle control(CreateFileW(controlPath.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL, nullptr));
+        controlCleanup.owned = control.good();
+        FILE_ID_INFO native{};
+        const bool controlReady = control.good() &&
+            GetFileInformationByHandleEx(control.get(), FileIdInfo, &native, sizeof(native));
+        Check(controlReady, "create independent owned review control");
+        if (controlReady) {
+            auto negative = selection;
+            negative.file.volume = native.VolumeSerialNumber;
+            std::memcpy(negative.file.fileId.data(), native.FileId.Identifier, negative.file.fileId.size());
+            Check(negative.file != selection.file, "owned review control has distinct File ID");
+            const auto absent = RunIsolatedD3Review(controlPath, negative, nullptr);
+            Check(absent.status == D3ReviewStatus::HolderNotObserved && !absent.error &&
+                  ValidScopedHolderObservation(absent.scope, false) &&
+                  WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
+                  "actual ordinary negative scoped review retains valid counts and owned holder");
+            auto changed = selection;
+            changed.file = negative.file;
+            const auto refused = RunIsolatedD3Review(files.data, changed, nullptr);
+            Check(refused.status == D3ReviewStatus::FileChanged && refused.scope == ScopedHolderObservation{} &&
+                  WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
+                  "actual changed-file scoped review refuses and returns no counts");
+        }
+    }
     const auto preflight = RunIsolatedD3Preflight(files.data, selection, image, nullptr);
     std::printf("D3 owned execution preflight status=%u error=%lu\n",
                 static_cast<unsigned>(preflight.status), preflight.error);
