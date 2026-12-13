@@ -655,7 +655,7 @@ void UnitTests() {
               !ValidScopedHolderObservation({3, 1, 1, 1}, true) &&
               !ValidScopedHolderObservation({3, 1, 1, 1, 1, 1}, true) &&
               !ValidScopedHolderObservation({3, 1, 1, 1, 0xffffffffu, 2}, true) &&
-              !ValidScopedHolderObservation({3, 2, 2, 1}, true) &&
+              !ValidScopedHolderObservation({3, 2, 2, 1, 0, 2}, true) &&
               !ValidScopedHolderObservation({3, 1, 0, 3}, true) &&
               !ValidScopedHolderObservation({3, 1, 0, 5}, true) &&
               !ValidScopedHolderObservation({3, 0, 0, 1}, true) &&
