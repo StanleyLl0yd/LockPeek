@@ -237,6 +237,8 @@ enum class D3ReviewStatus : uint32_t {
 inline constexpr uint32_t kScopedReviewCandidateLimit = 32768;
 struct ScopedHolderObservation {
     uint32_t candidates = 0, matches = 0, uncertain = 0, flags = 0;
+    uint32_t invalidRecords = 0, duplicateFailures = 0, unknownTypes = 0;
+    uint32_t attributeFailures = 0, unsupportedObjects = 0, identityFailures = 0;
     bool available() const noexcept { return (flags & 1u) != 0; }
     bool limited() const noexcept { return (flags & 2u) != 0; }
     bool operator==(const ScopedHolderObservation&) const = default;
@@ -244,7 +246,9 @@ struct ScopedHolderObservation {
 constexpr bool ValidScopedHolderObservation(const ScopedHolderObservation& s, bool matched) noexcept {
     return (s.flags == 1u || s.flags == 3u) && s.candidates <= kScopedReviewCandidateLimit &&
         s.matches <= s.candidates && s.uncertain <= s.candidates - s.matches &&
-        (s.matches != 0) == matched && (s.flags != 3u || s.candidates == kScopedReviewCandidateLimit);
+        (s.matches != 0) == matched && (s.flags != 3u || s.candidates == kScopedReviewCandidateLimit) &&
+        uint64_t{s.invalidRecords} + s.duplicateFailures + s.unknownTypes +
+            s.attributeFailures + s.unsupportedObjects + s.identityFailures == s.uncertain;
 }
 struct D3ReviewResult {
     D3ReviewStatus status = D3ReviewStatus::Unavailable;
