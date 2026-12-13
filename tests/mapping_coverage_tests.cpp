@@ -1,0 +1,58 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "../src/mapping_coverage.h"
+#include <cstdio>
+
+int MappingCoverageContractTests() {
+    using namespace lockpeek;
+    int failures = 0;
+    const auto check = [&](bool ok, const char* name) {
+        std::printf("%s: %s\n", ok ? "PASS" : "FAIL", name);
+        if (!ok) ++failures;
+    };
+    MappingSweep valid{};
+    valid.requested = valid.visited = 4;
+    valid.excluded = valid.unavailable = valid.unstable = valid.inspected = 1;
+    valid.regions = 10; valid.candidates = 5; valid.uncertain = 1;
+    valid.incompleteProcesses = 1;
+    valid.matchedProcesses = valid.count = 1;
+    valid.hits[0] = {123, 42, 1, 2};
+    check(ValidMappingSweep(valid) && MappingCoverageIncomplete(valid),
+          "mapping coverage accounts for inaccessible and uncertain observations");
+    auto bad = valid; bad.unstable = 0xffffffffu;
+    check(!ValidMappingSweep(bad), "mapping coverage rejects overflowing process accounting");
+    bad = valid; bad.hits[0].creation = 0;
+    check(!ValidMappingSweep(bad), "mapping coverage rejects unverified process identity");
+    bad = valid; bad.hits[0].imageRegions = 0xffffffffu;
+    check(!ValidMappingSweep(bad), "mapping coverage rejects overflowing region counts");
+    bad = valid; bad.hits[1] = {124, 43, 0, 1};
+    check(!ValidMappingSweep(bad), "mapping coverage rejects undeclared holder rows");
+    bad = valid; bad.flags = 32;
+    check(!ValidMappingSweep(bad), "mapping coverage rejects unknown flags");
+    bad = valid; ++bad.requested;
+    check(!ValidMappingSweep(bad), "mapping coverage rejects unexplained unfinished process list");
+    bad.flags = MappingTimedOut;
+    check(ValidMappingSweep(bad) && MappingCoverageIncomplete(bad),
+          "mapping coverage retains bounded observations with explicit timeout");
+    bad = valid; bad.flags = MappingTruncated;
+    check(!ValidMappingSweep(bad), "mapping coverage rejects inconsistent truncation");
+    MappingSweep duplicates{};
+    duplicates.requested = duplicates.visited = duplicates.inspected = 2;
+    duplicates.regions = duplicates.candidates = 2;
+    duplicates.matchedProcesses = duplicates.count = 2;
+    duplicates.hits[0] = {123, 42, 1, 0};
+    duplicates.hits[1] = {124, 42, 0, 1};
+    check(!ValidMappingSweep(duplicates), "mapping coverage rejects duplicate process IDs");
+    check(ValidMappingSweep(MappingSweep{}) && !MappingCoverageIncomplete(MappingSweep{}),
+          "empty bounded process list is not a positive observation");
+    const NativeMappingPaths example{L"\\Device\\Volume\\Test", {}};
+    const uint32_t repeated[]{42, 42};
+    const auto refused = ObserveMappingProcessList(example, repeated, 1000);
+    check(refused.error == ERROR_INVALID_DATA && !refused.visited &&
+          ValidMappingSweep(refused), "mapping process list rejects duplicates before opening processes");
+    volatile LONG canceled = 1;
+    const auto stopped = ObserveMappingSnapshot(example, 1000, &canceled);
+    check((stopped.flags & MappingCanceled) && (stopped.flags & MappingSnapshotIncomplete) &&
+          !stopped.visited && ValidMappingSweep(stopped), "mapping snapshot honors cancellation before enumeration");
+    return failures;
+}

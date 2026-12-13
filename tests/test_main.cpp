@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include "../src/scanner.h"
 #include "../src/mapping_scan.h"
+#include "../src/mapping_coverage.h"
 #include "../src/version.h"
 #include "../src/settings.h"
 #include "../src/placement.h"
@@ -34,6 +35,7 @@
 #include <string>
 #include <vector>
 
+int MappingCoverageContractTests();
 int M4CReadOnlyEvidenceTests();
 int M4CScopedEvidenceTests(bool requireOrdinary);
 int M4CScopedChild(wchar_t** argv);
@@ -323,6 +325,18 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
     const auto data = ObserveMappedPath(query.get(), target, 65536, 5000);
     const auto image = ObserveMappedPath(query.get(), imagePath, 65536, 5000);
     const auto absent = ObserveMappedPath(query.get(), negative, 65536, 5000);
+    const uint32_t pids[]{child.pid};
+    const auto coverage = ObserveMappingProcessList(target, pids, 5000);
+    FILETIME created{}, exited{}, kernel{}, user{};
+    ULARGE_INTEGER identity{};
+    if (GetProcessTimes(child.p, &created, &exited, &kernel, &user)) {
+        identity.LowPart = created.dwLowDateTime;
+        identity.HighPart = created.dwHighDateTime;
+    }
+    Check(ValidMappingSweep(coverage) && coverage.count == 1 && identity.QuadPart &&
+          coverage.hits[0].pid == child.pid && coverage.hits[0].creation == identity.QuadPart &&
+          coverage.hits[0].dataRegions > 0 && !coverage.hits[0].imageRegions,
+          "bounded process-list mapping observation attributes retained owned child identity");
     Check(data.dataMatches > 0 && !data.imageMatches && !data.error && !data.canceled,
           "actual ordinary remote retained data view detected without source handles");
     Check(image.imageMatches > 0 && !image.error && !image.canceled,
@@ -4011,6 +4025,7 @@ int wmain(int argc, wchar_t** argv) {
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SERVICE_FAULT", nullptr);
     UnitTests();
+    failures += MappingCoverageContractTests();
     OwnedMappedPathTests();
     OwnedRemoteMappingTests(false);
     failures += M4CReadOnlyEvidenceTests();
