@@ -3500,7 +3500,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 5 && std::wstring_view(argv[1]) == L"--folder-enumeration-fixture")
         return FolderEnumerationFixture(argv);
     if (argc == 7 && std::wstring_view(argv[1]) == L"--m4c-owned-c1") return M4CScopedChild(argv);
-    if (argc == 7 && std::wstring_view(argv[1]) == L"--m4c-owned-d4") return M4DOwnedChild(argv);
+    if (argc == 8 && std::wstring_view(argv[1]) == L"--m4c-owned-d4") return M4DOwnedChild(argv);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--m4d-owned-baseline")
         return M4DOwnedClosureTests() ? 1 : 0;
     if (argc == 2 && std::wstring_view(argv[1]) == L"--m4c-ci") {

@@ -1017,22 +1017,24 @@ int M4CScopedEvidenceTests(bool requireOrdinary) {
 // Test-only lifecycle. Parent creates both disposable file references and
 // the child; there is no entry point accepting a foreign PID or source slot.
 int M4DOwnedChild(wchar_t** argv) {
-    std::array<HANDLE, 5> handles{};
+    std::array<HANDLE, 6> handles{};
     for (size_t i = 0; i < handles.size(); ++i) {
         handles[i] = ParseFixtureHandle(argv[i + 2]);
         if (!handles[i]) return 2;
         for (size_t j = 0; j < i; ++j) if (handles[j] == handles[i]) return 2;
     }
     const OwnedReference control(handles[1]), ready(handles[2]), inspect(handles[3]), finish(handles[4]);
+    const OwnedReference sameFileControl(handles[5]);
     // The target slot is intentionally not an RAII owner: its externally
     // observed closure is the fixture's test truth. Process exit cleans up
     // any reference still present on failure without closing a reused slot.
     HANDLE tokenRaw = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tokenRaw)) return 3;
     const OwnedReference token(tokenRaw);
-    lockpeek::TargetIdentity targetId{}, controlId{};
+    lockpeek::TargetIdentity targetId{}, controlId{}, sameFileId{};
     if (CurrentContext(token.value) != Context::Ordinary ||
         !FixtureIdentity(handles[0], targetId) || !FixtureIdentity(control.value, controlId) ||
+        !FixtureIdentity(sameFileControl.value, sameFileId) || sameFileId != targetId ||
         targetId == controlId || !SetEvent(ready.value) ||
         WaitForSingleObject(inspect.value, 30000) != WAIT_OBJECT_0) return 4;
     DWORD flags = 0;
@@ -1040,7 +1042,8 @@ int M4DOwnedChild(wchar_t** argv) {
     const DWORD targetError = targetPresent ? ERROR_SUCCESS : GetLastError();
     lockpeek::TargetIdentity after{};
     const bool controlUnchanged = FixtureIdentity(control.value, after) && after == controlId;
-    const bool passed = !targetPresent && targetError == ERROR_INVALID_HANDLE && controlUnchanged;
+    const bool sameFileUnchanged = FixtureIdentity(sameFileControl.value, after) && after == sameFileId;
+    const bool passed = !targetPresent && targetError == ERROR_INVALID_HANDLE && controlUnchanged && sameFileUnchanged;
     if (WaitForSingleObject(finish.value, 30000) != WAIT_OBJECT_0) return 5;
     return passed ? 0 : 6;
 }
@@ -1088,7 +1091,7 @@ int M4DOwnedClosureTests() {
     };
     const OwnedReference pin(duplicateLocal(target.value));
     const OwnedReference independentFile(CreateFileW(targetPath.path.c_str(), GENERIC_READ,
-        shares, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        shares, &inherit, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     lockpeek::TargetIdentity sameFile{};
     check(pin.good() && FixtureIdentity(independentFile.value, sameFile) && sameFile == expected &&
         compare(target.value, pin.value) && !compare(pin.value, independentFile.value),
@@ -1098,7 +1101,8 @@ int M4DOwnedClosureTests() {
     const DWORD exeLength = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
     if (!exeLength || exeLength >= exe.size()) return 1;
     exe.resize(exeLength);
-    std::array<HANDLE, 5> inherited{target.value, control.value, ready.value, inspect.value, finish.value};
+    std::array<HANDLE, 6> inherited{target.value, control.value, ready.value, inspect.value, finish.value,
+        independentFile.value};
     AttributeList attributes;
     if (!attributes.initialized || !UpdateProcThreadAttribute(attributes.value, 0,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(), sizeof(inherited), nullptr, nullptr)) return 1;
@@ -1150,6 +1154,15 @@ int M4DOwnedClosureTests() {
     check(model.exactHandleIdentity == Evidence::Rejected &&
         Assess(Action::FileHandle, model) == Decision::Refused,
         "actual independent object of same File ID refuses synthetic review");
+    raw = nullptr;
+    if (!DuplicateHandle(process.value, independentFile.value, GetCurrentProcess(), &raw, 0, FALSE,
+        DUPLICATE_SAME_ACCESS)) return 1;
+    const OwnedReference sameFileRemote(raw);
+    model.exactHandleIdentity = exactObjectEvidence(sameFileRemote);
+    check(sameFileRemote.good() && compare(independentFile.value, sameFileRemote.value) &&
+        model.exactHandleIdentity == Evidence::Rejected &&
+        Assess(Action::FileHandle, model) == Decision::Refused,
+        "actual alternate child slot for same File ID refuses synthetic review");
     model.exactHandleIdentity = exactObjectEvidence(fresh);
     model.tokenMode = TokenMode::ElevatedCaller;
     check(Assess(Action::FileHandle, model) == Decision::Refused,
@@ -1176,6 +1189,14 @@ int M4DOwnedClosureTests() {
         ObserveFixtureSlot(process.value, controlSlot, unrelated) == SlotObservation::Matches &&
         WaitForSingleObject(retained.value, 0) == WAIT_TIMEOUT,
         "owned source slot absent, control file unchanged, child remains alive");
+    raw = nullptr;
+    if (!DuplicateHandle(process.value, independentFile.value, GetCurrentProcess(), &raw, 0, FALSE,
+        DUPLICATE_SAME_ACCESS)) return 1;
+    const OwnedReference sameFileAfter(raw);
+    lockpeek::TargetIdentity sameFileAfterId{};
+    check(sameFileAfter.good() && compare(sameFileAfter.value, independentFile.value) &&
+        FixtureIdentity(sameFileAfter.value, sameFileAfterId) && sameFileAfterId == expected,
+        "alternate owned child object of same file remains intact");
     model.tokenMode = TokenMode::Ordinary;
     model.exactHandleIdentity = after == SlotObservation::InvalidSlot ? Evidence::Rejected : Evidence::Unknown;
     check(Assess(Action::FileHandle, model) == Decision::Refused,
@@ -1184,7 +1205,7 @@ int M4DOwnedClosureTests() {
     check(SetEvent(inspect.value) && SetEvent(finish.value) &&
         WaitForSingleObject(retained.value, 10000) == WAIT_OBJECT_0 &&
         GetExitCodeProcess(retained.value, &exitCode) && exitCode == 0,
-        "child independently confirms target invalid and distinct control intact");
+        "child independently confirms target invalid and both controls intact");
     if (!failures) {
         // Separate self-only failure fixture; never retry the remote operation.
         OwnedReference source(open(targetPath));
