@@ -904,7 +904,9 @@ void ShowAboutDialog(HWND owner, bool english, Theme theme) {
     constexpr wchar_t en[] =
         L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
         L"Windows 10/11 x64 · Native Win32 / C++23\r\n"
-        L"Portable, unsigned EXE; system DLLs only.\r\n\r\n"
+        L"Portable, unsigned EXE; system DLLs only.\r\n"
+        L"Copyright (C) 2026 LockPeek contributors. GPL-3.0-or-later; no warranty.\r\n"
+        L"Source and license: https://github.com/StanleyLl0yd/LockPeek/releases\r\n\r\n"
         L"Choose or drop files, or choose a folder. Multi-file and folder diagnostics open a separate read-only report. For one file, scan again or explicitly start waiting. "
         L"Matching handles do not prove a deletion lock. Incomplete results may miss holders; "
         L"wait notifications never prove deletion is safe.\r\n\r\n"
@@ -919,7 +921,9 @@ void ShowAboutDialog(HWND owner, bool english, Theme theme) {
     constexpr wchar_t ru[] =
         L"LockPeek " LOCKPEEK_VERSION_WIDE L"\r\n"
         L"Windows 10/11 x64 · Win32 / C++23\r\n"
-        L"Портативный EXE без подписи; только системные DLL.\r\n\r\n"
+        L"Портативный EXE без подписи; только системные DLL.\r\n"
+        L"Copyright (C) 2026 LockPeek contributors. GPL-3.0-or-later; без гарантий.\r\n"
+        L"Исходники и лицензия: https://github.com/StanleyLl0yd/LockPeek/releases\r\n\r\n"
         L"Выберите или перетащите файлы либо выберите папку. Для нескольких файлов и папки откроется отдельный отчёт без действий. Для одного файла повторите проверку или явно запустите ожидание. "
         L"Найденные дескрипторы не доказывают блокировку удаления. Неполная проверка может пропустить "
         L"процессы; уведомление не гарантирует безопасное удаление.\r\n\r\n"
@@ -932,8 +936,28 @@ void ShowAboutDialog(HWND owner, bool english, Theme theme) {
         L"доступно только в обычном режиме для одного распознанного допустимого приложения после отдельного "
         L"подтверждения и повторных проверок. Сохраните данные и сначала попробуйте штатное закрытие; "
         L"принудительное завершение грозит потерей данных и не гарантирует удаление файла.";
-    ShowReadOnlyTextDialog(owner, english, theme, english ? L"LockPeek - About / help" : L"LockPeek - О программе / справка",
-        english ? en : ru);
+    std::wstring about = english ? en : ru;
+    const auto module = GetModuleHandleW(nullptr);
+    const auto resource = FindResourceW(module, MAKEINTRESOURCEW(401), RT_RCDATA);
+    const DWORD bytes = resource ? SizeofResource(module, resource) : 0;
+    const auto loaded = resource ? LoadResource(module, resource) : nullptr;
+    const auto data = loaded ? static_cast<const char*>(LockResource(loaded)) : nullptr;
+    if (data && bytes && bytes <= 65536) {
+        const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data,
+            static_cast<int>(bytes), nullptr, 0);
+        if (length > 0) {
+            std::wstring license(static_cast<size_t>(length), L'\0');
+            if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data,
+                static_cast<int>(bytes), license.data(), length) == length) {
+                about += L"\r\n\r\n";
+                for (const auto ch : license) {
+                    if (ch == L'\n' && about.back() != L'\r') about += L'\r';
+                    about += ch;
+                }
+            }
+        }
+    }
+    ShowReadOnlyTextDialog(owner, english, theme, english ? L"LockPeek - About / help" : L"LockPeek - О программе / справка", about);
 }
 
 bool ShowSettingsDialog(HINSTANCE instance, HWND owner, Preferences current, bool readOnly,

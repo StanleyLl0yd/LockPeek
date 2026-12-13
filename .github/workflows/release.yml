@@ -104,6 +104,8 @@ jobs:
       tag: ${{ steps.package.outputs.tag }}
       exe_sha: ${{ steps.package.outputs.exe_sha }}
       zip_sha: ${{ steps.package.outputs.zip_sha }}
+      source_zip_sha: ${{ steps.package.outputs.source_zip_sha }}
+      license_sha: ${{ steps.package.outputs.license_sha }}
       sums_sha: ${{ steps.package.outputs.sums_sha }}
       notes_sha: ${{ steps.package.outputs.notes_sha }}
     steps:
@@ -197,11 +199,23 @@ jobs:
           hash="$(sha256sum dist/LockPeek.exe | cut -d' ' -f1)"
           grep -Fxi "SHA256: $hash" build.txt
           grep -Fxi "Application SHA256: $hash" qa.txt
+          test -s LICENSE && test -s COPYRIGHT.md
+          grep -Fx "SPDX-License-Identifier: GPL-3.0-or-later" COPYRIGHT.md
+          cp LICENSE dist/LICENSE.txt
+          cp COPYRIGHT.md dist/COPYRIGHT.md
+          source_archive="LockPeek-$tag-source.zip"
+          git archive --format=zip --prefix="LockPeek-$tag-source/" "$sha" >"dist/$source_archive"
+          unzip -tq "dist/$source_archive"
+          unzip -p "dist/$source_archive" "LockPeek-$tag-source/LICENSE" | cmp - LICENSE
+          unzip -p "dist/$source_archive" "LockPeek-$tag-source/COPYRIGHT.md" | cmp - COPYRIGHT.md
           cp "$notes" dist/notes.md
           printf '\nExact source: %s\n\nWindows native CI: https://github.com/%s/actions/runs/%s\n\nEXE SHA-256: %s\n' "$sha" "$repo" "$run" "$hash" >>dist/notes.md
+          printf '\nLicense: GPL-3.0-or-later. [Full license](https://github.com/%s/releases/download/%s/LICENSE.txt) and [exact corresponding source](https://github.com/%s/releases/download/%s/%s), available without additional charge.\n' "$repo" "$tag" "$repo" "$tag" "$source_archive" >>dist/notes.md
           cat >dist/README.txt <<TEXT
           LockPeek $tag - portable Windows 10/11 x64, native C++23 Win32.
           Unsigned EXE; verify SHA-256 against the official GitHub Release.
+          GPL-3.0-or-later; see LICENSE.txt and COPYRIGHT.md. No warranty.
+          Corresponding source: https://github.com/$repo/releases/download/$tag/$source_archive
           Run normally for tray mode; --show for a standalone window.
           Disable startup and Explorer integration before moving or deleting the EXE.
           --file "path" scans a file. Observations do not establish deletion safety.
@@ -211,11 +225,12 @@ jobs:
           archive="LockPeek-$tag-win-x64.zip"
           (
             cd dist
-            zip -q "$archive" LockPeek.exe README.txt
-            rm README.txt
-            sha256sum LockPeek.exe "$archive" >SHA256SUMS.txt
+            zip -q "$archive" LockPeek.exe README.txt LICENSE.txt COPYRIGHT.md
+            rm README.txt COPYRIGHT.md
+            sha256sum LockPeek.exe "$archive" "$source_archive" LICENSE.txt >SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
-            test "$(unzip -Z1 "$archive" | sort)" = "$(printf 'LockPeek.exe\nREADME.txt')"
+            test "$(unzip -Z1 "$archive" | sort)" = "$(printf 'COPYRIGHT.md\nLICENSE.txt\nLockPeek.exe\nREADME.txt')"
+            unzip -p "$archive" LICENSE.txt | cmp - LICENSE.txt
             unzip -p "$archive" LockPeek.exe | cmp - LockPeek.exe
           )
           {
@@ -224,6 +239,8 @@ jobs:
             echo "tag=$tag"
             echo "exe_sha=$hash"
             echo "zip_sha=$(sha256sum "dist/$archive" | cut -d' ' -f1)"
+            echo "source_zip_sha=$(sha256sum "dist/$source_archive" | cut -d' ' -f1)"
+            echo "license_sha=$(sha256sum dist/LICENSE.txt | cut -d' ' -f1)"
             echo "sums_sha=$(sha256sum dist/SHA256SUMS.txt | cut -d' ' -f1)"
             echo "notes_sha=$(sha256sum dist/notes.md | cut -d' ' -f1)"
           } >>"$GITHUB_OUTPUT"
@@ -252,6 +269,8 @@ jobs:
           TAG: ${{ needs.qualify.outputs.tag }}
           EXE_SHA: ${{ needs.qualify.outputs.exe_sha }}
           ZIP_SHA: ${{ needs.qualify.outputs.zip_sha }}
+          SOURCE_ZIP_SHA: ${{ needs.qualify.outputs.source_zip_sha }}
+          LICENSE_SHA: ${{ needs.qualify.outputs.license_sha }}
           SUMS_SHA: ${{ needs.qualify.outputs.sums_sha }}
           NOTES_SHA: ${{ needs.qualify.outputs.notes_sha }}
         run: |
@@ -263,13 +282,16 @@ jobs:
           test "$(gh api "repos/$repo/branches/main" --jq .commit.sha)" = "$SOURCE"
           test "$(gh api "repos/$repo/commits/$SOURCE" --jq .commit.verification.verified)" = true
           archive="LockPeek-$TAG-win-x64.zip"
+          source_archive="LockPeek-$TAG-source.zip"
           gh run download "$GITHUB_RUN_ID" -R "$repo" -n qualified-release-package -D dist
-          for hash in "$EXE_SHA" "$ZIP_SHA" "$SUMS_SHA" "$NOTES_SHA"; do [[ "$hash" =~ ^[0-9a-f]{64}$ ]]; done
+          for hash in "$EXE_SHA" "$ZIP_SHA" "$SOURCE_ZIP_SHA" "$LICENSE_SHA" "$SUMS_SHA" "$NOTES_SHA"; do [[ "$hash" =~ ^[0-9a-f]{64}$ ]]; done
           (
             cd dist
-            printf '%s  %s\n' "$EXE_SHA" LockPeek.exe "$ZIP_SHA" "$archive" "$SUMS_SHA" SHA256SUMS.txt "$NOTES_SHA" notes.md | sha256sum -c -
-            printf '%s  %s\n' "$EXE_SHA" LockPeek.exe "$ZIP_SHA" "$archive" | cmp - SHA256SUMS.txt
+            printf '%s  %s\n' "$EXE_SHA" LockPeek.exe "$ZIP_SHA" "$archive" "$SOURCE_ZIP_SHA" "$source_archive" "$LICENSE_SHA" LICENSE.txt "$SUMS_SHA" SHA256SUMS.txt "$NOTES_SHA" notes.md | sha256sum -c -
+            printf '%s  %s\n' "$EXE_SHA" LockPeek.exe "$ZIP_SHA" "$archive" "$SOURCE_ZIP_SHA" "$source_archive" "$LICENSE_SHA" LICENSE.txt | cmp - SHA256SUMS.txt
             unzip -p "$archive" LockPeek.exe | cmp - LockPeek.exe
+            unzip -p "$archive" LICENSE.txt | cmp - LICENSE.txt
+            unzip -p "$source_archive" "LockPeek-$TAG-source/LICENSE" | cmp - LICENSE.txt
           )
           tags="$(gh api "repos/$repo/git/matching-refs/tags/$TAG")"
           jq -e --arg ref "refs/tags/$TAG" '[.[]|select(.ref==$ref)]|length==0' <<<"$tags" >/dev/null
@@ -280,15 +302,15 @@ jobs:
           test "$latest" != "$TAG"
           test "$(printf '%s\n' "$latest" "$TAG" | sort -V | tail -1)" = "$TAG"
           test "$(gh api "repos/$repo/branches/main" --jq .commit.sha)" = "$SOURCE"
-          gh release create "$TAG" dist/LockPeek.exe "dist/$archive" dist/SHA256SUMS.txt \
+          gh release create "$TAG" dist/LockPeek.exe "dist/$archive" "dist/$source_archive" dist/LICENSE.txt dist/SHA256SUMS.txt \
             --repo "$repo" --target "$SOURCE" --title "LockPeek $TAG" --notes-file dist/notes.md --latest
           release="$(gh api "repos/$repo/releases/tags/$TAG")"
-          jq -e --arg tag "$TAG" --arg sha "$SOURCE" --arg zip "$archive" '.tag_name==$tag and .target_commitish==$sha and .draft==false and .prerelease==false and ([.assets[].name]|sort)==(["LockPeek.exe",$zip,"SHA256SUMS.txt"]|sort)' <<<"$release" >/dev/null
+          jq -e --arg tag "$TAG" --arg sha "$SOURCE" --arg zip "$archive" --arg source_zip "$source_archive" '.tag_name==$tag and .target_commitish==$sha and .draft==false and .prerelease==false and ([.assets[].name]|sort)==(["LockPeek.exe",$zip,$source_zip,"LICENSE.txt","SHA256SUMS.txt"]|sort)' <<<"$release" >/dev/null
           tagref="$(gh api "repos/$repo/git/ref/tags/$TAG")"
           jq -e --arg sha "$SOURCE" '.object.type=="commit" and .object.sha==$sha' <<<"$tagref" >/dev/null
           test "$(gh api "repos/$repo/releases/latest" --jq .tag_name)" = "$TAG"
           mkdir public-download
-          for asset in LockPeek.exe "$archive" SHA256SUMS.txt; do
+          for asset in LockPeek.exe "$archive" "$source_archive" LICENSE.txt SHA256SUMS.txt; do
             expected="sha256:$(sha256sum "dist/$asset" | cut -d' ' -f1)"
             jq -e --arg name "$asset" --arg digest "$expected" '[.assets[]|select(.name==$name and .state=="uploaded")|.digest]==[$digest]' <<<"$release" >/dev/null
             curl --fail --silent --show-error --location --retry 4 --retry-all-errors --proto '=https' --proto-redir '=https' --output "public-download/$asset" "https://github.com/$repo/releases/download/$TAG/$asset"
