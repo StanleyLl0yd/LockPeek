@@ -53,6 +53,13 @@ int ScanProgressContractTests() {
     first.hit.pid = kMaxHits + 1;
     check(!capped.append(std::as_bytes(std::span{&first, size_t{1}})),
           "progress rejects records above capacity");
+    ScanProgressReader prefix;
+    first.hit.pid = 42;
+    check(prefix.append(bytes) && prefix.provisional().size() == 1, "progress accepts initial frame prefix");
+    first.hit.pid = 43;
+    check(prefix.append(bytes.first(bytes.size() - 1)) && prefix.incompleteRecord() &&
+          prefix.provisional().size() == 1 && !prefix.terminal(),
+          "partial following frame is never exposed as a second observation");
     ScanProgressReader old;
     check(old.append(end) && old.terminal() && old.provisional().empty(),
           "progress supports final-only worker response");

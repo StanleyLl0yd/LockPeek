@@ -1665,20 +1665,55 @@ void IntegrationTests() {
             Check(single.targetIdentityAvailable, "test target identity captured across IPC");
             Check(single.provisional.empty(), "clean terminal scan does not expose historical candidates");
             constexpr wchar_t progressFault[] = L"LOCKPEEK_TEST_SCAN_FAULT";
-            if (SetEnvironmentVariableW(progressFault, L"progress-exit")) {
-                const auto interrupted = lockpeek::RunIsolatedScan(path, nullptr);
-                Check(SetEnvironmentVariableW(progressFault, nullptr) != FALSE,
-                    "clear test-only progress interruption mode");
-                bool observed = false;
-                for (const auto& hit : interrupted.provisional)
-                    if (hit.pid == a.pid && hit.creation && hit.match == lockpeek::Match::FileId) observed = true;
-                Check(interrupted.win32Error == ERROR_GEN_FAILURE && interrupted.partial &&
-                    interrupted.hits.empty() && observed &&
-                    !lockpeek::NoMatchingHandlesObserved(interrupted) &&
-                    !lockpeek::D3SelectionFor(interrupted, 0, 1, GetCurrentProcessId()) &&
-                    WaitForSingleObject(a.p, 0) == WAIT_TIMEOUT,
-                    "actual initial owned observation survives abnormal worker exit without action authority");
-            } else Check(false, "set test-only progress interruption mode");
+            constexpr wchar_t progressPid[] = L"LOCKPEEK_TEST_PROGRESS_PID";
+            constexpr wchar_t progressReady[] = L"LOCKPEEK_TEST_PROGRESS_READY";
+            const auto progressName = basename + L"-progress-ready";
+            const Handle progressEvent(CreateEventW(nullptr, TRUE, FALSE, progressName.c_str()));
+            struct ClearProgressFixture {
+                ~ClearProgressFixture() {
+                    SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);
+                    SetEnvironmentVariableW(L"LOCKPEEK_TEST_PROGRESS_PID", nullptr);
+                    SetEnvironmentVariableW(L"LOCKPEEK_TEST_PROGRESS_READY", nullptr);
+                }
+            };
+            {
+                const ClearProgressFixture clear{};
+                const auto retained = [&](const lockpeek::ScanResult& interrupted) {
+                    bool observed = false;
+                    for (const auto& hit : interrupted.provisional)
+                        if (hit.pid == a.pid && hit.creation && hit.match == lockpeek::Match::FileId) observed = true;
+                    return interrupted.partial && interrupted.hits.empty() && observed &&
+                        !lockpeek::NoMatchingHandlesObserved(interrupted) &&
+                        !lockpeek::D3SelectionFor(interrupted, 0, 1, GetCurrentProcessId()) &&
+                        !lockpeek::D4ReviewSelectionFor(interrupted, 0, 1, GetCurrentProcessId(), true) &&
+                        WaitForSingleObject(a.p, 0) == WAIT_TIMEOUT;
+                };
+                if (progressEvent.good() &&
+                    SetEnvironmentVariableW(progressPid, std::to_wstring(a.pid).c_str()) &&
+                    SetEnvironmentVariableW(progressReady, progressName.c_str()) &&
+                    SetEnvironmentVariableW(progressFault, L"progress-exit")) {
+                    const auto interrupted = lockpeek::RunIsolatedScan(path, nullptr);
+                    Check(interrupted.win32Error == ERROR_GEN_FAILURE && retained(interrupted),
+                          "actual initial owned observation survives abnormal worker exit without action authority");
+                    if (SetEnvironmentVariableW(progressFault, L"progress-hang")) {
+                        const auto timed = lockpeek::RunIsolatedScan(path, nullptr);
+                        Check(timed.timeout && !timed.canceled && retained(timed) &&
+                              WaitForSingleObject(progressEvent.get(), 0) == WAIT_OBJECT_0,
+                              "actual initial owned observation survives watchdog after positive frame");
+                        ResetEvent(progressEvent.get());
+                        volatile LONG canceled = 0;
+                        bool signaled = false;
+                        std::thread cancel([&] {
+                            signaled = WaitForSingleObject(progressEvent.get(), 15000) == WAIT_OBJECT_0;
+                            InterlockedExchange(&canceled, 1);
+                        });
+                        const auto stopped = lockpeek::RunIsolatedScan(path, &canceled);
+                        cancel.join();
+                        Check(signaled && stopped.canceled && retained(stopped),
+                              "actual initial owned observation survives cancellation after positive frame");
+                    } else Check(false, "set positive-frame hang fixture");
+                } else Check(false, "prepare owned progress interruption fixture");
+            }
             failures += M4COwnedHolderEvidenceTests(path, a.p, a.pid, single);
             constexpr wchar_t confirmFault[] = L"LOCKPEEK_TEST_SCAN_FAULT";
             if (SetEnvironmentVariableW(confirmFault, L"confirm-fail")) {

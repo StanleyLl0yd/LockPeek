@@ -474,8 +474,22 @@ ScanResult ScanHandles(const std::wstring& file, HANDLE progressPipe) {
             static_cast<DWORD>(std::size(fault)));
         if (length && length < std::size(fault)) {
             const std::wstring_view mode(fault);
-            if (mode == L"progress-exit") ExitProcess(7);
-            if (mode == L"progress-hang") Sleep(60000);
+            wchar_t expected[32]{};
+            const DWORD n = GetEnvironmentVariableW(L"LOCKPEEK_TEST_PROGRESS_PID", expected,
+                static_cast<DWORD>(std::size(expected)));
+            if (n && n < std::size(expected) && std::to_wstring(process) == expected) {
+                if (mode == L"progress-exit") ExitProcess(7);
+                if (mode == L"progress-hang") {
+                    wchar_t eventName[256]{};
+                    const DWORD eventLength = GetEnvironmentVariableW(L"LOCKPEEK_TEST_PROGRESS_READY",
+                        eventName, static_cast<DWORD>(std::size(eventName)));
+                    if (eventLength && eventLength < std::size(eventName)) {
+                        const Handle event(OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName));
+                        if (event.valid()) SetEvent(event.get());
+                    }
+                    Sleep(60000);
+                }
+            }
         }
 #endif
     };

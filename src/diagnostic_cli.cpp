@@ -194,7 +194,7 @@ DWORD ParseDiagnosticWaitMs(std::wstring_view seconds) noexcept {
 DiagnosticWaitObservation EvaluateDiagnosticWait(const TargetIdentity* expected,
                                                   const ScanResult& result) noexcept {
     if (result.canceled || result.timeout || result.win32Error || result.ntstatus ||
-        !DiagnosticIdentityKnown(result)) return DiagnosticWaitObservation::Unavailable;
+        !result.provisional.empty() || !DiagnosticIdentityKnown(result)) return DiagnosticWaitObservation::Unavailable;
     if (expected && (expected->volume != result.targetVolume || expected->fileId != result.targetFileId))
         return DiagnosticWaitObservation::Changed;
     if (!result.hits.empty()) return DiagnosticWaitObservation::Continue;
