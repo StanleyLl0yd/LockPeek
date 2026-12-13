@@ -234,10 +234,23 @@ enum class D3ReviewStatus : uint32_t {
     ContextUnsupported, Canceled, TimedOut, HolderObserved, HolderNotObserved,
     ForceReady, RoleUnavailable, ActionDenied, Terminated, TerminationFailed, TerminationUnconfirmed
 };
+inline constexpr uint32_t kScopedReviewCandidateLimit = 32768;
+struct ScopedHolderObservation {
+    uint32_t candidates = 0, matches = 0, uncertain = 0, flags = 0;
+    bool available() const noexcept { return (flags & 1u) != 0; }
+    bool limited() const noexcept { return (flags & 2u) != 0; }
+    bool operator==(const ScopedHolderObservation&) const = default;
+};
+constexpr bool ValidScopedHolderObservation(const ScopedHolderObservation& s, bool matched) noexcept {
+    return (s.flags == 1u || s.flags == 3u) && s.candidates <= kScopedReviewCandidateLimit &&
+        s.matches <= s.candidates && s.uncertain <= s.candidates - s.matches &&
+        (s.matches != 0) == matched && (s.flags != 3u || s.candidates == kScopedReviewCandidateLimit);
+}
 struct D3ReviewResult {
     D3ReviewStatus status = D3ReviewStatus::Unavailable;
     DWORD error = ERROR_GEN_FAILURE;
     ULONGLONG observedAt = 0;
+    ScopedHolderObservation scope{};
 };
 int RunD3ReviewWorker(const std::wstring& filename, std::wstring_view identity, std::wstring_view process,
                       const std::wstring& expectedImage = {});
