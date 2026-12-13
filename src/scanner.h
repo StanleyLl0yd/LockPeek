@@ -38,6 +38,11 @@ struct InaccessibleProcess {
     uint64_t creation = 0; // zero means name attribution is unsafe
     std::wstring image; // basename, enriched by parent only after PID identity check
 };
+struct ProvisionalHit {
+    DWORD pid = 0;
+    uint64_t creation = 0;
+    Match match = Match::Path;
+};
 struct ScanResult {
     DWORD win32Error = ERROR_SUCCESS;
     uint32_t ntstatus = 0;
@@ -68,6 +73,7 @@ struct ScanResult {
     ScanStage slowestOperationStage = ScanStage::None;
     std::vector<Hit> hits;
     uint32_t groupTargetCount = 0, groupSnapshotCount = 0;
+    std::vector<ProvisionalHit> provisional; // historical observations, never action candidates
 };
 
 // Fixed-size, versioned IPC payload. No C++ objects or pointers cross the pipe.
@@ -163,7 +169,7 @@ std::vector<size_t> FairHandleOrder(const std::vector<uint32_t>& pids);
 bool ValidateExtendedHandleBuffer(const void* data, size_t capacity, size_t bytes, size_t& count) noexcept;
 std::wstring NormalizePath(const std::wstring& path);
 std::wstring QuoteArgument(const std::wstring& s);
-ScanResult ScanHandles(const std::wstring& filename); // INTERNAL SUBPROCESS ONLY
+ScanResult ScanHandles(const std::wstring& filename, HANDLE progressPipe = nullptr); // INTERNAL SUBPROCESS ONLY
 int RunScanWorker(const std::wstring& filename);
 ScanResult RunIsolatedScan(const std::wstring& file, const volatile LONG* cancellation);
 
