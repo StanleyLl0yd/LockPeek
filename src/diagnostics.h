@@ -190,6 +190,15 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
         detail += text(L"; uncertain: ", L"; непроверенные: ") + std::to_wstring(review.scope.uncertain);
         if (review.scope.limited())
             detail += text(L"; inspection limit reached", L"; достигнут лимит проверки");
+        if (review.scope.uncertain) {
+            detail += text(L". Uncertainty breakdown: invalid records ", L". Причины неопределённости: некорректные записи ");
+            detail += std::to_wstring(review.scope.invalidRecords);
+            detail += text(L"; duplication failures ", L"; ошибки дублирования ") + std::to_wstring(review.scope.duplicateFailures);
+            detail += text(L"; unknown types ", L"; неизвестные типы ") + std::to_wstring(review.scope.unknownTypes);
+            detail += text(L"; attribute failures ", L"; ошибки атрибутов ") + std::to_wstring(review.scope.attributeFailures);
+            detail += text(L"; unsupported objects ", L"; неподдерживаемые объекты ") + std::to_wstring(review.scope.unsupportedObjects);
+            detail += text(L"; identity failures ", L"; ошибки идентификации ") + std::to_wstring(review.scope.identityFailures);
+        }
         detail += text(L". The snapshot can change; these are observations, not proof of complete coverage or safe handle closure.",
                        L". Снимок может измениться; наблюдения не доказывают полноту проверки или безопасность закрытия.");
     }

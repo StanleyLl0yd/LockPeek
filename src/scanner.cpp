@@ -989,7 +989,7 @@ int RunDeleteProbeWorker(const std::wstring& filename, const std::wstring& ident
 }
 
 namespace {
-constexpr uint32_t kD3ReviewMagic = 0x3352444C; // LDR3
+constexpr uint32_t kD3ReviewMagic = 0x3452444C; // LDR4
 constexpr DWORD kD3ReviewDeadlineMs = 8000;
 struct WireD3Review {
     uint32_t magic = kD3ReviewMagic, size = 0, status = 0, error = ERROR_GEN_FAILURE;
@@ -999,7 +999,7 @@ struct WireD3Review {
     ULONGLONG observedAt = 0;
     ScopedHolderObservation scope{};
 };
-static_assert(sizeof(WireD3Review) == 80);
+static_assert(sizeof(WireD3Review) == 104);
 WireD3Review D3Reply(D3ReviewStatus status, DWORD error, const D3Selection* verified = nullptr) noexcept {
     WireD3Review out{};
     out.size = sizeof(out);
@@ -1355,7 +1355,9 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
     }
     if (!fileType) return {D3ReviewStatus::Unavailable, ERROR_NOT_SUPPORTED};
     if (scope) scope->flags = 1u;
-    const auto uncertain = [&] { if (scope) ++scope->uncertain; };
+    const auto uncertain = [&](uint32_t ScopedHolderObservation::* reason) {
+        if (scope) { ++scope->uncertain; ++(scope->*reason); }
+    };
     for (size_t i = 0; i < snapshot.count; ++i) {
         const auto& item = snapshot.handles[i];
         if (item.pid != selection.process.pid ||
@@ -1369,32 +1371,41 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
         }
         if (item.typeIndex != fileType || !item.handle ||
             reinterpret_cast<intptr_t>(reinterpret_cast<HANDLE>(item.handle)) <= 0) {
-            uncertain();
+            uncertain(&ScopedHolderObservation::invalidRecords);
             continue;
         }
         HANDLE raw = nullptr;
         if (!DuplicateHandle(duplicateAccess.get(), reinterpret_cast<HANDLE>(item.handle),
                              GetCurrentProcess(), &raw, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-            uncertain();
+            uncertain(&ScopedHolderObservation::duplicateFailures);
             continue;
         }
         const Handle copy(raw);
-        if (!copy.valid()) { uncertain(); continue; }
+        if (!copy.valid()) { uncertain(&ScopedHolderObservation::duplicateFailures); continue; }
         const auto kind = GetFileType(copy.get());
         if (kind != FILE_TYPE_DISK) {
-            if (!IsDefiniteNonDiskType(kind)) uncertain();
+            if (!IsDefiniteNonDiskType(kind)) uncertain(&ScopedHolderObservation::unknownTypes);
             continue;
         }
         FILE_ATTRIBUTE_TAG_INFO attributes{};
         FILE_ID_INFO actual{};
-        if (!GetFileInformationByHandleEx(copy.get(), FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
-            (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-            !FileIdentity(copy.get(), actual)) {
-            uncertain();
+        if (!GetFileInformationByHandleEx(copy.get(), FileAttributeTagInfo, &attributes, sizeof(attributes))) {
+            uncertain(&ScopedHolderObservation::attributeFailures);
+            continue;
+        }
+        if (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+            uncertain(&ScopedHolderObservation::unsupportedObjects);
+            continue;
+        }
+        if (!FileIdentity(copy.get(), actual)) {
+            uncertain(&ScopedHolderObservation::identityFailures);
             continue;
         }
         const auto observed = IdentityValue(actual);
-        if (scope && !UsableIdentity(observed)) { uncertain(); continue; }
+        if (scope && !UsableIdentity(observed)) {
+            uncertain(&ScopedHolderObservation::identityFailures);
+            continue;
+        }
         if (observed != selection.file) continue;
         // Positive observations are point-in-time, not retained objects or authority.
         if (!scope) return {D3ReviewStatus::HolderObserved, ERROR_SUCCESS};
