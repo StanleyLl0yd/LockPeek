@@ -1,6 +1,6 @@
 # LockPeek roadmap
 
-Status: 2026-12-11. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. v0.4.0 default-off confirmed D3 is published and byte-verified ([48286293408](https://github.com/StanleyLl0yd/LockPeek/actions/runs/48286293408)); [v0.5.9](https://github.com/StanleyLl0yd/LockPeek/releases/tag/v0.5.9) is published and byte-verified ([48830819866](https://github.com/StanleyLl0yd/LockPeek/actions/runs/48830819866)). D4 production implementation and qualified release are owner-authorized, not yet shipped. File ownership evidence is not proof of a deletion lock.
+Status: 2026-12-13. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. v0.4.0 default-off confirmed D3 is published and byte-verified ([48286293408](https://github.com/StanleyLl0yd/LockPeek/actions/runs/48286293408)); [v0.5.9](https://github.com/StanleyLl0yd/LockPeek/releases/tag/v0.5.9) is published and byte-verified ([48830819866](https://github.com/StanleyLl0yd/LockPeek/actions/runs/48830819866)). D4 production implementation and qualified release are owner-authorized, not yet shipped. File ownership evidence is not proof of a deletion lock.
 
 | Milestone | Target | Status |
 | --- | --- | --- |
@@ -104,3 +104,5 @@ The owner superseded separate independent-review rounds, encrypted packages and 
 Published v0.5.8 improves interrupted batch/folder report clarity: explicit cancel and time-limit overlap, no holder attribution/count for interrupted rows, and actual owned cancellation regression diagnostics. The earlier exact-main cancellation failure remains historical and unproven in cause. This is a diagnostic reliability change, independent of D4.
 
 Published v0.5.9 preserves path-only match uncertainty across GUI waiting and subsequent verified identity observations, with deterministic native Win32 completion evidence. Exact-main [48830820020](https://github.com/StanleyLl0yd/LockPeek/actions/runs/48830820020) and publisher [48830819866](https://github.com/StanleyLl0yd/LockPeek/actions/runs/48830819866) PASS. Actual client acceptance remains distinct.
+
+The v0.5.10 diagnostic release candidate combines the integrated #71 waiting-report consistency change and #72 selected-process read-only observations, including aggregate uncertainty and a bounded inspection limit. This candidate does not include production D4. Keep v0.5.9 as the latest published version until exact-head, exact-main and public-byte qualification establish the new release. D4 global completeness remains a practical limitation; the scoped counts do not establish completeness or action authority.
