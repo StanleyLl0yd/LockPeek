@@ -16,6 +16,7 @@ struct MappedPathObservation {
 struct NativeMappingPaths {
     std::wstring normalized, opened;
     bool empty() const noexcept { return normalized.empty() && opened.empty(); }
+    bool valid() const noexcept;
     bool matches(std::wstring_view path) const noexcept {
         return !path.empty() && (path == normalized || path == opened);
     }

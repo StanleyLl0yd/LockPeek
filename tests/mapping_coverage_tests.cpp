@@ -43,10 +43,13 @@ int MappingCoverageContractTests() {
     duplicates.hits[0] = {123, 42, 1, 0};
     duplicates.hits[1] = {124, 42, 0, 1};
     check(!ValidMappingSweep(duplicates), "mapping coverage rejects duplicate process IDs");
-    check(ValidMappingSweep(MappingSweep{}) && !MappingCoverageIncomplete(MappingSweep{}),
-          "empty bounded process list is not a positive observation");
+    check(ValidMappingSweep(MappingSweep{}) && MappingCoverageIncomplete(MappingSweep{}),
+          "empty bounded process list is incomplete, not evidence of absence");
     const NativeMappingPaths example{L"\\Device\\Volume\\Test", {}};
     const uint32_t repeated[]{42, 42};
+    const auto invalid = ObserveMappingProcessList({example.normalized, L"invalid"}, repeated, 1000);
+    check(invalid.error == ERROR_INVALID_PARAMETER && !invalid.visited && ValidMappingSweep(invalid),
+          "mapping coverage refuses invalid alternate path before opening processes");
     const auto refused = ObserveMappingProcessList(example, repeated, 1000);
     check(refused.error == ERROR_INVALID_DATA && !refused.visited &&
           ValidMappingSweep(refused), "mapping process list rejects duplicates before opening processes");

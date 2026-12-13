@@ -25,7 +25,7 @@ struct MappingSweep {
     std::array<MappingProcessHit, kMappingHitLimit> hits{};
 };
 constexpr bool MappingCoverageIncomplete(const MappingSweep& s) noexcept {
-    return s.error || s.flags || s.visited != s.requested ||
+    return !s.requested || s.error || s.flags || s.visited != s.requested ||
         s.excluded || s.unavailable || s.unstable || s.incompleteProcesses || s.uncertain;
 }
 constexpr bool ValidMappingSweep(const MappingSweep& s) noexcept {
@@ -46,7 +46,7 @@ constexpr bool ValidMappingSweep(const MappingSweep& s) noexcept {
         for (uint32_t j = 0; j < i; ++j)
             if (s.hits[j].pid == hit.pid) return false;
     }
-    if (matchedRegions > s.candidates - s.uncertain) return false;
+    if (matchedRegions + s.matchedProcesses - s.count > s.candidates - s.uncertain) return false;
     for (uint32_t i = s.count; i < kMappingHitLimit; ++i)
         if (s.hits[i] != MappingProcessHit{}) return false;
     return true;

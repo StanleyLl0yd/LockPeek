@@ -42,7 +42,7 @@ DWORD LastErrorOrFailure() noexcept {
 MappingSweep ObserveMappingProcessList(const NativeMappingPaths& target,
     std::span<const uint32_t> pids, DWORD budgetMs, const volatile LONG* cancel) {
     MappingSweep result{};
-    if (target.empty() || !budgetMs || budgetMs > kMappingSweepBudgetMs ||
+    if (!target.valid() || !budgetMs || budgetMs > kMappingSweepBudgetMs ||
         pids.size() > kMappingProcessLimit) {
         result.error = ERROR_INVALID_PARAMETER;
         return result;
@@ -68,13 +68,13 @@ MappingSweep ObserveMappingProcessList(const NativeMappingPaths& target,
         const auto creation = Creation(process.get(), pid);
         if (!creation) { ++result.unstable; continue; }
         if (Stopped(result, started, budgetMs, cancel)) {
-            ++result.unstable;
+            --result.visited;
             break;
         }
         const auto elapsed = GetTickCount64() - started;
         if (elapsed >= budgetMs) {
             result.flags |= MappingTimedOut;
-            ++result.unstable;
+            --result.visited;
             break;
         }
         const auto remaining = static_cast<DWORD>(budgetMs - elapsed);
@@ -110,7 +110,7 @@ MappingSweep ObserveMappingProcessList(const NativeMappingPaths& target,
 MappingSweep ObserveMappingSnapshot(const NativeMappingPaths& target,
     DWORD budgetMs, const volatile LONG* cancel) {
     MappingSweep result{};
-    if (target.empty() || !budgetMs || budgetMs > kMappingSweepBudgetMs) {
+    if (!target.valid() || !budgetMs || budgetMs > kMappingSweepBudgetMs) {
         result.error = ERROR_INVALID_PARAMETER;
         return result;
     }

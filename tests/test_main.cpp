@@ -325,7 +325,7 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
     const auto data = ObserveMappedPath(query.get(), target, 65536, 5000);
     const auto image = ObserveMappedPath(query.get(), imagePath, 65536, 5000);
     const auto absent = ObserveMappedPath(query.get(), negative, 65536, 5000);
-    const uint32_t pids[]{child.pid};
+    const uint32_t pids[]{static_cast<uint32_t>(child.pid)};
     const auto coverage = ObserveMappingProcessList(target, pids, 5000);
     FILETIME created{}, exited{}, kernel{}, user{};
     ULARGE_INTEGER identity{};

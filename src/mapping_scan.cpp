@@ -10,7 +10,7 @@
 namespace lockpeek {
 namespace {
 bool ValidNativePath(std::wstring_view path) noexcept {
-    return path.size() < 32768 && path.starts_with(L"\\Device\\") &&
+    return path.size() > 8 && path.size() < 32768 && path.starts_with(L"\\Device\\") &&
         path.find(L'\0') == std::wstring_view::npos;
 }
 std::wstring NativePath(HANDLE file, DWORD nameKind) {
@@ -23,6 +23,10 @@ std::wstring NativePath(HANDLE file, DWORD nameKind) {
     return path;
 }
 }
+bool NativeMappingPaths::valid() const noexcept {
+    return !empty() && (normalized.empty() || ValidNativePath(normalized)) &&
+        (opened.empty() || ValidNativePath(opened));
+}
 NativeMappingPaths NativeMappingTargetPath(HANDLE file) {
     return {NativePath(file, FILE_NAME_NORMALIZED), NativePath(file, FILE_NAME_OPENED)};
 }
@@ -30,9 +34,7 @@ NativeMappingPaths NativeMappingTargetPath(HANDLE file) {
 MappedPathObservation ObserveMappedPath(HANDLE process, const NativeMappingPaths& target,
     uint32_t maxRegions, DWORD budgetMs, const volatile LONG* cancel) {
     MappedPathObservation result{};
-    if (!process || process == INVALID_HANDLE_VALUE || target.empty() ||
-        (!target.normalized.empty() && !ValidNativePath(target.normalized)) ||
-        (!target.opened.empty() && !ValidNativePath(target.opened)) ||
+    if (!process || process == INVALID_HANDLE_VALUE || !target.valid() ||
         !maxRegions || maxRegions > 65536 ||
         !budgetMs || budgetMs > 5000) {
         result.error = ERROR_INVALID_PARAMETER;
