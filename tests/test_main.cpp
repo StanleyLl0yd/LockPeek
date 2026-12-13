@@ -205,10 +205,11 @@ void D3OwnedExecutionFixture(bool requireOrdinary, bool replacementCase) {
               WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
               "actual ordinary selected-process read-only review counts owned matching records");
     }
-    std::printf("SCOPED REVIEW candidates=%u matches=%u uncertain=%u flags=%u invalid=%u duplicate=%u type=%u attributes=%u unsupported=%u identity=%u\n",
+    std::printf("SCOPED REVIEW candidates=%u matches=%u uncertain=%u flags=%u invalid=%u duplicate=%u type=%u attributes=%u unsupported=%u identity=%u attributeError=%u mixedAttributeErrors=%u\n",
         scoped.scope.candidates, scoped.scope.matches, scoped.scope.uncertain, scoped.scope.flags,
         scoped.scope.invalidRecords, scoped.scope.duplicateFailures, scoped.scope.unknownTypes,
-        scoped.scope.attributeFailures, scoped.scope.unsupportedObjects, scoped.scope.identityFailures);
+        scoped.scope.attributeFailures, scoped.scope.unsupportedObjects, scoped.scope.identityFailures,
+        scoped.scope.firstAttributeError, scoped.scope.mixedAttributeErrors);
     if (!replacementCase && scoped.status == D3ReviewStatus::HolderObserved) {
         const auto controlPath = files.data + L"-review-control";
         struct ReviewControlCleanup {
@@ -686,7 +687,11 @@ void UnitTests() {
         Check(ValidScopedHolderObservation({3, 1, 1, 1, 1}, true) &&
               ValidScopedHolderObservation({0, 0, 0, 1}, false) &&
               ValidScopedHolderObservation({kScopedReviewCandidateLimit, 1, 1, 3, 0, 1}, true) &&
-              ValidScopedHolderObservation({8, 1, 6, 1, 1, 1, 1, 1, 1, 1}, true) &&
+              ValidScopedHolderObservation({8, 1, 6, 1, 1, 1, 1, 1, 1, 1, ERROR_ACCESS_DENIED}, true) &&
+              ValidScopedHolderObservation({3, 1, 2, 1, 0, 0, 0, 2, 0, 0, ERROR_ACCESS_DENIED, 1}, true) &&
+              !ValidScopedHolderObservation({3, 1, 1, 1, 0, 0, 0, 1}, true) &&
+              !ValidScopedHolderObservation({3, 1, 0, 1, 0, 0, 0, 0, 0, 0, ERROR_ACCESS_DENIED}, true) &&
+              !ValidScopedHolderObservation({3, 1, 1, 1, 0, 0, 0, 1, 0, 0, ERROR_ACCESS_DENIED, 1}, true) &&
               !ValidScopedHolderObservation({3, 1, 1, 1}, true) &&
               !ValidScopedHolderObservation({3, 1, 1, 1, 1, 1}, true) &&
               !ValidScopedHolderObservation({3, 1, 1, 1, 0xffffffffu, 2}, true) &&

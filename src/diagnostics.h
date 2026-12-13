@@ -196,6 +196,13 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
             detail += text(L"; duplication failures ", L"; ошибки дублирования ") + std::to_wstring(review.scope.duplicateFailures);
             detail += text(L"; unknown types ", L"; неизвестные типы ") + std::to_wstring(review.scope.unknownTypes);
             detail += text(L"; attribute failures ", L"; ошибки атрибутов ") + std::to_wstring(review.scope.attributeFailures);
+            if (review.scope.attributeFailures) {
+                detail += text(L" (first Win32 error: ", L" (первая ошибка Win32: ") +
+                    std::to_wstring(review.scope.firstAttributeError);
+                if (review.scope.mixedAttributeErrors)
+                    detail += text(L"; multiple error codes", L"; разные коды ошибок");
+                detail += L")";
+            }
             detail += text(L"; unsupported objects ", L"; неподдерживаемые объекты ") + std::to_wstring(review.scope.unsupportedObjects);
             detail += text(L"; identity failures ", L"; ошибки идентификации ") + std::to_wstring(review.scope.identityFailures);
         }

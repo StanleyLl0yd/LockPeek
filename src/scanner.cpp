@@ -989,7 +989,7 @@ int RunDeleteProbeWorker(const std::wstring& filename, const std::wstring& ident
 }
 
 namespace {
-constexpr uint32_t kD3ReviewMagic = 0x3452444C; // LDR4
+constexpr uint32_t kD3ReviewMagic = 0x3552444C; // LDR5
 constexpr DWORD kD3ReviewDeadlineMs = 8000;
 struct WireD3Review {
     uint32_t magic = kD3ReviewMagic, size = 0, status = 0, error = ERROR_GEN_FAILURE;
@@ -999,7 +999,7 @@ struct WireD3Review {
     ULONGLONG observedAt = 0;
     ScopedHolderObservation scope{};
 };
-static_assert(sizeof(WireD3Review) == 104);
+static_assert(sizeof(WireD3Review) == 112);
 WireD3Review D3Reply(D3ReviewStatus status, DWORD error, const D3Selection* verified = nullptr) noexcept {
     WireD3Review out{};
     out.size = sizeof(out);
@@ -1390,6 +1390,12 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
         FILE_ATTRIBUTE_TAG_INFO attributes{};
         FILE_ID_INFO actual{};
         if (!GetFileInformationByHandleEx(copy.get(), FileAttributeTagInfo, &attributes, sizeof(attributes))) {
+            const DWORD error = GetLastError();
+            if (scope) {
+                const auto observedError = error ? error : ERROR_GEN_FAILURE;
+                if (!scope->attributeFailures) scope->firstAttributeError = observedError;
+                else if (scope->firstAttributeError != observedError) scope->mixedAttributeErrors = 1u;
+            }
             uncertain(&ScopedHolderObservation::attributeFailures);
             continue;
         }

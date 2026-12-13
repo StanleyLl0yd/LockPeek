@@ -239,6 +239,7 @@ struct ScopedHolderObservation {
     uint32_t candidates = 0, matches = 0, uncertain = 0, flags = 0;
     uint32_t invalidRecords = 0, duplicateFailures = 0, unknownTypes = 0;
     uint32_t attributeFailures = 0, unsupportedObjects = 0, identityFailures = 0;
+    uint32_t firstAttributeError = 0, mixedAttributeErrors = 0;
     bool available() const noexcept { return (flags & 1u) != 0; }
     bool limited() const noexcept { return (flags & 2u) != 0; }
     bool operator==(const ScopedHolderObservation&) const = default;
@@ -248,7 +249,9 @@ constexpr bool ValidScopedHolderObservation(const ScopedHolderObservation& s, bo
         s.matches <= s.candidates && s.uncertain <= s.candidates - s.matches &&
         (s.matches != 0) == matched && (s.flags != 3u || s.candidates == kScopedReviewCandidateLimit) &&
         uint64_t{s.invalidRecords} + s.duplicateFailures + s.unknownTypes +
-            s.attributeFailures + s.unsupportedObjects + s.identityFailures == s.uncertain;
+            s.attributeFailures + s.unsupportedObjects + s.identityFailures == s.uncertain &&
+        (s.attributeFailures ? s.firstAttributeError != 0 : s.firstAttributeError == 0) &&
+        s.mixedAttributeErrors <= 1u && (!s.mixedAttributeErrors || s.attributeFailures >= 2);
 }
 struct D3ReviewResult {
     D3ReviewStatus status = D3ReviewStatus::Unavailable;
