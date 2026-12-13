@@ -196,6 +196,17 @@ void D3OwnedExecutionFixture(bool requireOrdinary, bool replacementCase) {
     created.LowPart = creation.dwLowDateTime;
     created.HighPart = creation.dwHighDateTime;
     const D3Selection selection{{child.pid, created.QuadPart}, fileId, 1};
+    const auto scoped = RunIsolatedD3Review(files.data, selection, nullptr);
+    if (scoped.status == D3ReviewStatus::ContextUnsupported && !requireOrdinary) {
+        std::puts("SCOPED REVIEW NOT RUN: independent ordinary context unavailable");
+    } else {
+        Check(scoped.status == D3ReviewStatus::HolderObserved && !scoped.error &&
+              ValidScopedHolderObservation(scoped.scope, true) && scoped.scope.matches >= 1 &&
+              WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
+              "actual ordinary selected-process read-only review counts owned matching records");
+    }
+    std::printf("SCOPED REVIEW candidates=%u matches=%u uncertain=%u flags=%u\n",
+        scoped.scope.candidates, scoped.scope.matches, scoped.scope.uncertain, scoped.scope.flags);
     const auto preflight = RunIsolatedD3Preflight(files.data, selection, image, nullptr);
     std::printf("D3 owned execution preflight status=%u error=%lu\n",
                 static_cast<unsigned>(preflight.status), preflight.error);
@@ -203,7 +214,8 @@ void D3OwnedExecutionFixture(bool requireOrdinary, bool replacementCase) {
         std::puts("D3 EXECUTION NOT RUN: independent ordinary context unavailable");
         return;
     }
-    Check(preflight.status == D3ReviewStatus::ForceReady, "D3 actual owned technical preflight");
+    Check(preflight.status == D3ReviewStatus::ForceReady && preflight.scope == ScopedHolderObservation{},
+          "D3 actual owned technical preflight remains separate from scoped diagnostic counts");
     if (preflight.status != D3ReviewStatus::ForceReady) return;
     if (replacementCase) {
         struct Replacement {
@@ -634,6 +646,20 @@ void UnitTests() {
         d3.targetFileId[0] = 2;
         d3.partial = true;
         d3.hits.push_back({42, 123, Match::FileId, L"C:\\test\\application.exe", {}});
+        Check(ValidScopedHolderObservation({3, 1, 1, 1}, true) &&
+              ValidScopedHolderObservation({0, 0, 0, 1}, false) &&
+              ValidScopedHolderObservation({kScopedReviewCandidateLimit, 1, 1, 3}, true) &&
+              !ValidScopedHolderObservation({3, 2, 2, 1}, true) &&
+              !ValidScopedHolderObservation({3, 1, 0, 3}, true) &&
+              !ValidScopedHolderObservation({3, 1, 0, 5}, true) &&
+              !ValidScopedHolderObservation({3, 0, 0, 1}, true) &&
+              !ValidScopedHolderObservation({3, 1, 0, 1}, false),
+              "scoped observation validates counts, matching status, flags and bounds");
+        const D3ReviewResult sampled{D3ReviewStatus::HolderObserved, ERROR_SUCCESS, 1, {3, 1, 1, 1}};
+        Check(D3ReviewDescription(sampled, true).find(L"matching File ID: 1; uncertain: 1") != std::wstring::npos &&
+              D3ReviewDescription(sampled, false).find(L"совпадения File ID: 1; непроверенные: 1") != std::wstring::npos &&
+              D3ReviewDescription(sampled, true).find(L"not proof of complete coverage or safe handle closure") != std::wstring::npos,
+              "localized read-only details preserve scoped uncertainty and disclaim action authority");
         const auto selection = D3SelectionFor(d3, 0, 7, 99);
         Check(selection && selection->process.pid == 42 && selection->generation == 7,
               "D3 partial report permits read-only review of one selected File ID hit, not action");
