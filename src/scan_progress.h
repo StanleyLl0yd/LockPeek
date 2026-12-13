@@ -68,6 +68,7 @@ public:
         }
         return true;
     }
+    void invalidate() noexcept { invalid_ = true; }
     bool invalid() const noexcept { return invalid_; }
     bool incompleteRecord() const noexcept { return used_ != 0; }
     std::span<const WireHit> provisional() const noexcept {

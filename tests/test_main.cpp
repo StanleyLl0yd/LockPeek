@@ -1652,6 +1652,22 @@ void IntegrationTests() {
                   (single.debugPrivilegeError == 0 && single.workersUsed == lockpeek::kElevatedScanWorkers),
                   "verified SeDebugPrivilege uses elevated parallel scan");
             Check(single.targetIdentityAvailable, "test target identity captured across IPC");
+            Check(single.provisional.empty(), "clean terminal scan does not expose historical candidates");
+            constexpr wchar_t progressFault[] = L"LOCKPEEK_TEST_SCAN_FAULT";
+            if (SetEnvironmentVariableW(progressFault, L"progress-exit")) {
+                const auto interrupted = lockpeek::RunIsolatedScan(path, nullptr);
+                Check(SetEnvironmentVariableW(progressFault, nullptr) != FALSE,
+                    "clear test-only progress interruption mode");
+                bool observed = false;
+                for (const auto& hit : interrupted.provisional)
+                    if (hit.pid == a.pid && hit.creation && hit.match == lockpeek::Match::FileId) observed = true;
+                Check(interrupted.win32Error == ERROR_GEN_FAILURE && interrupted.partial &&
+                    interrupted.hits.empty() && observed &&
+                    !lockpeek::NoMatchingHandlesObserved(interrupted) &&
+                    !lockpeek::D3SelectionFor(interrupted, 0, 1, GetCurrentProcessId()) &&
+                    WaitForSingleObject(a.p, 0) == WAIT_TIMEOUT,
+                    "actual initial owned observation survives abnormal worker exit without action authority");
+            } else Check(false, "set test-only progress interruption mode");
             failures += M4COwnedHolderEvidenceTests(path, a.p, a.pid, single);
             constexpr wchar_t confirmFault[] = L"LOCKPEEK_TEST_SCAN_FAULT";
             if (SetEnvironmentVariableW(confirmFault, L"confirm-fail")) {
@@ -1660,7 +1676,7 @@ void IntegrationTests() {
                     "clear test-only confirmation failure mode");
                 Check(failed.win32Error && failed.ntstatus == 0xC0000001u && failed.partial &&
                     failed.targetIdentityAvailable && failed.hits.empty() &&
-                    !lockpeek::NoMatchingHandlesObserved(failed) &&
+                    !failed.provisional.empty() && !lockpeek::NoMatchingHandlesObserved(failed) &&
                     WaitForSingleObject(a.p, 0) == WAIT_TIMEOUT,
                     "failed fresh snapshot discards owned initial candidates without claiming release");
             } else Check(false, "set test-only confirmation failure mode");

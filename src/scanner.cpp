@@ -1,6 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "scanner.h"
+#include "scan_progress.h"
+#include <mutex>
+#include <type_traits>
 #include "folder_diagnostics.h"
 #include "diagnostics.h"
 #include "settings.h"
@@ -448,8 +451,34 @@ std::wstring QuoteArgument(const std::wstring& in) {
     return out;
 }
 
-ScanResult ScanHandles(const std::wstring& file) {
+ScanResult ScanHandles(const std::wstring& file, HANDLE progressPipe) {
     ScanResult result{};
+    std::mutex progressMutex;
+    std::array<uint32_t, kMaxHits> emitted{};
+    size_t emittedCount = 0;
+    bool progressFailed = false;
+    const auto publish = [&](DWORD process, uint64_t creation, Match match) {
+        if (!progressPipe || progressPipe == INVALID_HANDLE_VALUE || !process || !creation) return;
+        const std::lock_guard lock(progressMutex);
+        if (progressFailed || emittedCount == emitted.size()) return;
+        for (size_t i = 0; i < emittedCount; ++i)
+            if (emitted[i] == process) return;
+        WireScanProgress frame{};
+        frame.size = sizeof(frame);
+        frame.hit = {process, static_cast<uint32_t>(match), creation};
+        if (!WriteAll(progressPipe, &frame, sizeof(frame))) { progressFailed = true; return; }
+        emitted[emittedCount++] = process;
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+        wchar_t fault[32]{};
+        const DWORD length = GetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", fault,
+            static_cast<DWORD>(std::size(fault)));
+        if (length && length < std::size(fault)) {
+            const std::wstring_view mode(fault);
+            if (mode == L"progress-exit") ExitProcess(7);
+            if (mode == L"progress-hang") Sleep(60000);
+        }
+#endif
+    };
     ScopedDebugPrivilege privilege;
     result.debugPrivilegeStatus = privilege.status;
     result.debugPrivilegeError = privilege.error;
@@ -684,6 +713,7 @@ ScanResult ScanHandles(const std::wstring& file) {
                     part.partial = true;
                 }
                 if (matched) {
+                    publish(targetPid, it->second.creation, match);
                     if (!h.object) part.partial = true;
                     else part.positiveObjects[h.object] = match;
                     part.possible.push_back({h.pid, h.handle, h.object, h.typeIndex, match,
@@ -1712,7 +1742,7 @@ int RunFolderWorker(const std::wstring& folder) {
 int RunScanWorker(const std::wstring& filename) {
     ScanResult result{};
     try {
-        result = ScanHandles(filename);
+        result = ScanHandles(filename, GetStdHandle(STD_OUTPUT_HANDLE));
     } catch (const std::bad_alloc&) {
         result.win32Error = ERROR_NOT_ENOUGH_MEMORY;
         result.partial = true;
@@ -1966,9 +1996,30 @@ void PopulateProcessNames(ScanResult& result, const volatile LONG* cancel) {
 }
 
 namespace {
+bool DrainScanProgress(HANDLE pipe, ScanProgressReader& reader) noexcept {
+    std::array<std::byte, 1024> buffer{};
+    constexpr size_t limit = sizeof(WireResult) + kMaxHits * sizeof(WireScanProgress) + 1;
+    size_t drained = 0;
+    for (;;) {
+        DWORD available = 0;
+        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) {
+            if (GetLastError() == ERROR_BROKEN_PIPE) return true;
+            reader.invalidate(); return false;
+        }
+        if (!available) return true;
+        if (drained >= limit) { reader.invalidate(); return false; }
+        const auto count = static_cast<DWORD>((std::min)({size_t{available}, buffer.size(), limit - drained}));
+        DWORD received = 0;
+        if (!ReadFile(pipe, buffer.data(), count, &received, nullptr) || !received || received > count) {
+            reader.invalidate(); return false;
+        }
+        drained += received;
+        if (!reader.append({buffer.data(), received})) return false;
+    }
+}
 template<class Wire>
 ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG* cancel, Wire& wire,
-                              DWORD deadlineMs) {
+                              DWORD deadlineMs, ScanProgressReader* progress = nullptr) {
     ScanResult result{};
     if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
         result.canceled = true;
@@ -2037,6 +2088,11 @@ ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG
     }
     const ULONGLONG started = GetTickCount64();
     for (;;) {
+        if (progress && !DrainScanProgress(read.get(), *progress)) {
+            result.win32Error = ERROR_INVALID_DATA; result.partial = true;
+            TerminateProcess(process.get(), ERROR_INVALID_DATA);
+            break;
+        }
         const DWORD wait = WaitForSingleObject(process.get(), kScanPollMs);
         if (wait == WAIT_OBJECT_0) break;
         if (wait == WAIT_FAILED) { result.win32Error = GetLastError(); break; }
@@ -2053,7 +2109,12 @@ ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG
     }
     // A worker stuck in a kernel driver may resist termination. Do not make
     // the GUI wait indefinitely for the process or pipe in that case.
-    if (WaitForSingleObject(process.get(), 1000) != WAIT_OBJECT_0) {
+    const bool exited = WaitForSingleObject(process.get(), 1000) == WAIT_OBJECT_0;
+    if (progress && !DrainScanProgress(read.get(), *progress)) {
+        result.win32Error = ERROR_INVALID_DATA; result.partial = true;
+        return result;
+    }
+    if (!exited) {
         result.timeout = true; result.partial = true; result.win32Error = ERROR_TIMEOUT;
         return result;
     }
@@ -2065,10 +2126,19 @@ ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG
     if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
         result.canceled = true; result.partial = true; return result;
     }
-    DWORD available = 0;
-    if (!PeekNamedPipe(read.get(), nullptr, 0, nullptr, &available, nullptr) ||
-        available != sizeof(wire) || !ReadAll(read.get(), &wire, sizeof(wire))) {
-        result.win32Error = ERROR_INVALID_DATA; result.partial = true;
+    if (progress) {
+        if constexpr (std::is_same_v<Wire, WireResult>) {
+            if (const auto* terminal = progress->terminal()) wire = *terminal;
+            else { progress->invalidate(); result.win32Error = ERROR_INVALID_DATA; result.partial = true; }
+        } else {
+            progress->invalidate(); result.win32Error = ERROR_INVALID_DATA; result.partial = true;
+        }
+    } else {
+        DWORD available = 0;
+        if (!PeekNamedPipe(read.get(), nullptr, 0, nullptr, &available, nullptr) ||
+            available != sizeof(wire) || !ReadAll(read.get(), &wire, sizeof(wire))) {
+            result.win32Error = ERROR_INVALID_DATA; result.partial = true;
+        }
     }
     if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
         result.canceled = true; result.partial = true;
@@ -2692,9 +2762,18 @@ std::vector<ScanResult> RunIsolatedDiagnosticGroup(std::span<const std::wstring>
 
 ScanResult RunIsolatedScan(const std::wstring& filename, const volatile LONG* cancel) {
     WireResult wire{};
+    ScanProgressReader progress;
     auto result = RunWorkerTransport(L" --scan-worker " + QuoteArgument(filename), cancel, wire,
-                                     kScanDeadlineMs);
-    if (result.canceled || result.timeout || result.win32Error) return result;
+                                     kScanDeadlineMs, &progress);
+    const auto retain = [&] {
+        for (const auto& hit : progress.provisional())
+            result.provisional.push_back({hit.pid, hit.creation, static_cast<Match>(hit.match)});
+        if (!result.provisional.empty()) result.partial = true;
+    };
+    if (result.canceled || result.timeout || result.win32Error) {
+        if (result.win32Error != ERROR_INVALID_DATA) retain();
+        return result;
+    }
     if (!ValidWire(wire)) {
         result.win32Error = ERROR_INVALID_DATA; result.partial = true; return result;
     }
@@ -2725,6 +2804,7 @@ ScanResult RunIsolatedScan(const std::wstring& filename, const volatile LONG* ca
     result.slowestOperationMs = wire.slowestOperationMs;
     result.slowestOperationPid = wire.slowestOperationPid;
     result.slowestOperationStage = static_cast<ScanStage>(wire.slowestOperationStage);
+    if (result.timeout || result.win32Error || result.ntstatus) retain();
     for (uint32_t i = 0; i < wire.count; ++i) {
         const auto& h = wire.hits[i];
         result.hits.push_back({h.pid, h.creation, static_cast<Match>(h.match), {}});
