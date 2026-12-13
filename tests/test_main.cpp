@@ -259,7 +259,7 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
         if (image.good()) imagePath = NativeMappingTargetPath(image.get());
     }
     if (target.empty() || negative.empty() || imagePath.empty() ||
-        target == negative || target == imagePath) {
+        target == negative || target == imagePath || negative == imagePath) {
         Check(false, "capture distinct owned mapping paths"); return;
     }
     const auto prefix = std::wstring(L"Local\\LockPeek-Mapping-") + std::to_wstring(GetCurrentProcessId()) +
@@ -299,7 +299,7 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
           !absent.timedOut && !absent.limited,
           "distinct unmapped control has no observed match in owned child");
     Check(WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "mapping observations leave owned child running");
-    std::printf("MAPPING OWNED REMOTE data=%u image=%u control=%u uncertain=%u/%u/%u limited=%d/%d/%d timedOut=%d/%d/%d\\n",
+    std::printf("MAPPING OWNED REMOTE data=%u image=%u control=%u uncertain=%u/%u/%u limited=%d/%d/%d timedOut=%d/%d/%d\n",
         data.dataMatches, image.imageMatches, absent.imageMatches + absent.dataMatches,
         data.uncertain, image.uncertain, absent.uncertain, data.limited, image.limited, absent.limited,
         data.timedOut, image.timedOut, absent.timedOut);
