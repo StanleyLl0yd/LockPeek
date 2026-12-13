@@ -563,6 +563,17 @@ void DiagnosticCliTests() {
           timeoutJson.find("\"holders_omitted_due_to_interruption\":true") != std::string::npos &&
           timeoutJson.find("\"holders\":[]") != std::string::npos,
           "diagnostic CLI reports standalone timeout without publishing interrupted holders");
+    observed.hits.clear();
+    observed.provisional.push_back({99, UINT64_MAX, Match::FileId});
+    const auto retainedJson = DiagnosticJsonLine(0, paths[0], observed);
+    Check(retainedJson.find("\"provisional_observations\":[{\"pid\":99,\"creation\":\"18446744073709551615\",\"initial_match\":\"file_id\",\"confirmed\":false}]") != std::string::npos &&
+          retainedJson.find("\"holders\":[]") != std::string::npos &&
+          ProvisionalReport(observed, true).find(L"historical; not action targets") != std::wstring::npos &&
+          ProvisionalReport(observed, false).find(L"исторические; без действий") != std::wstring::npos,
+          "interrupted CLI and bilingual report separate historical initial observations");
+    Check(!NoMatchingHandlesObserved(observed) && !DiagnosticComplete(observed),
+          "historical observations cannot establish complete absence");
+    observed.provisional.clear();
     Check(!DiagnosticComplete(ScanResult{}), "diagnostic CLI requires verified identity");
     Check(ParseDiagnosticWaitMs(L"1") == 1000 && ParseDiagnosticWaitMs(L"120") == 120000,
           "bounded wait accepts explicit finite duration");

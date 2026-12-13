@@ -305,7 +305,7 @@ bool ValidateExtendedHandleBuffer(const void* data, size_t capacity, size_t byte
 }
 
 bool NoMatchingHandlesObserved(const ScanResult& result) noexcept {
-    return result.targetIdentityAvailable && result.hits.empty() &&
+    return result.targetIdentityAvailable && result.hits.empty() && result.provisional.empty() &&
            !result.win32Error && !result.ntstatus && !result.timeout && !result.canceled && !result.truncated;
 }
 

@@ -549,6 +549,11 @@ class App {
         if (DiagnosticIncomplete(result_)) {
             details = std::wstring(Text(L"Scan incomplete. ", L"Проверка неполная. ")) + details;
         }
+        if (!result_.provisional.empty()) {
+            details += Text(L" Unconfirmed initial observations: ", L" Неподтверждённых первоначальных наблюдений: ") +
+                std::to_wstring(result_.provisional.size()) +
+                Text(L". See copied report; no action targets.", L". См. копируемый отчёт; без действий.");
+        }
         if (result_.inaccessible) {
             details += Text(L" Inaccessible processes: ", L" Нет доступа к процессам: ") +
                        std::to_wstring(result_.inaccessible);
@@ -693,6 +698,10 @@ class App {
             Start();
             return;
         }
+        if (waiting_ && waitIdentity_.pinned &&
+            (!result_.targetIdentityAvailable || waitIdentity_.volume != result_.targetVolume ||
+             waitIdentity_.fileId != result_.targetFileId))
+            result_.provisional.clear();
         RefreshList();
         const auto observation = EvaluateWaitObservation(waiting_, hadMatches_, waitIdentity_, result_);
         if (observation == WaitObservation::Replaced) {
@@ -1207,6 +1216,7 @@ class App {
                         Text(L" | Service metadata unavailable", L" | Сведения о службах недоступны") : L"") :
                        std::wstring(Text(L" | Service: ", L" | Служба: ")) + hit.service) + L"\r\n";
         }
+        report += ProvisionalReport(result_, english_);
         report += Text(L"Target file identity: ", L"Идентичность выбранного файла: ");
         report += result_.targetIdentityAvailable ?
             Text(L"verified in scan", L"подтверждена при проверке") :
