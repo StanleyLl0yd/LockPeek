@@ -2719,8 +2719,8 @@ WireGroup ScanDiagnosticGroup(std::span<const std::wstring> paths, HANDLE progre
     if (!admitted) return finish();
     std::array<std::array<uint32_t, kMaxHits>, kScanGroupSize> emitted{};
     std::array<size_t, kScanGroupSize> emittedCounts{};
-    const auto publish = [&](uint32_t mask, uint32_t pid, uint64_t creation) {
-        if (!pid || !creation) return;
+    const auto publish = [&](uint32_t mask, const TargetIdentity& identity, uint32_t pid, uint64_t creation) {
+        if (!mask || !pid || !creation) return;
         const auto row = static_cast<size_t>(std::countr_zero(mask));
         auto& count = emittedCounts[row];
         if (count == kMaxHits) return;
@@ -2728,6 +2728,7 @@ WireGroup ScanDiagnosticGroup(std::span<const std::wstring> paths, HANDLE progre
         WireGroupProgress frame{};
         frame.size = sizeof(frame);
         frame.mask = mask;
+        frame.identity = identity;
         frame.hit = {pid, static_cast<uint32_t>(Match::FileId), creation};
         if (!WriteAll(progressPipe, &frame, sizeof(frame))) throw std::exception{};
         emitted[row][count++] = pid;
@@ -2826,7 +2827,7 @@ WireGroup ScanDiagnosticGroup(std::span<const std::wstring> paths, HANDLE progre
             if (h.object) negativeObjects.insert(h.object);
             continue;
         }
-        publish(mask, static_cast<uint32_t>(h.pid), it->second.creation);
+        publish(mask, identity, static_cast<uint32_t>(h.pid), it->second.creation);
         // A standard-user snapshot may redact kernel object pointers.
         // Preserve the actual File ID observation, explicitly partial;
         // the confirmation phase rechecks the redacted slot and file ID.

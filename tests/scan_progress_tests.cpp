@@ -21,6 +21,7 @@ static int GroupProgressContractTests() {
     WireGroupProgress frame{};
     frame.size = sizeof(frame);
     frame.mask = 5;
+    frame.identity = admission.identities[0];
     frame.hit = {42, static_cast<uint32_t>(Match::FileId), 123};
     const auto bytes = [](const auto& item) { return std::as_bytes(std::span{&item, size_t{1}}); };
     auto terminal = std::make_unique<WireGroup>();
@@ -57,6 +58,22 @@ static int GroupProgressContractTests() {
     wrong.mask = 7;
     check(reader->append(bytes(admission)) && !reader->append(bytes(wrong)),
           "group rejects cross-row attribution");
+    reader = std::make_unique<GroupProgressReader>(3);
+    auto distinct = admission;
+    distinct.mask = 7;
+    distinct.identities[1].fileId[0] = 8;
+    wrong = frame; wrong.mask = 2;
+    check(reader->append(bytes(distinct)) && !reader->append(bytes(wrong)),
+          "group rejects a valid unrelated row mask with mismatched observed File ID");
+    reader = std::make_unique<GroupProgressReader>(3);
+    wrong = frame; wrong.identity = distinct.identities[1];
+    check(reader->append(bytes(distinct)) && !reader->append(bytes(wrong)),
+          "group rejects a mismatched observed File ID even with complete alias mask");
+    reader = std::make_unique<GroupProgressReader>(3);
+    wrong.mask = 2;
+    check(reader->append(bytes(distinct)) && reader->append(bytes(wrong)) &&
+          reader->provisional(1).size() == 1 && reader->provisional(0).empty() &&
+          reader->provisional(2).empty(), "group admits independent observation for its exact identity");
     reader = std::make_unique<GroupProgressReader>(3);
     wrong = frame; wrong.hit.creation = 0;
     check(reader->append(bytes(admission)) && !reader->append(bytes(wrong)),

@@ -80,16 +80,17 @@ public:
     }
 };
 inline constexpr uint32_t kGroupAdmissionMagic = 0x3141474c; // LGA1
-inline constexpr uint32_t kGroupProgressMagic = 0x3150474c; // LGP1
+inline constexpr uint32_t kGroupProgressMagic = 0x3250474c; // LGP2
 struct WireGroupAdmission {
     uint32_t magic = kGroupAdmissionMagic, size = 0, count = 0, mask = 0;
     TargetIdentity identities[kScanGroupSize]{};
 };
 struct WireGroupProgress {
     uint32_t magic = kGroupProgressMagic, size = 0, mask = 0, reserved = 0;
+    TargetIdentity identity{};
     WireHit hit{};
 };
-static_assert(sizeof(WireGroupAdmission) == 88 && sizeof(WireGroupProgress) == 32);
+static_assert(sizeof(WireGroupAdmission) == 88 && sizeof(WireGroupProgress) == 56);
 
 // Admission binds every row to its original pinned File ID; aliases must
 // receive exactly the same observations. Corrupt streams expose nothing.
@@ -124,13 +125,9 @@ class GroupProgressReader {
             if (!admitted_ || !item.mask || (item.mask & ~admission_.mask) || item.reserved ||
                 !item.hit.pid || !item.hit.creation ||
                 item.hit.match != static_cast<uint32_t>(Match::FileId)) return fail();
-            const TargetIdentity* first = nullptr;
-            for (size_t i = 0; i < requested_; ++i)
-                if (item.mask & (1u << i)) { first = &admission_.identities[i]; break; }
-            if (!first) return fail();
             uint32_t aliases = 0;
             for (size_t i = 0; i < requested_; ++i)
-                if ((admission_.mask & (1u << i)) && admission_.identities[i] == *first)
+                if ((admission_.mask & (1u << i)) && admission_.identities[i] == item.identity)
                     aliases |= 1u << i;
             if (aliases != item.mask) return fail();
             for (size_t i = 0; i < requested_; ++i) {

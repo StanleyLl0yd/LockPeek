@@ -100,6 +100,7 @@ bool GroupProgressMutations() {
     WireGroupProgress first{};
     first.size = sizeof(first);
     first.mask = 5;
+    first.identity = admission.identities[0];
     first.hit = {42, static_cast<uint32_t>(Match::FileId), 123};
     auto terminal = std::make_unique<WireGroup>();
     terminal->size = sizeof(*terminal);
@@ -116,7 +117,7 @@ bool GroupProgressMutations() {
     std::memcpy(seed->data(), &admission, sizeof(admission));
     std::memcpy(seed->data() + sizeof(admission), &first, sizeof(first));
     std::memcpy(seed->data() + sizeof(admission) + sizeof(first), terminal.get(), sizeof(*terminal));
-    qa::Random rng{0x4c475031u};
+    qa::Random rng{0x4c475032u};
     for (size_t i = 0; i < 2048; ++i) {
         auto bytes = std::make_unique<Stream>(*seed);
         qa::Mutate(*bytes, rng, i);
