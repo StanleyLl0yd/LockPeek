@@ -1689,15 +1689,25 @@ class App {
 
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
     bool PumpRegressionCompletion(ULONGLONG budgetMs = 5000) {
-        const auto deadline = GetTickCount64() + budgetMs;
+        const auto started = GetTickCount64();
+        const auto deadline = started + budgetMs;
         while (busy_ && GetTickCount64() < deadline) {
             MSG message{};
             if (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-                if (message.message == WM_QUIT) return false;
+                if (message.message == WM_QUIT) {
+                    std::printf("UI REGRESSION completion interrupted: WM_QUIT code=%llu elapsed_ms=%llu generation=%llu\n",
+                        static_cast<unsigned long long>(message.wParam),
+                        static_cast<unsigned long long>(GetTickCount64() - started),
+                        static_cast<unsigned long long>(generation_));
+                    return false;
+                }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             } else Sleep(10);
         }
+        if (busy_) std::printf("UI REGRESSION completion timeout elapsed_ms=%llu budget_ms=%llu generation=%llu\n",
+            static_cast<unsigned long long>(GetTickCount64() - started),
+            static_cast<unsigned long long>(budgetMs), static_cast<unsigned long long>(generation_));
         return !busy_;
     }
     struct RegressionDialogSearch { HWND owner; HWND dialog; };
@@ -2280,11 +2290,11 @@ public:
             if (regressionD3Owned_) RunD3RegressionChecks(initialFile);
             else if (regressionMappingOwned_) RunMappingRegressionChecks(initialFile);
             else RunRegressionChecks();
-            DestroyWindow(window_);
+            const BOOL destroyed = DestroyWindow(window_);
             MSG quit{};
             PeekMessageW(&quit, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE);
-            UnregisterClassW(wc.lpszClassName, instance_);
-            return 0;
+            const BOOL unregistered = UnregisterClassW(wc.lpszClassName, instance_);
+            return destroyed && unregistered ? 0 : 4;
         }
 #endif
         normalPlacement_ = LoadWindowPlacement();
@@ -2851,17 +2861,39 @@ int RunApplication(HINSTANCE instance, const std::wstring& initialFile, int show
     return app.Run(initialFile, show, resident);
 }
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
+namespace {
+// Each sequential native fixture owns a fresh GUI message queue. Never let a
+// previous fixture's thread messages affect the next fixture's completion.
+template<class Scenario>
+int RunRegressionThread(Scenario scenario) {
+    int result = 5;
+    try {
+        std::thread gui([&] {
+            try { result = scenario(); }
+            catch (...) { result = 5; }
+        });
+        gui.join();
+    } catch (...) { return 5; }
+    return result;
+}
+}
 int RunUiCompletionRegression(HINSTANCE instance, void (*check)(bool, const char*)) {
-    App app(instance);
-    return app.RunRegression(check);
+    return RunRegressionThread([&] {
+        App app(instance);
+        return app.RunRegression(check);
+    });
 }
 int RunUiMappingRegression(HINSTANCE instance, const std::wstring& path, HANDLE owned, void (*check)(bool, const char*)) {
-    App app(instance);
-    return app.RunMappingRegression(path, owned, check);
+    return RunRegressionThread([&] {
+        App app(instance);
+        return app.RunMappingRegression(path, owned, check);
+    });
 }
 int RunUiD3Regression(HINSTANCE instance, const std::wstring& path, HANDLE owned, void (*check)(bool, const char*)) {
-    App app(instance);
-    return app.RunD3Regression(path, owned, check);
+    return RunRegressionThread([&] {
+        App app(instance);
+        return app.RunD3Regression(path, owned, check);
+    });
 }
 #endif
 } // namespace lockpeek
