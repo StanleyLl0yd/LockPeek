@@ -629,9 +629,8 @@ struct BatchState {
                 CheckBudget();
                 if (Canceled()) { result.canceled = true; result.partial = true; }
                 if (result.canceled && InterlockedCompareExchange(&budgetExpired, 0, 0)) result.timeout = true;
-                const bool interrupted = result.canceled || result.timeout;
                 const bool explicitCancel = result.canceled && InterlockedCompareExchange(&userCanceled, 0, 0);
-                if (interrupted) result.hits.clear();
+                if (DiagnosticHoldersOmitted(result)) result.hits.clear();
                 if (!folder.empty()) ReconcileFolderObservation(result, enumeration.wire, i);
                 std::wstring line = L"\r\n" + std::to_wstring(i + 1) + L". " + SafeBatchText(active[i]) + L"\r\n";
                 const bool complete = DiagnosticComplete(result);
@@ -667,10 +666,7 @@ struct BatchState {
                     DiagnosticIdentityKnown(result) && !result.win32Error && !result.ntstatus &&
                     !result.canceled && !result.timeout)
                     inspected.push_back(active[i]);
-                if (interrupted)
-                    line += Text(L"Holder observation not published for interrupted scan.\r\n",
-                                 L"Наблюдение процессов прерванной проверки не опубликовано.\r\n");
-                else line += Text(L"Observed holders: ", L"Наблюдаемые процессы: ") + std::to_wstring(result.hits.size()) + L"\r\n";
+                line += BatchHolderSummary(result, complete, english);
                 for (const auto& hit : result.hits) {
                     line += L"  PID " + std::to_wstring(hit.pid);
                     if (!hit.creation) line += Text(L" (unverified process identity)", L" (идентичность процесса не подтверждена)");

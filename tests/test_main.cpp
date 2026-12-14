@@ -1153,8 +1153,37 @@ void DiagnosticCliTests() {
           ProvisionalReport(observed, true).find(L"initial file identity, not the current path") != std::wstring::npos &&
           ProvisionalReport(observed, false).find(L"а не с текущим путём") != std::wstring::npos,
           "group historical identity remains separate from current identity and holders");
+    Check(ProvisionalReport(observed, true).find(L"Initial volume: 42 | File ID: 01000000000000000000000000000000") != std::wstring::npos,
+          "copied historical report includes exact pinned group file identity");
     observed.provisional.clear();
     observed.provisionalIdentity.reset();
+    observed = {};
+    observed.win32Error = ERROR_GEN_FAILURE;
+    observed.hits.push_back({42, 1, Match::FileId});
+    const auto failedJson = DiagnosticJsonLine(0, paths[0], observed);
+    Check(DiagnosticHoldersOmitted(observed) &&
+          failedJson.find("\"holders_omitted_due_to_scan_error\":true") != std::string::npos &&
+          failedJson.find("\"holders_omitted_due_to_interruption\":false") != std::string::npos &&
+          failedJson.find("\"holders\":[]") != std::string::npos &&
+          failedJson.find("\"pid\":42") == std::string::npos &&
+          BatchHolderSummary(observed, false, true).find(L"unavailable after scan error") != std::wstring::npos &&
+          BatchHolderSummary(observed, false, false).find(L"из-за ошибки проверки") != std::wstring::npos,
+          "failed scan does not publish holder counts or stale rows");
+    observed.win32Error = ERROR_SUCCESS;
+    observed.ntstatus = 0xc0000001u;
+    Check(DiagnosticHoldersOmitted(observed) &&
+          DiagnosticJsonLine(0, paths[0], observed).find("\"holders\":[]") != std::string::npos,
+          "NTSTATUS-only failure suppresses holders");
+    observed = {};
+    observed.partial = true;
+    Check(!DiagnosticHoldersOmitted(observed) &&
+          BatchHolderSummary(observed, false, true).find(L"No confirmed matching handles") != std::wstring::npos &&
+          BatchHolderSummary(observed, false, false).find(L"не подтверждены") != std::wstring::npos,
+          "incomplete empty observation is not reported as zero holders");
+    observed.hits.push_back({42, 1, Match::FileId});
+    Check(BatchHolderSummary(observed, false, true).find(L"Observed holders: 1") != std::wstring::npos &&
+          DiagnosticJsonLine(0, paths[0], observed).find("\"pid\":42") != std::string::npos,
+          "nonfatal partial scan retains positive holder evidence");
     Check(!DiagnosticComplete(ScanResult{}), "diagnostic CLI requires verified identity");
     Check(ParseDiagnosticWaitMs(L"1") == 1000 && ParseDiagnosticWaitMs(L"120") == 120000,
           "bounded wait accepts explicit finite duration");

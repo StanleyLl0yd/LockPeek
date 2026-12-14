@@ -13,6 +13,22 @@ constexpr bool DiagnosticIncomplete(const ScanResult& r) noexcept {
            r.win32Error || r.ntstatus || r.inaccessible || r.uninspectable ||
            r.skippedPathQueries || (r.mappingRequested && MappingCoverageIncomplete(r.mapping));
 }
+constexpr bool DiagnosticHoldersOmitted(const ScanResult& r) noexcept {
+    return r.canceled || r.timeout || r.win32Error || r.ntstatus;
+}
+inline std::wstring BatchHolderSummary(const ScanResult& r, bool complete, bool english) {
+    const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
+    if (r.canceled || r.timeout)
+        return text(L"Holder observation not published for interrupted scan.\r\n",
+                    L"Наблюдение процессов прерванной проверки не опубликовано.\r\n");
+    if (r.win32Error || r.ntstatus)
+        return text(L"Holder observation unavailable after scan error.\r\n",
+                    L"Наблюдение процессов недоступно из-за ошибки проверки.\r\n");
+    if (r.hits.empty() && !complete)
+        return text(L"No confirmed matching handles; observation incomplete.\r\n",
+                    L"Совпадающие дескрипторы не подтверждены; наблюдение неполное.\r\n");
+    return text(L"Observed holders: ", L"Наблюдаемые процессы: ") + std::to_wstring(r.hits.size()) + L"\r\n";
+}
 inline std::wstring DiagnosticReasons(const ScanResult& r, bool english) {
     std::wstring reasons;
     const auto add = [&](const wchar_t* en, const wchar_t* ru) {
@@ -37,9 +53,18 @@ inline std::wstring ProvisionalReport(const ScanResult& r, bool english) {
     std::wstring report = text(L"Unconfirmed initial observations (historical; not action targets): ",
                                L"Неподтверждённые первоначальные наблюдения (исторические; без действий): ");
     report += std::to_wstring(r.provisional.size()) + L"\r\n";
-    if (r.provisionalIdentity)
+    if (r.provisionalIdentity) {
         report += text(L"Bound to the initial file identity, not the current path.\r\n",
                        L"Связаны с исходным идентификатором файла, а не с текущим путём.\r\n");
+        report += text(L"Initial volume: ", L"Исходный том: ") + std::to_wstring(r.provisionalIdentity->volume) +
+            L" | File ID: ";
+        constexpr wchar_t hex[] = L"0123456789abcdef";
+        for (auto byte : r.provisionalIdentity->fileId) {
+            report += hex[byte >> 4];
+            report += hex[byte & 15u];
+        }
+        report += L"\r\n";
+    }
     for (const auto& hit : r.provisional) {
         report += L"  PID " + std::to_wstring(hit.pid) +
                   text(L" | creation ", L" | время создания ") + std::to_wstring(hit.creation) +
