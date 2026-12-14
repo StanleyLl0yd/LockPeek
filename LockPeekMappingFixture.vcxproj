@@ -19,10 +19,17 @@
     <LockPeekCxxStandard Condition="'$(UsePreviewCxx23)'!='true'">/std:c++23</LockPeekCxxStandard>
   </PropertyGroup>
   <PropertyGroup><OutDir>$(SolutionDir)$(Platform)\Release\</OutDir><IntDir>$(OutDir)mapping-fixture-obj\</IntDir><TargetName>LockPeekMappingFixture</TargetName></PropertyGroup>
+  <PropertyGroup Condition="'$(LockPeekAssurance)'!=''">
+    <OutDir>$(MSBuildProjectDirectory)\x64\Assurance\$(LockPeekAssurance)\</OutDir>
+    <IntDir>$(OutDir)mapping-fixture-obj\</IntDir>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(LockPeekAssurance)'=='Analyze'">
+    <LockPeekAnalyze>/analyze</LockPeekAnalyze>
+  </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary><ConformanceMode>true</ConformanceMode>
-      <AdditionalOptions>$(LockPeekCxxStandard) /GS /GR- /EHsc /utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>$(LockPeekCxxStandard) $(LockPeekAnalyze) /GS /GR- /EHsc /utf-8 %(AdditionalOptions)</AdditionalOptions>
       <PreprocessorDefinitions>UNICODE;_UNICODE;_WIN32_WINNT=0x0A00;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link><SubSystem>Windows</SubSystem><GenerateManifest>false</GenerateManifest><AdditionalOptions>/MANIFEST:NO %(AdditionalOptions)</AdditionalOptions><AdditionalDependencies>kernel32.lib;user32.lib;gdi32.lib;comctl32.lib;comdlg32.lib;shell32.lib;advapi32.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
