@@ -527,6 +527,45 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
     Check(!absent.imageMatches && !absent.dataMatches && !absent.error && !absent.canceled &&
           !absent.timedOut && !absent.limited,
           "distinct unmapped control has no observed match in owned child");
+    const auto observeIsolated = [&](const std::wstring& path) {
+        TargetIdentity expected{};
+        {
+            const Handle file(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            FILE_ID_INFO info{};
+            if (!file.good() || !GetFileInformationByHandleEx(file.get(), FileIdInfo,
+                &info, sizeof(info))) {
+                MappingSweep unavailable{};
+                unavailable.error = ERROR_INVALID_DATA;
+                return unavailable;
+            }
+            expected.volume = info.VolumeSerialNumber;
+            std::memcpy(expected.fileId.data(), info.FileId.Identifier, expected.fileId.size());
+        }
+        return RunIsolatedMappingTest(path, expected, static_cast<uint32_t>(child.pid),
+            GetTickCount64() + kMappingSweepBudgetMs);
+    };
+    const auto isolatedData = observeIsolated(files.data);
+    const auto isolatedImage = observeIsolated(files.exe);
+    const auto isolatedDll = observeIsolated(files.data + L"-fixture.dll");
+    const auto isolatedControl = observeIsolated(files.control);
+    const auto observedChild = [&](const MappingSweep& reply, bool imageExpected) {
+        return ValidMappingSweep(reply) && !reply.error && reply.count == 1 &&
+            reply.hits[0].pid == child.pid && reply.hits[0].creation == identity.QuadPart &&
+            (imageExpected ? reply.hits[0].imageRegions && !reply.hits[0].dataRegions :
+                             reply.hits[0].dataRegions && !reply.hits[0].imageRegions);
+    };
+    Check(identity.QuadPart && observedChild(isolatedData, false),
+          "ordinary isolated mapping worker detects owned retained data view");
+    Check(identity.QuadPart && observedChild(isolatedImage, true),
+          "ordinary isolated mapping worker detects owned executable image");
+    Check(identity.QuadPart && observedChild(isolatedDll, true),
+          "ordinary isolated mapping worker detects owned loaded DLL image");
+    Check(ValidMappingSweep(isolatedControl) && !isolatedControl.error &&
+          isolatedControl.requested == 1 && isolatedControl.inspected == 1 &&
+          !isolatedControl.count && !isolatedControl.flags,
+          "ordinary isolated mapping worker finds no observed match for distinct control");
     Check(WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "mapping observations leave owned child running");
     std::printf("MAPPING OWNED REMOTE data=%u image=%u control=%u uncertain=%u/%u/%u limited=%d/%d/%d timedOut=%d/%d/%d\n",
         data.dataMatches, image.imageMatches, absent.imageMatches + absent.dataMatches,
