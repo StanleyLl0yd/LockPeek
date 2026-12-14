@@ -85,8 +85,23 @@ static int GroupProgressContractTests() {
     reader = std::make_unique<GroupProgressReader>(3);
     check(reader->append(bytes(admission)) && reader->append(bytes(frame)), "group consistent initial frame");
     terminal->rows[2].identity.fileId[0] = 8;
-    check(!reader->append(bytes(*terminal)) && !reader->identity(0),
-          "group terminal cannot contradict pinned admission identities");
+    check(ValidGroupWire(*terminal, 3) && !reader->append(bytes(*terminal)) &&
+          !reader->identity(0) && reader->provisional(2).empty(),
+          "independently valid group terminal cannot contradict pinned admission identities");
+    reader = std::make_unique<GroupProgressReader>(3);
+    terminal->rows[0].identity.fileId[0] = 8;
+    check(ValidGroupWire(*terminal, 3) && reader->append(bytes(admission)) &&
+          reader->append(bytes(frame)) && !reader->append(bytes(*terminal)) &&
+          reader->provisional(0).empty(),
+          "consistent replacement alias group cannot overwrite initial identity");
+    reader = std::make_unique<GroupProgressReader>(3);
+    terminal->rows[0] = {};
+    terminal->rows[2] = {};
+    terminal->rows[1].flags = 4;
+    terminal->rows[1].identity.fileId[0] = 8;
+    check(ValidGroupWire(*terminal, 3) && reader->append(bytes(admission)) &&
+          !reader->append(bytes(*terminal)) && !reader->identity(1),
+          "independently valid terminal cannot transfer admission to a fallback row");
     reader = std::make_unique<GroupProgressReader>(3);
     auto invalidAdmission = admission;
     invalidAdmission.identities[1].fileId[0] = 3;
