@@ -11,7 +11,7 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Label="Configuration"><ConfigurationType>Application</ConfigurationType>
     <PlatformToolset>v145</PlatformToolset><UseDebugLibraries>false</UseDebugLibraries>
-    <CharacterSet>Unicode</CharacterSet>
+    <CharacterSet>Unicode</CharacterSet><EnableASAN Condition="'$(LockPeekAssurance)'=='Address'">true</EnableASAN>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
@@ -19,15 +19,26 @@
     <LockPeekCxxStandard Condition="'$(UsePreviewCxx23)'!='true'">/std:c++23</LockPeekCxxStandard>
   </PropertyGroup>
   <PropertyGroup><OutDir>$(SolutionDir)$(Platform)\Release\</OutDir><IntDir>$(OutDir)tests-obj\</IntDir><TargetName>LockPeekTests</TargetName></PropertyGroup>
+  <PropertyGroup Condition="'$(LockPeekAssurance)'!=''">
+    <OutDir>$(MSBuildProjectDirectory)\x64\Assurance\$(LockPeekAssurance)\</OutDir>
+    <IntDir>$(OutDir)tests-obj\</IntDir>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(LockPeekAssurance)'=='Analyze'">
+    <LockPeekAnalyze>/analyze</LockPeekAnalyze>
+  </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary><ConformanceMode>true</ConformanceMode>
-      <AdditionalOptions>$(LockPeekCxxStandard) /GS /GR- /EHsc /utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>$(LockPeekCxxStandard) $(LockPeekAnalyze) /GS /GR- /EHsc /utf-8 %(AdditionalOptions)</AdditionalOptions>
       <PreprocessorDefinitions>LOCKPEEK_UI_REGRESSION_TESTS;UNICODE;_UNICODE;_WIN32_WINNT=0x0A00;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link><SubSystem>Console</SubSystem><GenerateManifest>false</GenerateManifest><AdditionalOptions>/MANIFEST:NO %(AdditionalOptions)</AdditionalOptions><AdditionalDependencies>kernel32.lib;user32.lib;gdi32.lib;comctl32.lib;comdlg32.lib;shell32.lib;advapi32.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
-  <ItemGroup><ClCompile Include="tests\test_main.cpp"/><ClCompile Include="tests\scan_progress_tests.cpp"/><ClCompile Include="tests\mapping_coverage_tests.cpp"/><ClCompile Include="tests\m4c_policy_model.cpp"/><ClCompile Include="src\scanner.cpp"/><ClCompile Include="src\mapping_scan.cpp"/><ClCompile Include="src\mapping_coverage.cpp"/><ClCompile Include="src\diagnostic_cli.cpp"/><ClCompile Include="src\app.cpp"/><ClCompile Include="src\settings.cpp"/><ClCompile Include="src\shell_integration.cpp"/><ClCompile Include="src\placement.cpp"/><ResourceCompile Include="src\resources.rc"/><ResourceCompile Include="tests\mapping_fixture.rc"><AdditionalIncludeDirectories>$(OutDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ResourceCompile></ItemGroup>
+  <ItemDefinitionGroup Condition="'$(LockPeekAssurance)'=='Address'">
+    <ClCompile><DebugInformationFormat>ProgramDatabase</DebugInformationFormat></ClCompile>
+    <Link><GenerateDebugInformation>true</GenerateDebugInformation><AdditionalOptions>/INCREMENTAL:NO %(AdditionalOptions)</AdditionalOptions></Link>
+  </ItemDefinitionGroup>
+  <ItemGroup><ClCompile Include="tests\test_main.cpp"/><ClCompile Include="tests\scan_progress_tests.cpp"/><ClCompile Include="tests\mapping_coverage_tests.cpp"/><ClCompile Include="tests\ipc_mutation_tests.cpp"/><ClCompile Include="tests\m4c_policy_model.cpp"/><ClCompile Include="src\scanner.cpp"/><ClCompile Include="src\mapping_scan.cpp"/><ClCompile Include="src\mapping_coverage.cpp"/><ClCompile Include="src\diagnostic_cli.cpp"/><ClCompile Include="src\app.cpp"/><ClCompile Include="src\settings.cpp"/><ClCompile Include="src\shell_integration.cpp"/><ClCompile Include="src\placement.cpp"/><ResourceCompile Include="src\resources.rc"/><ResourceCompile Include="tests\mapping_fixture.rc"><AdditionalIncludeDirectories>$(OutDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ResourceCompile></ItemGroup>
   <ItemGroup><ProjectReference Include="LockPeekMappingFixture.vcxproj"><Project>{4194A638-881F-4FA0-9B33-8A673F5C13D9}</Project><LinkLibraryDependencies>false</LinkLibraryDependencies></ProjectReference></ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

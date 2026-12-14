@@ -37,6 +37,7 @@
 
 int ScanProgressContractTests();
 int MappingCoverageContractTests();
+int IpcMutationTests();
 int M4CReadOnlyEvidenceTests();
 int M4CScopedEvidenceTests(bool requireOrdinary);
 int M4CScopedChild(wchar_t** argv);
@@ -580,6 +581,33 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
           json.find("\"action_authority\":false") != std::string::npos &&
           MappingReport(extended, true).find(L"not action targets") != std::wstring::npos,
           "ordinary full snapshot extended scan reports actual owned mapped data separately");
+    bool named = false;
+    const auto slash = files.exe.find_last_of(L"\\/");
+    const auto expectedName = files.exe.substr(slash == std::wstring::npos ? 0 : slash + 1);
+    for (uint32_t i = 0; i < mapped.count; ++i)
+        if (mapped.hits[i].pid == child.pid && MappingProcessName(extended, i) == expectedName) named = true;
+    Check(named && MappingReport(extended, true).find(expectedName) != std::wstring::npos &&
+          json.find("\"process_basename\":") != std::string::npos,
+          "ordinary mapped data report attributes executable basename to exact owned process identity");
+    const auto nameFault = L"LOCKPEEK_TEST_MAPPING_NAMES_FAULT";
+    struct ClearNameFault { const wchar_t* name; ~ClearNameFault() { SetEnvironmentVariableW(name, nullptr); } } clearNameFault{nameFault};
+    const auto faultEventName = L"Local\\LockPeekMappingNamesFault-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    const Handle faultStarted(CreateEventW(nullptr, TRUE, FALSE, faultEventName.c_str()));
+    const bool freshFaultEvent = faultStarted.good() && GetLastError() != ERROR_ALREADY_EXISTS;
+    Check(freshFaultEvent && SetEnvironmentVariableW(nameFault, faultEventName.c_str()) != FALSE,
+          "set owned optional mapping name timeout fixture");
+    const auto unnamed = RunExtendedDiagnosticScan(files.data, nullptr);
+    SetEnvironmentVariableW(nameFault, nullptr);
+    Check(freshFaultEvent && WaitForSingleObject(faultStarted.get(), 0) == WAIT_OBJECT_0,
+          "actual optional mapping name worker reached owned hang fixture");
+    bool retained = false;
+    for (uint32_t i = 0; i < unnamed.mapping.count; ++i)
+        if (unnamed.mapping.hits[i].pid == child.pid &&
+            unnamed.mapping.hits[i].creation == identity.QuadPart &&
+            unnamed.mapping.hits[i].dataRegions && MappingProcessName(unnamed, i).empty()) retained = true;
+    Check(!unnamed.mapping.error && retained,
+          "optional mapping name timeout retains actual owned mapped-path evidence");
     bool childInHandleRows = false;
     for (const auto& hit : extended.hits) if (hit.pid == child.pid) childInHandleRows = true;
     Check(!childInHandleRows, "mapping-only child is never synthesized into handle/action rows");
@@ -1027,19 +1055,33 @@ void DiagnosticCliTests() {
     mapped.regions = mapped.candidates = mapped.nameQueries = 1;
     mapped.matchedProcesses = mapped.count = 1;
     mapped.hits[0] = {UINT64_MAX, 77, 0, 1};
+    mappingOnly.mappingElapsedMs = 321;
     const auto mappedJson = DiagnosticJsonLine(0, paths[0], mappingOnly);
     Check(ValidMappingSweep(mapped) &&
           mappedJson.find("\"mapping_observation\":{") != std::string::npos &&
-          mappedJson.find("\"observations\":[{\"pid\":77,\"creation\":\"18446744073709551615\",\"image_regions\":0,\"data_regions\":1}]") != std::string::npos &&
+          mappedJson.find("\"observations\":[{\"pid\":77,\"creation\":\"18446744073709551615\",\"image_regions\":0,\"data_regions\":1,\"process_basename\":null}]") != std::string::npos &&
           mappedJson.find("\"holders\":[]") != std::string::npos &&
+          mappedJson.find("\"elapsed_ms\":321") != std::string::npos &&
+          MappingReport(mappingOnly, true).find(L"321 ms") != std::wstring::npos &&
+          MappingReasons(mappingOnly, true).empty() && VisibleMappingCount(mappingOnly) == 1 &&
           !D3SelectionFor(mappingOnly, 0, 1, 0) &&
           MappingReport(mappingOnly, true).find(L"not action targets") != std::wstring::npos &&
           MappingReport(mappingOnly, false).find(L"эвристика; без действий") != std::wstring::npos,
           "mapping-only evidence remains separate in bilingual report, CLI and action admission");
     mappingOnly.canceled = true;
-    Check(DiagnosticJsonLine(0, paths[0], mappingOnly).find("\"observations\":[]") != std::string::npos &&
+    Check(VisibleMappingCount(mappingOnly) == 0 &&
+          DiagnosticJsonLine(0, paths[0], mappingOnly).find("\"observations\":[]") != std::string::npos &&
           MappingReport(mappingOnly, true).find(L"PID 77") == std::wstring::npos,
           "interrupted extended result suppresses mapped rows");
+    ScanResult mappingUnavailable{};
+    mappingUnavailable.mappingRequested = true;
+    mappingUnavailable.mapping.flags = MappingTimedOut | MappingSnapshotIncomplete;
+    mappingUnavailable.mapping.error = ERROR_TIMEOUT;
+    Check(MappingReasons(mappingUnavailable, true).find(L"time limit reached") != std::wstring::npos &&
+          MappingReasons(mappingUnavailable, true).find(L"process list incomplete") != std::wstring::npos &&
+          MappingReport(mappingUnavailable, false).find(L"не запускалась") != std::wstring::npos &&
+          DiagnosticJsonLine(0, paths[0], mappingUnavailable).find("\"elapsed_ms\":null") != std::string::npos,
+          "mapping phase reports explicit incomplete reasons and absent timing");
     observed.inaccessible = 1;
     Check(!DiagnosticComplete(observed) && DiagnosticJsonLine(0, paths[0], observed).find(
         "\"status\":\"incomplete\"") != std::string::npos, "diagnostic CLI reports incomplete evidence");
@@ -1508,6 +1550,7 @@ void UnitTests() {
     Check(!ValidWire(wire), "reject skipped path count without candidate uninspectable count");
     wire.uninspectable = 1;
     wire.flags = 4; // verified target File ID but not marked partial
+    wire.targetFileId[0] = 1;
     Check(!ValidWire(wire), "reject skipped path candidate without explicit partial flag");
     wire.flags = 5;
     Check(ValidWire(wire), "accept verified target ID with a conservatively skipped candidate");
@@ -1516,6 +1559,7 @@ void UnitTests() {
     wire.skippedPathQueries = 0;
     wire.uninspectable = 0;
     wire.flags = 0;
+    wire.targetFileId = {};
     wire.eligibleHandles = wire.examinedHandles = wire.cachedNegativeHandles = 0;
     WireResult access{};
     access.size = sizeof(access);
@@ -1577,6 +1621,7 @@ void UnitTests() {
     breakdown.unavailablePaths = 1;
     breakdown.uninspectable = 4;
     breakdown.flags = 5;
+    breakdown.targetFileId[0] = 1;
     Check(!ValidWire(breakdown), "reject final-path lookup failures when verified target identity forbids lookup");
     breakdown.unavailablePaths = 0;
     breakdown.skippedPathQueries = 1;
@@ -1627,19 +1672,48 @@ void UnitTests() {
     wire.count = kMaxHits + 1;
     Check(!ValidWire(wire), "reject excessive IPC count");
     wire.count = 1;
-    wire.hits[0] = {120, 5, 0};
+    wire.eligibleHandles = wire.examinedHandles = 2;
+    wire.hits[0] = {120, 5, 1};
     Check(!ValidWire(wire), "reject invalid matching method");
     wire.hits[0].match = 1;
     Check(!ValidWire(wire), "reject File ID match without target identity");
     wire.flags = 4;
+    Check(!ValidWire(wire), "reject verified File ID flag with all-zero identity");
+    wire.targetFileId[0] = 1;
     Check(ValidWire(wire), "accept valid evidence");
+    auto inconsistent = wire;
+    inconsistent.win32Error = ERROR_GEN_FAILURE;
+    Check(!ValidWire(inconsistent), "reject confirmed holders on failed terminal scan");
+    inconsistent = wire;
+    inconsistent.examinedHandles = inconsistent.eligibleHandles = 0;
+    Check(!ValidWire(inconsistent), "reject more confirmed holders than examined handles");
+    inconsistent = wire;
+    inconsistent.cachedNegativeHandles = 2;
+    Check(!ValidWire(inconsistent), "reject confirmed holders counted as negative inspections");
+    inconsistent = wire;
+    ++inconsistent.eligibleHandles;
+    Check(!ValidWire(inconsistent), "reject unmarked unfinished handle scan");
+    inconsistent.flags |= 9;
+    Check(ValidWire(inconsistent), "accept unfinished scan with explicit timeout and partial flags");
+    inconsistent = wire;
+    inconsistent.hits[0].creation = 0;
+    Check(!ValidWire(inconsistent), "reject unknown process creation without partial flag");
+    inconsistent.flags |= 1;
+    Check(ValidWire(inconsistent), "accept explicitly incomplete process identity");
+    inconsistent = wire;
+    inconsistent.flags |= 2;
+    Check(!ValidWire(inconsistent), "reject truncation without partial flag");
     wire.hits[0].pid = 0;
     Check(!ValidWire(wire), "reject impossible zero PID");
     wire.hits[0].pid = 120;
     wire.hits[0].match = 2;
     Check(!ValidWire(wire), "reject path match with target identity");
     wire.flags = 0;
+    wire.targetFileId = {};
     Check(ValidWire(wire), "accept heuristic path evidence");
+    wire.targetVolume = 1;
+    Check(!ValidWire(wire), "reject hidden volume without verified identity");
+    wire.targetVolume = 0;
     wire.count = 2;
     wire.hits[1] = wire.hits[0];
     Check(!ValidWire(wire), "reject duplicate recorded process identity");
@@ -1657,6 +1731,7 @@ void UnitTests() {
     timeoutOriginal.timeout = true;
     timeoutOriginal.targetIdentityAvailable = true;
     wire.flags = EncodeScanFlags(timeoutOriginal);
+    wire.targetFileId[0] = 1;
     wire.hits[0].match = 1;
     ScanResult timeoutRestored{};
     DecodeScanFlags(timeoutRestored, wire.flags);
@@ -3272,6 +3347,115 @@ bool SoakWithinBounds(const GuiSoakSample& baseline, const GuiSoakSample& sample
          sample.privateBytes - baseline.privateBytes <= 8ULL * 1024 * 1024) &&
         !sample.childEntries;
 }
+int MappingResourceSmoke() {
+    using namespace lockpeek;
+    const auto run = [&]() {
+        if (RequireOrdinaryToken() != ERROR_SUCCESS) return false;
+        wchar_t directory[MAX_PATH]{}, file[MAX_PATH]{};
+        const DWORD length = GetTempPathW(MAX_PATH, directory);
+        if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpr", 0, file))
+            return false;
+        struct Cleanup {
+            const wchar_t* path;
+            void* view = nullptr;
+            ~Cleanup() {
+                if (view) Check(UnmapViewOfFile(view) != FALSE, "resource fixture unmaps owned view");
+                Check(DeleteFileW(path) != FALSE, "resource fixture removes owned file");
+            }
+        } cleanup{file};
+        {
+            const Handle data(CreateFileW(file, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ |
+                FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+            LARGE_INTEGER size{}; size.QuadPart = 4096;
+            if (!data.good() || !SetFilePointerEx(data.get(), size, nullptr, FILE_BEGIN) ||
+                !SetEndOfFile(data.get())) return false;
+            const Handle section(CreateFileMappingW(data.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+            if (!section.good()) return false;
+            cleanup.view = MapViewOfFile(section.get(), FILE_MAP_READ, 0, 0, 0);
+            if (!cleanup.view) return false;
+        }
+        const DWORD pid = GetCurrentProcessId();
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return false;
+        const auto creation = FileTimeTicks(created);
+        const auto start = GetTickCount64();
+        constexpr unsigned warmup = 4, iterations = 16;
+        const auto scan = [&]() {
+            if (GetTickCount64() - start >= 100000ULL) return false;
+            const auto result = RunExtendedDiagnosticScan(file, nullptr);
+            if (!result.targetIdentityAvailable || result.win32Error || result.ntstatus ||
+                result.timeout || result.canceled || !result.mappingRequested ||
+                result.mapping.error || !ValidMappingSweep(result.mapping)) return false;
+            for (const auto& hit : result.hits) if (hit.pid == pid) return false;
+            for (uint32_t i = 0; i < result.mapping.count; ++i) {
+                const auto& hit = result.mapping.hits[i];
+                if (hit.pid == pid && hit.creation == creation && hit.dataRegions && !hit.imageRegions)
+                    return true;
+            }
+            return false;
+        };
+        const auto sample = [&](GuiSoakSample& out) {
+            const auto deadline = GetTickCount64() + 2000;
+            do {
+                {
+                    const Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+                    PROCESSENTRY32W entry{};
+                    entry.dwSize = sizeof(entry);
+                    if (!snapshot.good() || !Process32FirstW(snapshot.get(), &entry)) return false;
+                    out.threads = out.childEntries = 0;
+                    do {
+                        if (entry.th32ProcessID == pid) out.threads = entry.cntThreads;
+                        else if (entry.th32ParentProcessID == pid) ++out.childEntries;
+                    } while (Process32NextW(snapshot.get(), &entry));
+                    if (GetLastError() != ERROR_NO_MORE_FILES || !out.threads) return false;
+                }
+                if (!out.childEntries) {
+                    PROCESS_MEMORY_COUNTERS_EX memory{};
+                    memory.cb = sizeof(memory);
+                    if (!GetProcessHandleCount(GetCurrentProcess(), &out.gui.handles) ||
+                        !GetProcessMemoryInfo(GetCurrentProcess(),
+                            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory))) return false;
+                    out.privateBytes = memory.PrivateUsage;
+                    return out.privateBytes != 0;
+                }
+                Sleep(50);
+            } while (GetTickCount64() < deadline);
+            return false;
+        };
+        for (unsigned i = 0; i < warmup; ++i) if (!scan()) return false;
+        GuiSoakSample baseline{};
+        if (!sample(baseline)) return false;
+        std::printf("MAPPING RESOURCE baseline handles=%lu threads=%lu private=%llu\n",
+            static_cast<unsigned long>(baseline.gui.handles), static_cast<unsigned long>(baseline.threads),
+            static_cast<unsigned long long>(baseline.privateBytes));
+        for (unsigned i = 1; i <= iterations; ++i) {
+            if (!scan()) {
+                std::printf("MAPPING RESOURCE operation failed at %u\n", i);
+                return false;
+            }
+            GuiSoakSample observed{};
+            if (!sample(observed)) return false;
+            std::printf("MAPPING RESOURCE sample=%u handles=%lu threads=%lu children=%lu private=%llu\n",
+                i, static_cast<unsigned long>(observed.gui.handles), static_cast<unsigned long>(observed.threads),
+                static_cast<unsigned long>(observed.childEntries), static_cast<unsigned long long>(observed.privateBytes));
+            if (!SoakWithinBounds(baseline, observed)) return false;
+        }
+        Sleep(1000);
+        GuiSoakSample idle{};
+        if (!sample(idle) || !SoakWithinBounds(baseline, idle) ||
+            GetTickCount64() - start >= 100000ULL) return false;
+        std::printf("MAPPING RESOURCE summary iterations=%u idle_handles=%lu idle_threads=%lu idle_private=%llu\n",
+            iterations, static_cast<unsigned long>(idle.gui.handles), static_cast<unsigned long>(idle.threads),
+            static_cast<unsigned long long>(idle.privateBytes));
+        return true;
+    };
+    bool ok = false;
+    try { ok = run(); } catch (...) { ok = false; }
+    Check(ok, "ordinary repeated mapped-view scan resource screening (hosted smoke, not sustained client QA)");
+    std::printf("MAPPING RESOURCE FAILURES: %d\n", failures);
+    return failures ? 10 : 0;
+}
+
 bool LastFivePrivateIncreasing(const std::array<SIZE_T, 5>& history, size_t samples) {
     if (samples < history.size()) return false;
     const size_t first = samples % history.size();
@@ -4195,6 +4379,8 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--ipc-mutations")
+        return IpcMutationTests() ? 1 : 0;
     if (argc == 3 && std::wstring_view(argv[1]) == L"--explorer-menu-fixture")
         return ExplorerMenuFixture(argv[2]);
     if ((argc == 4 && std::wstring_view(argv[1]) == L"--cli-mapping-fixture") ||
@@ -4237,6 +4423,8 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("D3 %s FAILURES: %d\n", argc == 3 ? "CONSOLIDATED CLIENT" : "BACKEND", failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--mapping-resource-smoke")
+        return MappingResourceSmoke();
     if (argc == 3 && std::wstring_view(argv[1]) == L"--resource-attribution")
         return ResourceAttribution(argv[2]);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--integration-lock-busy") {
@@ -4364,6 +4552,18 @@ int wmain(int argc, wchar_t** argv) {
         }
         return lockpeek::RunScanWorker(argv[2]);
     }
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--mapping-names-worker") {
+        wchar_t fault[128]{};
+        const auto length = GetEnvironmentVariableW(L"LOCKPEEK_TEST_MAPPING_NAMES_FAULT", fault,
+            static_cast<DWORD>(std::size(fault)));
+        if (length && length < std::size(fault) &&
+            std::wstring_view(fault).starts_with(L"Local\\LockPeekMappingNamesFault-")) {
+            const Handle started(OpenEventW(EVENT_MODIFY_STATE, FALSE, fault));
+            if (!started.good() || !SetEvent(started.get())) return 5;
+            Sleep(60000); return 5;
+        }
+        return lockpeek::RunMappingNamesWorker(argv[2]);
+    }
     if (argc == 5 && std::wstring_view(argv[1]) == L"--mapping-worker")
         return lockpeek::RunMappingWorker(argv[2], argv[3], argv[4]);
     if (argc == 6 && std::wstring_view(argv[1]) == L"--mapping-test-worker") {
@@ -4411,6 +4611,7 @@ int wmain(int argc, wchar_t** argv) {
     UnitTests();
     failures += ScanProgressContractTests();
     failures += MappingCoverageContractTests();
+    failures += IpcMutationTests();
     OwnedMappedPathTests();
     OwnedRemoteMappingTests(false);
     failures += M4CReadOnlyEvidenceTests();

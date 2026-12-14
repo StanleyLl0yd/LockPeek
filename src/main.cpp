@@ -117,6 +117,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         LocalFree(argv);
         return lockpeek::RunD3FinalFileWorker(filename, identity);
     }
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--mapping-names-worker") {
+        std::wstring encoded;
+        try { encoded = argv[2]; }
+        catch (...) { LocalFree(argv); return 5; }
+        LocalFree(argv);
+        return lockpeek::RunMappingNamesWorker(encoded);
+    }
     if (argc == 5 && std::wstring_view(argv[1]) == L"--mapping-worker") {
         const std::wstring filename = argv[2], identity = argv[3], deadline = argv[4];
         LocalFree(argv);

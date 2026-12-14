@@ -3,6 +3,10 @@
 #include "scanner.h"
 #include "scan_progress.h"
 #include "mapping_wire.h"
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+#include "../tests/ipc_mutation.h"
+#include <cstdio>
+#endif
 #include <mutex>
 #include <type_traits>
 #include "folder_diagnostics.h"
@@ -218,7 +222,14 @@ std::wstring FinalPath(HANDLE h) {
 }
 
 bool FileIdentity(HANDLE h, FILE_ID_INFO& info) {
-    return GetFileInformationByHandleEx(h, FileIdInfo, &info, sizeof(info)) != FALSE;
+    if (!GetFileInformationByHandleEx(h, FileIdInfo, &info, sizeof(info))) return false;
+    if (std::none_of(std::begin(info.FileId.Identifier), std::end(info.FileId.Identifier),
+                     [](BYTE b) { return b != 0; })) {
+        info = {};
+        SetLastError(ERROR_INVALID_DATA);
+        return false;
+    }
+    return true;
 }
 
 bool SameIdentity(const FILE_ID_INFO& a, const FILE_ID_INFO& b) {
@@ -312,12 +323,17 @@ bool NoMatchingHandlesObserved(const ScanResult& result) noexcept {
 
 bool ValidWire(const WireResult& w) noexcept {
     if (w.magic != kMagic || w.size != sizeof(WireResult) || w.count > kMaxHits) return false;
-    if ((w.flags & ~15u) || ((w.flags & 8u) && !(w.flags & 1u))) return false;
-    if (w.examinedHandles > w.eligibleHandles || w.cachedNegativeHandles > w.examinedHandles) return false;
+    if ((w.flags & ~15u) || ((w.flags & 10u) && !(w.flags & 1u))) return false;
+    const bool knownId = std::any_of(w.targetFileId.begin(), w.targetFileId.end(),
+        [](uint8_t b) { return b != 0; });
+    if (knownId != ((w.flags & 4u) != 0) || (!knownId && w.targetVolume)) return false;
+    if (w.examinedHandles > w.eligibleHandles || w.cachedNegativeHandles > w.examinedHandles ||
+        (w.examinedHandles < w.eligibleHandles && !(w.flags & 8u)) ||
+        (w.count && (w.win32Error || w.ntstatus))) return false;
     const uint64_t failedInspection = uint64_t{w.duplicateFailures} + w.unknownFileTypes +
         w.unavailablePaths + w.skippedPathQueries;
     if (failedInspection != w.uninspectable ||
-        failedInspection + w.inaccessibleHandleCandidates + w.cachedNegativeHandles > w.examinedHandles ||
+        failedInspection + w.inaccessibleHandleCandidates + w.cachedNegativeHandles + w.count > w.examinedHandles ||
         ((w.uninspectable || w.inaccessibleHandleCandidates) && !(w.flags & 1u)) ||
         (w.skippedPathQueries && (w.flags & 5u) != 5u) ||
         (w.unavailablePaths && (w.flags & 4u)) ||
@@ -341,7 +357,8 @@ bool ValidWire(const WireResult& w) noexcept {
     }
     for (uint32_t i = 0; i < w.count; ++i) {
         const auto& hit = w.hits[i];
-        if (!hit.pid || (hit.match != 1 && hit.match != 2)) return false;
+        if (!hit.pid || (hit.match != 1 && hit.match != 2) ||
+            (!hit.creation && !(w.flags & 1u))) return false;
         if ((hit.match == static_cast<uint32_t>(Match::FileId)) != ((w.flags & 4u) != 0)) return false;
         for (uint32_t j = 0; j < i; ++j) {
             if (w.hits[j].pid == hit.pid && w.hits[j].creation == hit.creation) return false;
@@ -903,19 +920,22 @@ std::wstring EncodeIdentity(const TargetIdentity& id) {
     return encoded;
 }
 bool ParseIdentity(std::wstring_view encoded, TargetIdentity& id) noexcept {
-    if (encoded.size() != 48) return false;
     id = {};
+    if (encoded.size() != 48) return false;
+    TargetIdentity parsed{};
     for (size_t i = 0; i < encoded.size(); ++i) {
         const wchar_t c = encoded[i];
         if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
         const auto digit = static_cast<uint8_t>(c <= L'9' ? c - L'0' : c - L'a' + 10);
-        if (i < 16) id.volume = (id.volume << 4) | digit;
+        if (i < 16) parsed.volume = (parsed.volume << 4) | digit;
         else {
-            auto& byte = id.fileId[(i - 16) / 2];
+            auto& byte = parsed.fileId[(i - 16) / 2];
             byte = static_cast<uint8_t>((byte << 4) | digit);
         }
     }
-    return UsableIdentity(id);
+    if (!UsableIdentity(parsed)) return false;
+    id = parsed;
+    return true;
 }
 bool MissingPath(DWORD error) noexcept {
     return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
@@ -1817,6 +1837,17 @@ bool SafeServiceText(std::wstring_view text) noexcept {
     }
     return true;
 }
+bool SafeMappingName(std::wstring_view name) noexcept {
+    if (name.empty() || name.size() > 255 || name == L"." || name == L".." ||
+        !SafeServiceText(name)) return false;
+    for (const auto c : name) {
+        if (c == L'\\' || c == L'/' || c == L':' || c == L'|' ||
+            c == L'"' || c == L'<' || c == L'>' || c == L'*' || c == L'?' ||
+            (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) ||
+            c == 0x200e || c == 0x200f || c == 0x061c) return false;
+    }
+    return true;
+}
 bool LiveServiceProcess(HANDLE process, uint64_t creation) noexcept {
     return process && process != INVALID_HANDLE_VALUE && creation &&
            CreationTime(process) == creation && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
@@ -1871,8 +1902,11 @@ bool DecodeServiceRequest(std::wstring_view encoded, std::vector<ServiceIdentity
     request = std::move(parsed);
     return true;
 }
-bool ValidServiceWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request) noexcept {
-    if (wire.magic != kServiceMagic || wire.size != sizeof(wire) || request.empty() ||
+namespace {
+bool ValidMetadataWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request,
+                       bool mappingNames) noexcept {
+    if (wire.magic != (mappingNames ? kMappingNamesMagic : kServiceMagic) ||
+        wire.size != sizeof(wire) || request.empty() ||
         request.size() > kMaxHits || wire.count != request.size() || wire.used > kServiceTextCapacity) return false;
     uint32_t consumed = 0;
     for (size_t i = 0; i < request.size(); ++i) {
@@ -1881,11 +1915,56 @@ bool ValidServiceWire(const WireServiceResult& wire, std::span<const ServiceIden
             return false;
         for (size_t j = 0; j < i; ++j) if (wire.entries[j].pid == entry.pid) return false;
         if (entry.length == kServiceUnavailable) continue;
-        if (entry.length > wire.used - consumed ||
-            !SafeServiceText(std::wstring_view(wire.text + consumed, entry.length))) return false;
+        if (entry.length > wire.used - consumed) return false;
+        const std::wstring_view value(wire.text + consumed, entry.length);
+        if (mappingNames ? !SafeMappingName(value) : !SafeServiceText(value)) return false;
         consumed += entry.length;
     }
     return consumed == wire.used;
+}
+}
+bool ValidServiceWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request) noexcept {
+    return ValidMetadataWire(wire, request, false);
+}
+bool ValidMappingNamesWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request) noexcept {
+    return ValidMetadataWire(wire, request, true);
+}
+
+int RunMappingNamesWorker(std::wstring_view encoded) {
+    try {
+        if (RequireOrdinaryToken() != ERROR_SUCCESS) return 2;
+        std::vector<ServiceIdentity> request;
+        if (!DecodeServiceRequest(encoded, request)) return 2;
+        WireServiceResult wire{};
+        wire.magic = kMappingNamesMagic;
+        wire.size = sizeof(wire);
+        wire.count = static_cast<uint32_t>(request.size());
+        std::wstring path(32768, L'\0');
+        for (size_t i = 0; i < request.size(); ++i) {
+            const auto& id = request[i];
+            auto& entry = wire.entries[i];
+            entry.pid = id.pid;
+            entry.creation = id.creation;
+            const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, id.pid));
+            if (!LiveServiceProcess(process.get(), id.creation) || GetProcessId(process.get()) != id.pid)
+                continue;
+            DWORD length = static_cast<DWORD>(path.size());
+            if (!QueryFullProcessImageNameW(process.get(), 0, path.data(), &length) ||
+                !length || length >= path.size() || !LiveServiceProcess(process.get(), id.creation))
+                continue;
+            const std::wstring_view full(path.data(), length);
+            const auto slash = full.find_last_of(L"\\/");
+            const auto name = slash == std::wstring_view::npos ? full : full.substr(slash + 1);
+            if (!SafeMappingName(name) || name.size() > kServiceTextCapacity - wire.used) continue;
+            std::memcpy(wire.text + wire.used, name.data(), name.size() * sizeof(wchar_t));
+            entry.length = static_cast<uint32_t>(name.size());
+            wire.used += entry.length;
+        }
+        if (!ValidMappingNamesWire(wire, request)) return 5;
+        const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!output || output == INVALID_HANDLE_VALUE) return 3;
+        return WriteAll(output, &wire, sizeof(wire)) ? 0 : 4;
+    } catch (...) { return 5; }
 }
 
 int RunServiceWorker(std::wstring_view encoded) {
@@ -2967,6 +3046,43 @@ ScanResult RunIsolatedScan(const std::wstring& filename, const volatile LONG* ca
     return result;
 }
 
+namespace {
+void PopulateMappingNames(ScanResult& result, ULONGLONG deadline, const volatile LONG* cancel) {
+    if (result.mapping.error || !result.mapping.count || result.mapping.flags & (MappingCanceled | MappingTimedOut))
+        return;
+    const auto now = GetTickCount64();
+    if (deadline <= now || deadline - now < 300 ||
+        (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0))) return;
+    std::vector<ServiceIdentity> request;
+    request.reserve(result.mapping.count);
+    for (uint32_t i = 0; i < result.mapping.count; ++i) {
+        const auto& row = result.mapping.hits[i];
+        request.push_back({row.pid, row.creation});
+    }
+    const auto encoded = EncodeServiceRequest(request);
+    if (encoded.empty()) return;
+    const auto beforeLaunch = GetTickCount64();
+    if (deadline <= beforeLaunch || deadline - beforeLaunch < 300) return;
+    const auto budget = static_cast<DWORD>((std::min)(1000ULL, deadline - beforeLaunch));
+    WireServiceResult wire{};
+    const auto transport = RunWorkerTransport(L" --mapping-names-worker " + QuoteArgument(encoded),
+        cancel, wire, budget);
+    if (transport.canceled || transport.timeout || transport.win32Error ||
+        GetTickCount64() >= deadline || !ValidMappingNamesWire(wire, request)) return;
+    std::vector<std::wstring> names(request.size());
+    uint32_t offset = 0;
+    for (size_t i = 0; i < request.size(); ++i) {
+        const auto length = wire.entries[i].length;
+        if (length == kServiceUnavailable) continue;
+        names[i].assign(wire.text + offset, length);
+        offset += length;
+    }
+    if (GetTickCount64() < deadline &&
+        !(cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)))
+        result.mappingNames = std::move(names);
+}
+}
+
 ScanResult RunExtendedDiagnosticScan(const std::wstring& filename, const volatile LONG* cancel) {
     const auto started = GetTickCount64();
     auto result = RunIsolatedScan(filename, cancel);
@@ -2998,6 +3114,56 @@ ScanResult RunExtendedDiagnosticScan(const std::wstring& filename, const volatil
     } catch (...) {
         result.mapping = MappingFailure(ERROR_GEN_FAILURE);
     }
+    try { PopulateMappingNames(result, now + budget, cancel); }
+    catch (...) {} // optional metadata never discards mapped-path evidence
+    result.mappingElapsedMs = static_cast<uint32_t>((std::min)(
+        GetTickCount64() - now, ULONGLONG{UINT32_MAX}));
     return result;
 }
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+int PrivateIpcMutationTests() {
+    const D3Selection expected{{42, 123}, {1, {1}}, 1};
+    WireD3Review review = D3Reply(D3ReviewStatus::HolderObserved, ERROR_SUCCESS, &expected);
+    review.observedAt = 1;
+    review.scope.flags = 1;
+    review.scope.candidates = review.scope.matches = 1;
+    bool ok = ValidD3Review(review, expected, false) &&
+        qa::Mutations(review, [&](const WireD3Review& w) {
+            if (!ValidD3Review(w, expected, false)) return true;
+            if (w.error) return w.file == TargetIdentity{} && !w.pid && !w.creation && !w.observedAt;
+            return w.file == expected.file && w.pid == expected.process.pid &&
+                w.creation == expected.process.creation && w.observedAt &&
+                ValidScopedHolderObservation(w.scope,
+                    w.status == static_cast<uint32_t>(D3ReviewStatus::HolderObserved));
+        }, 0x4c445235u);
+    auto force = D3Reply(D3ReviewStatus::ForceReady, ERROR_SUCCESS, &expected);
+    force.observedAt = 1;
+    ok = ok && ValidD3Review(force, expected, true) &&
+        qa::Mutations(force, [&](const WireD3Review& w) {
+            if (!ValidD3Review(w, expected, true)) return true;
+            if (w.error) return w.file == TargetIdentity{} && !w.pid && !w.creation && !w.observedAt;
+            return w.file == expected.file && w.pid == expected.process.pid &&
+                w.creation == expected.process.creation && w.scope == ScopedHolderObservation{};
+        }, 0x464f5243u);
+    qa::Random rng{0x4c504944u};
+    const auto encoded = EncodeIdentity(expected.file);
+    for (size_t i = 0; i < 2048; ++i) {
+        auto value = encoded;
+        qa::Mutate(std::as_writable_bytes(std::span{value.data(), value.size()}), rng, i);
+        if (i % 3 == 0) value.resize(rng.index(value.size() + 1));
+        TargetIdentity id = expected.file;
+        if (ParseIdentity(value, id)) {
+            if (!UsableIdentity(id) || EncodeIdentity(id) != value) ok = false;
+        } else if (id != TargetIdentity{}) ok = false;
+        auto number = std::wstring(L"18446744073709551615");
+        qa::Mutate(std::as_writable_bytes(std::span{number.data(), number.size()}), rng, i);
+        if (i % 3 == 0) number.resize(rng.index(number.size() + 1));
+        uint64_t parsed = 0;
+        if (MappingDecimal(number, parsed) && (!parsed || std::to_wstring(parsed) != number)) ok = false;
+    }
+    std::printf("%s: deterministic IPC mutations D3 review/force and identity/decimal requests\n",
+        ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+#endif
 } // namespace lockpeek

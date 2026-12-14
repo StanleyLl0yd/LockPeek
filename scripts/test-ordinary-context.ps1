@@ -75,6 +75,26 @@ try {
     Write-Host 'Ordinary owned-target D3 backend and native UI PASS (hosted Windows Server; clean Win10/11 client matrix not tested)'
     $process.Dispose()
     $process = $null
+    $mappingResourceOut = Join-Path $root 'mapping-resource.txt'
+    $mappingResourceErr = Join-Path $root 'mapping-resource-errors.txt'
+    $process = Start-Process -FilePath $exe -ArgumentList '--mapping-resource-smoke' -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $mappingResourceOut -RedirectStandardError $mappingResourceErr -PassThru
+    if (!$process.WaitForExit(140000)) {
+        $process.Kill()
+        [void]$process.WaitForExit(5000)
+        throw 'Ordinary mapped-view resource smoke exceeded deadline'
+    }
+    $mappingResourceResults = @(Get-Content -LiteralPath $mappingResourceOut)
+    $mappingResourceResults | Write-Host
+    $mappingResourceErrors = @(Get-Content -LiteralPath $mappingResourceErr)
+    $mappingResourceErrors | Write-Host
+    @($mappingResourceResults; $mappingResourceErrors) | Set-Content -LiteralPath ($Report + '.mapping-resource.txt') -Encoding utf8
+    if ($process.ExitCode -ne 0 -or $mappingResourceResults -notcontains 'MAPPING RESOURCE FAILURES: 0' -or
+        @($mappingResourceResults | Where-Object { $_ -match '^MAPPING RESOURCE sample=\d+ ' }).Count -ne 16 -or
+        @($mappingResourceResults | Where-Object { $_ -match '^MAPPING RESOURCE summary iterations=16 ' }).Count -ne 1) {
+        throw 'Ordinary mapping resource smoke failed or missing complete evidence'
+    }
+    $process.Dispose()
+    $process = $null
     $d4Out = Join-Path $root 'd4-owned.txt'
     $d4Err = Join-Path $root 'd4-owned-errors.txt'
     $process = Start-Process -FilePath $exe -ArgumentList '--m4d-owned-baseline' -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $d4Out -RedirectStandardError $d4Err -PassThru
@@ -128,7 +148,7 @@ try {
         }
         $mappingRow = ConvertFrom-Json -InputObject $mappingLines[0]
         $mapping = $mappingRow.mapping_observation
-        $mappedOwner = @($mapping.observations | Where-Object { $_.pid -eq $process.Id -and $_.creation -and $_.data_regions -gt 0 -and $_.image_regions -eq 0 })
+        $mappedOwner = @($mapping.observations | Where-Object { $_.pid -eq $process.Id -and $_.creation -and $_.data_regions -gt 0 -and $_.image_regions -eq 0 -and $_.process_basename -ceq 'LockPeekTests.exe' })
         if ($mappingRow.schema -ne 1 -or $mappingRow.path -cne $first -or
             !$mappingRow.target_identity_known -or $mappingRow.lock_release_guaranteed -ne $false -or
             !$mapping -or $mapping.match -cne 'exact_native_path_heuristic' -or
