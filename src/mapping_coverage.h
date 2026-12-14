@@ -20,6 +20,7 @@ struct MappingProcessHit {
 struct MappingSweep {
     uint32_t requested = 0, visited = 0, excluded = 0, unavailable = 0, unstable = 0;
     uint32_t inspected = 0, incompleteProcesses = 0, regions = 0, candidates = 0, uncertain = 0;
+    uint32_t nameQueries = 0, reusedNames = 0;
     uint32_t matchedProcesses = 0, count = 0, flags = 0;
     DWORD error = ERROR_SUCCESS;
     std::array<MappingProcessHit, kMappingHitLimit> hits{};
@@ -32,7 +33,8 @@ constexpr bool ValidMappingSweep(const MappingSweep& s) noexcept {
     if (s.flags & ~31u || s.requested > kMappingProcessLimit || s.visited > s.requested ||
         uint64_t{s.excluded} + s.unavailable + s.unstable + s.inspected != s.visited ||
         s.incompleteProcesses > s.inspected || s.regions > kMappingRegionLimit ||
-        s.candidates > s.regions || s.uncertain > s.candidates ||
+        s.candidates > s.regions || s.uncertain > s.nameQueries ||
+        uint64_t{s.nameQueries} + s.reusedNames != s.candidates ||
         s.matchedProcesses > s.inspected ||
         s.count != (s.matchedProcesses < kMappingHitLimit ? s.matchedProcesses : kMappingHitLimit) ||
         ((s.flags & MappingTruncated) != 0) != (s.matchedProcesses > kMappingHitLimit) ||

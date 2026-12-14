@@ -84,6 +84,8 @@ MappingSweep ObserveMappingProcessList(const NativeMappingPaths& target,
         result.regions += observation.regions;
         result.candidates += observation.candidates;
         result.uncertain += observation.uncertain;
+        result.nameQueries += observation.nameQueries;
+        result.reusedNames += observation.reusedNames;
         if (Creation(process.get(), pid) != creation) {
             ++result.unstable;
             if (observation.canceled) result.flags |= MappingCanceled;

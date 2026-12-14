@@ -46,6 +46,7 @@ MappedPathObservation ObserveMappedPath(HANDLE process, const NativeMappingPaths
     const auto upper = reinterpret_cast<uintptr_t>(system.lpMaximumApplicationAddress);
     const auto started = GetTickCount64();
     std::wstring name(32768, L'\0');
+    MappingNameCache cache;
     const auto stopped = [&]() {
         if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
             result.canceled = true; return true;
@@ -73,19 +74,33 @@ MappedPathObservation ObserveMappedPath(HANDLE process, const NativeMappingPaths
             result.error = ERROR_INVALID_DATA;
             break;
         }
+        const auto end = base + region.RegionSize;
         if (region.State == MEM_COMMIT && (region.Type == MEM_IMAGE || region.Type == MEM_MAPPED)) {
             if (stopped()) break;
             ++result.candidates;
-            const DWORD length = K32GetMappedFileNameW(process, region.BaseAddress, name.data(),
-                static_cast<DWORD>(name.size()));
-            if (!length || length >= name.size() || !ValidNativePath(std::wstring_view(name.data(), length)))
-                ++result.uncertain;
-            else if (target.matches(std::wstring_view(name.data(), length))) {
+            const auto allocation = reinterpret_cast<uintptr_t>(region.AllocationBase);
+            bool matched = false;
+            if (base == cursor && cache.reuse(allocation, base, end, region.Type, matched)) {
+                ++result.reusedNames;
+            } else {
+                cache.reset();
+                ++result.nameQueries;
+                const DWORD length = K32GetMappedFileNameW(process, region.BaseAddress, name.data(),
+                    static_cast<DWORD>(name.size()));
+                if (!length || length >= name.size() || !ValidNativePath(std::wstring_view(name.data(), length))) {
+                    ++result.uncertain;
+                    cursor = end;
+                    continue;
+                }
+                matched = target.matches(std::wstring_view(name.data(), length));
+                cache.remember(allocation, base, end, region.Type, matched);
+            }
+            if (matched) {
                 if (region.Type == MEM_IMAGE) ++result.imageMatches;
                 else ++result.dataMatches;
             }
-        }
-        cursor = base + region.RegionSize;
+        } else cache.reset();
+        cursor = end;
     }
     stopped();
     return result;

@@ -216,6 +216,12 @@ void OwnedMappedPathTests() {
         if (image.good()) imagePath = NativeMappingTargetPath(image.get());
     }
     const auto image = ObserveMappedPath(process.get(), imagePath, 65536, 5000);
+    Check(data.nameQueries + data.reusedNames == data.candidates &&
+          image.nameQueries + image.reusedNames == image.candidates &&
+          data.uncertain <= data.nameQueries && image.uncertain <= image.nameQueries,
+          "actual mapping observations account for name queries and reused results");
+    std::printf("MAPPING NAME COST data queries=%u reused=%u image queries=%u reused=%u\n",
+        data.nameQueries, data.reusedNames, image.nameQueries, image.reusedNames);
     Check(image.imageMatches > 0 && !image.error && !image.canceled,
           "actual running owned executable image detected by native mapped path");
     volatile LONG canceled = 1;

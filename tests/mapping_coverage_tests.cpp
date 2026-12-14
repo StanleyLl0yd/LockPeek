@@ -14,6 +14,7 @@ int MappingCoverageContractTests() {
     valid.requested = valid.visited = 4;
     valid.excluded = valid.unavailable = valid.unstable = valid.inspected = 1;
     valid.regions = 10; valid.candidates = 5; valid.uncertain = 1;
+    valid.nameQueries = 3; valid.reusedNames = 2;
     valid.incompleteProcesses = 1;
     valid.matchedProcesses = valid.count = 1;
     valid.hits[0] = {123, 42, 1, 2};
@@ -27,6 +28,31 @@ int MappingCoverageContractTests() {
     check(!ValidMappingSweep(bad), "mapping coverage rejects overflowing region counts");
     bad = valid; bad.hits[1] = {124, 43, 0, 1};
     check(!ValidMappingSweep(bad), "mapping coverage rejects undeclared holder rows");
+    bad = valid; bad.nameQueries = 0xffffffffu;
+    check(!ValidMappingSweep(bad), "mapping coverage rejects overflowing name-query counts");
+    bad = valid; bad.uncertain = 4;
+    check(!ValidMappingSweep(bad), "mapping coverage never treats cached results as query failures");
+    MappingNameCache cache;
+    bool matched = false;
+    cache.remember(0x1000, 0x1000, 0x2000, MEM_IMAGE, true);
+    check(cache.reuse(0x1000, 0x2000, 0x3000, MEM_IMAGE, matched) && matched,
+          "mapping name cache reuses a contiguous same-allocation image match");
+    check(cache.reuse(0x1000, 0x3000, 0x4000, MEM_IMAGE, matched) && matched,
+          "mapping name cache advances within the same contiguous allocation");
+    check(!cache.reuse(0x1000, 0x4000, 0x5000, MEM_MAPPED, matched),
+          "mapping name cache refuses changed type");
+    cache.remember(0x1000, 0x1000, 0x2000, MEM_MAPPED, false);
+    check(cache.reuse(0x1000, 0x2000, 0x3000, MEM_MAPPED, matched) && !matched,
+          "mapping name cache reuses only a known nonmatching path");
+    check(!cache.reuse(0x1000, 0x4000, 0x5000, MEM_MAPPED, matched),
+          "mapping name cache refuses noncontiguous regions");
+    cache.remember(0x1000, 0x1000, 0x2000, MEM_IMAGE, true);
+    check(!cache.reuse(0x2000, 0x2000, 0x3000, MEM_IMAGE, matched),
+          "mapping name cache refuses different allocation");
+    cache.remember(0x1000, 0x1000, 0x2000, MEM_IMAGE, true);
+    cache.reset();
+    check(!cache.reuse(0x1000, 0x2000, 0x3000, MEM_IMAGE, matched),
+          "mapping name cache never reuses after an unknown or noncandidate region");
     bad = valid; bad.flags = 32;
     check(!ValidMappingSweep(bad), "mapping coverage rejects unknown flags");
     bad = valid; ++bad.requested;
@@ -38,7 +64,7 @@ int MappingCoverageContractTests() {
     check(!ValidMappingSweep(bad), "mapping coverage rejects inconsistent truncation");
     MappingSweep duplicates{};
     duplicates.requested = duplicates.visited = duplicates.inspected = 2;
-    duplicates.regions = duplicates.candidates = 2;
+    duplicates.regions = duplicates.candidates = duplicates.nameQueries = 2;
     duplicates.matchedProcesses = duplicates.count = 2;
     duplicates.hits[0] = {123, 42, 1, 0};
     duplicates.hits[1] = {124, 42, 0, 1};
