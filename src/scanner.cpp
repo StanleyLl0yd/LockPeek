@@ -469,6 +469,33 @@ std::wstring QuoteArgument(const std::wstring& in) {
     return out;
 }
 
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+static void MaybeProgressFault(DWORD process) {
+    wchar_t fault[32]{};
+    const DWORD length = GetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", fault,
+        static_cast<DWORD>(std::size(fault)));
+    if (length && length < std::size(fault)) {
+        const std::wstring_view mode(fault);
+        wchar_t expected[32]{};
+        const DWORD n = GetEnvironmentVariableW(L"LOCKPEEK_TEST_PROGRESS_PID", expected,
+            static_cast<DWORD>(std::size(expected)));
+        if (n && n < std::size(expected) && std::to_wstring(process) == expected) {
+            if (mode == L"progress-exit") ExitProcess(7);
+            if (mode == L"progress-hang") {
+                wchar_t eventName[256]{};
+                const DWORD eventLength = GetEnvironmentVariableW(L"LOCKPEEK_TEST_PROGRESS_READY",
+                    eventName, static_cast<DWORD>(std::size(eventName)));
+                if (eventLength && eventLength < std::size(eventName)) {
+                    const Handle event(OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName));
+                    if (event.valid()) SetEvent(event.get());
+                }
+                Sleep(60000);
+            }
+        }
+    }
+}
+#endif
+
 ScanResult ScanHandles(const std::wstring& file, HANDLE progressPipe) {
     ScanResult result{};
     std::mutex progressMutex;
@@ -487,28 +514,7 @@ ScanResult ScanHandles(const std::wstring& file, HANDLE progressPipe) {
         if (!WriteAll(progressPipe, &frame, sizeof(frame))) { progressFailed = true; return; }
         emitted[emittedCount++] = process;
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
-        wchar_t fault[32]{};
-        const DWORD length = GetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", fault,
-            static_cast<DWORD>(std::size(fault)));
-        if (length && length < std::size(fault)) {
-            const std::wstring_view mode(fault);
-            wchar_t expected[32]{};
-            const DWORD n = GetEnvironmentVariableW(L"LOCKPEEK_TEST_PROGRESS_PID", expected,
-                static_cast<DWORD>(std::size(expected)));
-            if (n && n < std::size(expected) && std::to_wstring(process) == expected) {
-                if (mode == L"progress-exit") ExitProcess(7);
-                if (mode == L"progress-hang") {
-                    wchar_t eventName[256]{};
-                    const DWORD eventLength = GetEnvironmentVariableW(L"LOCKPEEK_TEST_PROGRESS_READY",
-                        eventName, static_cast<DWORD>(std::size(eventName)));
-                    if (eventLength && eventLength < std::size(eventName)) {
-                        const Handle event(OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName));
-                        if (event.valid()) SetEvent(event.get());
-                    }
-                    Sleep(60000);
-                }
-            }
-        }
+        MaybeProgressFault(process);
 #endif
     };
     ScopedDebugPrivilege privilege;
@@ -2093,9 +2099,10 @@ void PopulateProcessNames(ScanResult& result, const volatile LONG* cancel) {
 }
 
 namespace {
-bool DrainScanProgress(HANDLE pipe, ScanProgressReader& reader) noexcept {
+template<class Progress>
+bool DrainScanProgress(HANDLE pipe, Progress& reader) noexcept {
     std::array<std::byte, 1024> buffer{};
-    constexpr size_t limit = sizeof(WireResult) + kMaxHits * sizeof(WireScanProgress) + 1;
+    constexpr size_t limit = Progress::kMaxStreamBytes;
     size_t drained = 0;
     for (;;) {
         DWORD available = 0;
@@ -2114,9 +2121,9 @@ bool DrainScanProgress(HANDLE pipe, ScanProgressReader& reader) noexcept {
         if (!reader.append({buffer.data(), received})) return false;
     }
 }
-template<class Wire>
+template<class Wire, class Progress = ScanProgressReader>
 ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG* cancel, Wire& wire,
-                              DWORD deadlineMs, ScanProgressReader* progress = nullptr) {
+                              DWORD deadlineMs, Progress* progress = nullptr) {
     ScanResult result{};
     if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
         result.canceled = true;
@@ -2227,7 +2234,7 @@ ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG
         result.canceled = true; result.partial = true; return result;
     }
     if (progress) {
-        if constexpr (std::is_same_v<Wire, WireResult>) {
+        if constexpr (std::is_same_v<Wire, std::remove_cvref_t<decltype(*progress->terminal())>>) {
             if (const auto* terminal = progress->terminal()) wire = *terminal;
             else { progress->invalidate(); result.win32Error = ERROR_INVALID_DATA; result.partial = true; }
         } else {
@@ -2665,7 +2672,7 @@ FolderResult RunIsolatedFolder(const std::wstring& folder, const volatile LONG* 
 namespace {
 constexpr size_t kGroupEvidenceLimit = 32768;
 
-WireGroup ScanDiagnosticGroup(std::span<const std::wstring> paths) {
+WireGroup ScanDiagnosticGroup(std::span<const std::wstring> paths, HANDLE progressPipe) {
     WireGroup wire{};
     wire.size = sizeof(wire);
     wire.count = static_cast<uint32_t>(paths.size());
@@ -2700,7 +2707,34 @@ WireGroup ScanDiagnosticGroup(std::span<const std::wstring> paths) {
         wire.rows[i].identity = identity;
         ++admitted;
     }
+    WireGroupAdmission admission{};
+    admission.size = sizeof(admission);
+    admission.count = wire.count;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        if (!(wire.rows[i].flags & 4u)) continue;
+        admission.mask |= 1u << i;
+        admission.identities[i] = wire.rows[i].identity;
+    }
+    if (!WriteAll(progressPipe, &admission, sizeof(admission))) throw std::exception{};
     if (!admitted) return finish();
+    std::array<std::array<uint32_t, kMaxHits>, kScanGroupSize> emitted{};
+    std::array<size_t, kScanGroupSize> emittedCounts{};
+    const auto publish = [&](uint32_t mask, uint32_t pid, uint64_t creation) {
+        if (!pid || !creation) return;
+        const auto row = static_cast<size_t>(std::countr_zero(mask));
+        auto& count = emittedCounts[row];
+        if (count == kMaxHits) return;
+        for (size_t i = 0; i < count; ++i) if (emitted[row][i] == pid) return;
+        WireGroupProgress frame{};
+        frame.size = sizeof(frame);
+        frame.mask = mask;
+        frame.hit = {pid, static_cast<uint32_t>(Match::FileId), creation};
+        if (!WriteAll(progressPipe, &frame, sizeof(frame))) throw std::exception{};
+        emitted[row][count++] = pid;
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+        MaybeProgressFault(pid);
+#endif
+    };
 
     const Handle exemplar(CreateFileW(ModuleName().c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
@@ -2792,6 +2826,7 @@ WireGroup ScanDiagnosticGroup(std::span<const std::wstring> paths) {
             if (h.object) negativeObjects.insert(h.object);
             continue;
         }
+        publish(mask, static_cast<uint32_t>(h.pid), it->second.creation);
         // A standard-user snapshot may redact kernel object pointers.
         // Preserve the actual File ID observation, explicitly partial;
         // the confirmation phase rechecks the redacted slot and file ID.
@@ -2928,8 +2963,9 @@ int RunDiagnosticGroupWorker(std::span<const std::wstring> paths) {
         return 2;
     if (RequireOrdinaryToken() != ERROR_SUCCESS) return 3;
     try {
-        const auto wire = ScanDiagnosticGroup(paths);
-        return WriteAll(GetStdHandle(STD_OUTPUT_HANDLE), &wire, sizeof(wire)) ? 0 : 4;
+        const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+        const auto wire = ScanDiagnosticGroup(paths, output);
+        return WriteAll(output, &wire, sizeof(wire)) ? 0 : 4;
     } catch (...) { return 5; }
 }
 
@@ -2948,10 +2984,25 @@ std::vector<ScanResult> RunIsolatedDiagnosticGroup(std::span<const std::wstring>
     }
     std::wstring command = L" --group-worker";
     for (const auto& path : paths) command += L" " + QuoteArgument(path);
-    WireGroup wire{};
-    const auto transport = RunWorkerTransport(command, cancel, wire, kScanDeadlineMs);
+    auto wireStorage = std::make_unique<WireGroup>();
+    auto progressStorage = std::make_unique<GroupProgressReader>(paths.size());
+    auto& wire = *wireStorage;
+    auto& progress = *progressStorage;
+    const auto retain = [&](size_t row, ScanResult& result) {
+        const auto observations = progress.provisional(row);
+        const auto* identity = progress.identity(row);
+        if (!identity || observations.empty()) return;
+        result.provisionalIdentity = *identity;
+        for (const auto& hit : observations)
+            result.provisional.push_back({hit.pid, hit.creation, Match::FileId});
+        result.partial = true;
+    };
+    const auto transport = RunWorkerTransport(command, cancel, wire, kScanDeadlineMs, &progress);
     if (transport.canceled || transport.timeout || transport.win32Error) {
-        for (auto& result : results) result = transport;
+        for (size_t i = 0; i < results.size(); ++i) {
+            results[i] = transport;
+            if (transport.win32Error != ERROR_INVALID_DATA) retain(i, results[i]);
+        }
         return results;
     }
     if (!ValidGroupWire(wire, paths.size())) {
@@ -2985,6 +3036,7 @@ std::vector<ScanResult> RunIsolatedDiagnosticGroup(std::span<const std::wstring>
         result.workersUsed = wire.snapshots ? 1u : 0u;
         result.groupTargetCount = admitted;
         result.groupSnapshotCount = wire.snapshots;
+        if (result.timeout || result.win32Error || result.ntstatus) retain(i, result);
         for (uint32_t j = 0; j < row.count; ++j) {
             const auto& hit = row.hits[j];
             result.hits.push_back({hit.pid, hit.creation, Match::FileId, {}});

@@ -37,6 +37,9 @@ inline std::wstring ProvisionalReport(const ScanResult& r, bool english) {
     std::wstring report = text(L"Unconfirmed initial observations (historical; not action targets): ",
                                L"Неподтверждённые первоначальные наблюдения (исторические; без действий): ");
     report += std::to_wstring(r.provisional.size()) + L"\r\n";
+    if (r.provisionalIdentity)
+        report += text(L"Bound to the initial file identity, not the current path.\r\n",
+                       L"Связаны с исходным идентификатором файла, а не с текущим путём.\r\n");
     for (const auto& hit : r.provisional) {
         report += L"  PID " + std::to_wstring(hit.pid) +
                   text(L" | creation ", L" | время создания ") + std::to_wstring(hit.creation) +

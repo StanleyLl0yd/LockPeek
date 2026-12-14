@@ -981,6 +981,16 @@ void FolderWireTests() {
     ReconcileFolderObservation(observed, valid, 0);
     Check(observed.hits.empty() && !observed.targetIdentityAvailable && observed.timeout && observed.partial,
           "folder identity reconciliation removes mismatched evidence even on timeout");
+    observed.provisional.push_back({42, 1, Match::FileId});
+    observed.provisionalIdentity = TargetIdentity{valid.volume, valid.entries[0].fileId};
+    ReconcileFolderObservation(observed, valid, 0);
+    Check(observed.provisional.size() == 1 && !observed.targetIdentityAvailable &&
+          observed.hits.empty() && observed.timeout && observed.partial,
+          "folder keeps only historical evidence bound to its enumerated identity");
+    observed.provisionalIdentity->fileId[0] = 8;
+    ReconcileFolderObservation(observed, valid, 0);
+    Check(observed.provisional.empty() && !observed.provisionalIdentity,
+          "folder removes historical evidence for a different file identity");
 }
 
 void BatchSelectionTests() {
@@ -4460,6 +4470,68 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
             !group[1].hits.empty()) return 29;
         std::fputs("GROUP_MIXED_FALLBACK=PASS\n", stderr);
         std::fflush(stderr);
+
+        // Fault only after the actual retained second holder is observed.
+        {
+            const std::vector<std::wstring> progressPaths{argv[4], argv[3], argv[4]};
+            const TargetIdentity expected{group[2].targetVolume, group[2].targetFileId};
+            const TargetIdentity unrelated{group[0].targetVolume, group[0].targetFileId};
+            const auto eventName = eventPrefix + L"-progress";
+            const Handle progressEvent(CreateEventW(nullptr, TRUE, FALSE, eventName.c_str()));
+            if (!progressEvent.good() || GetLastError() == ERROR_ALREADY_EXISTS) return 30;
+            struct ClearGroupFault {
+                ~ClearGroupFault() {
+                    SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);
+                    SetEnvironmentVariableW(L"LOCKPEEK_TEST_PROGRESS_PID", nullptr);
+                    SetEnvironmentVariableW(L"LOCKPEEK_TEST_PROGRESS_READY", nullptr);
+                }
+            } clearGroupFault{};
+            const auto retains = [&](const std::vector<ScanResult>& rows) {
+                if (rows.size() != 3 || WaitForSingleObject(secondHolder.p, 0) != WAIT_TIMEOUT) return false;
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    const auto& row = rows[i];
+                    const bool observed = std::any_of(row.provisional.begin(), row.provisional.end(),
+                        [&](const ProvisionalHit& hit) {
+                            return hit.pid == secondHolder.pid && hit.creation && hit.match == Match::FileId;
+                        });
+                    if (!row.partial || row.targetIdentityAvailable || !row.hits.empty() ||
+                        NoMatchingHandlesObserved(row) ||
+                        D3SelectionFor(row, 0, 1, GetCurrentProcessId()) ||
+                        D4ReviewSelectionFor(row, 0, 1, GetCurrentProcessId(), true) ||
+                        observed != (i != 1)) return false;
+                    if (i != 1 && (!row.provisionalIdentity || *row.provisionalIdentity != expected)) return false;
+                    if (i == 1 && row.provisionalIdentity && *row.provisionalIdentity != unrelated) return false;
+                }
+                return true;
+            };
+            if (!SetEnvironmentVariableW(L"LOCKPEEK_TEST_PROGRESS_PID", std::to_wstring(secondHolder.pid).c_str()) ||
+                !SetEnvironmentVariableW(L"LOCKPEEK_TEST_PROGRESS_READY", eventName.c_str()) ||
+                !SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", L"progress-exit")) return 30;
+            const auto exited = RunIsolatedDiagnosticGroup(progressPaths, nullptr);
+            if (!retains(exited) || exited[0].win32Error != ERROR_GEN_FAILURE) {
+                std::fputs("GROUP_PROGRESS_EXIT=FAIL\n", stderr); return 30;
+            }
+            if (!SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", L"progress-hang")) return 30;
+            const auto timed = RunIsolatedDiagnosticGroup(progressPaths, nullptr);
+            if (!retains(timed) || !timed[0].timeout || timed[0].canceled ||
+                WaitForSingleObject(progressEvent.get(), 0) != WAIT_OBJECT_0) {
+                std::fputs("GROUP_PROGRESS_WATCHDOG=FAIL\n", stderr); return 30;
+            }
+            if (!ResetEvent(progressEvent.get())) return 30;
+            volatile LONG canceled = 0;
+            bool signaled = false;
+            std::jthread cancelThread([&] {
+                signaled = WaitForSingleObject(progressEvent.get(), 15000) == WAIT_OBJECT_0;
+                InterlockedExchange(&canceled, 1);
+            });
+            const auto stopped = RunIsolatedDiagnosticGroup(progressPaths, &canceled);
+            cancelThread.join();
+            if (!signaled || !retains(stopped) || !stopped[0].canceled) {
+                std::fputs("GROUP_PROGRESS_CANCEL=FAIL\n", stderr); return 30;
+            }
+            std::fputs("GROUP_PROGRESS_INTERRUPTION=PASS\n", stderr);
+            std::fflush(stderr);
+        }
     }
     HANDLE inheritedRaw = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_OUTPUT_HANDLE), GetCurrentProcess(),

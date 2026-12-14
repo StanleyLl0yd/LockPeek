@@ -156,6 +156,13 @@ std::string DiagnosticJsonLine(size_t index, std::wstring_view path,
     out += ",\"canceled\":"; Bool(out, result.canceled);
     const bool interrupted = result.canceled || result.timeout;
     out += ",\"holders_omitted_due_to_interruption\":"; Bool(out, interrupted);
+    out += ",\"provisional_target_identity\":";
+    if (!result.provisional.empty() && result.provisionalIdentity) {
+        out += "{\"volume\":"; NumberString(out, result.provisionalIdentity->volume);
+        out += ",\"file_id\":\"";
+        for (auto b : result.provisionalIdentity->fileId) { out += kHex[b >> 4]; out += kHex[b & 15]; }
+        out += "\"}";
+    } else out += "null";
     out += ",\"provisional_observations\":[";
     bool firstProvisional = true;
     for (const auto& hit : result.provisional) {

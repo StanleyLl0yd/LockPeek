@@ -89,6 +89,71 @@ bool ProgressMutations() {
     return true;
 }
 
+
+bool GroupProgressMutations() {
+    WireGroupAdmission admission{};
+    admission.size = sizeof(admission);
+    admission.count = 3;
+    admission.mask = 5;
+    admission.identities[0].fileId[0] = 9;
+    admission.identities[2] = admission.identities[0];
+    WireGroupProgress first{};
+    first.size = sizeof(first);
+    first.mask = 5;
+    first.hit = {42, static_cast<uint32_t>(Match::FileId), 123};
+    auto terminal = std::make_unique<WireGroup>();
+    terminal->size = sizeof(*terminal);
+    terminal->count = 3;
+    terminal->snapshots = 2;
+    terminal->eligible = terminal->examined = 1;
+    terminal->rows[0].flags = 4;
+    terminal->rows[0].identity = admission.identities[0];
+    terminal->rows[0].count = 1;
+    terminal->rows[0].hits[0] = first.hit;
+    terminal->rows[2] = terminal->rows[0];
+    using Stream = std::array<std::byte, sizeof(admission) + sizeof(first) + sizeof(WireGroup) + 1>;
+    auto seed = std::make_unique<Stream>();
+    std::memcpy(seed->data(), &admission, sizeof(admission));
+    std::memcpy(seed->data() + sizeof(admission), &first, sizeof(first));
+    std::memcpy(seed->data() + sizeof(admission) + sizeof(first), terminal.get(), sizeof(*terminal));
+    qa::Random rng{0x4c475031u};
+    for (size_t i = 0; i < 2048; ++i) {
+        auto bytes = std::make_unique<Stream>(*seed);
+        qa::Mutate(*bytes, rng, i);
+        const size_t length = i % 4 == 0 ? rng.index(bytes->size() + 1) :
+            (i % 4 == 1 ? bytes->size() : bytes->size() - 1);
+        const auto input = std::span<const std::byte>{*bytes}.first(length);
+        auto whole = std::make_unique<GroupProgressReader>(3);
+        auto fragmented = std::make_unique<GroupProgressReader>(3);
+        const bool ok = whole->append(input);
+        bool fragmentsOk = true;
+        size_t pos = 0;
+        while (pos < input.size() && fragmentsOk) {
+            const size_t take = (std::min)(input.size() - pos, 1 + rng.index(257));
+            fragmentsOk = fragmented->append(input.subspan(pos, take));
+            pos += take;
+        }
+        if (ok != fragmentsOk || whole->invalid() != fragmented->invalid() ||
+            whole->incompleteRecord() != fragmented->incompleteRecord() ||
+            bool(whole->terminal()) != bool(fragmented->terminal())) return false;
+        if (whole->terminal() && (!ValidGroupWire(*whole->terminal(), 3) ||
+            std::memcmp(whole->terminal(), fragmented->terminal(), sizeof(WireGroup)))) return false;
+        for (size_t row = 0; row < 3; ++row) {
+            const auto* a = whole->identity(row);
+            const auto* b = fragmented->identity(row);
+            const auto x = whole->provisional(row), y = fragmented->provisional(row);
+            if (bool(a) != bool(b) || (a && *a != *b) || x.size() != y.size() ||
+                x.size() > kMaxHits || (whole->invalid() && (a || !x.empty())) ||
+                (!a && !x.empty())) return false;
+            for (size_t j = 0; j < x.size(); ++j)
+                if (!x[j].pid || !x[j].creation || x[j].match != 1 ||
+                    x[j].pid != y[j].pid || x[j].creation != y[j].creation || x[j].match != y[j].match)
+                    return false;
+        }
+    }
+    return true;
+}
+
 bool MappingMutations() {
     MappingSweep observed{};
     observed.requested = observed.visited = observed.inspected = 1;
@@ -271,6 +336,7 @@ int IpcMutationTests() {
     run(ProgressMutations(), "progress framing");
     run(MappingMutations(), "mapping");
     run(GroupMutations(), "group");
+    run(GroupProgressMutations(), "group progress framing");
     run(FolderMutations(), "folder");
     run(ServiceMutations(), "SCM reply/request");
     run(MappingNameMutations(), "mapping process basename reply");

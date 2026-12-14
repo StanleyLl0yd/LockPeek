@@ -40,6 +40,11 @@ struct InaccessibleProcess {
     uint64_t creation = 0; // zero means name attribution is unsafe
     std::wstring image; // basename, enriched by parent only after PID identity check
 };
+struct TargetIdentity {
+    uint64_t volume = 0;
+    std::array<uint8_t, 16> fileId{};
+    bool operator==(const TargetIdentity&) const = default;
+};
 struct ProvisionalHit {
     DWORD pid = 0;
     uint64_t creation = 0;
@@ -76,6 +81,7 @@ struct ScanResult {
     std::vector<Hit> hits;
     uint32_t groupTargetCount = 0, groupSnapshotCount = 0;
     std::vector<ProvisionalHit> provisional; // historical observations, never action candidates
+    std::optional<TargetIdentity> provisionalIdentity; // pinned group identity, not current path authority
     bool mappingRequested = false;
     MappingSweep mapping{}; // separate exact-path evidence; never a holder/action row
     std::vector<std::wstring> mappingNames; // optional basenames in mapping row order
@@ -138,11 +144,6 @@ enum class DeleteProbeStatus : uint32_t {
 struct DeleteProbeResult {
     DeleteProbeStatus status = DeleteProbeStatus::NotRequested;
     DWORD error = ERROR_SUCCESS;
-};
-struct TargetIdentity {
-    uint64_t volume = 0;
-    std::array<uint8_t, 16> fileId{};
-    bool operator==(const TargetIdentity&) const = default;
 };
 constexpr uint32_t kDeleteProbeMagic = 0x3150444C; // LDP1
 struct WireDeleteProbe {
