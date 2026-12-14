@@ -536,6 +536,9 @@ class App {
                 swprintf_s(number, L" (NTSTATUS 0x%08X)", result_.ntstatus);
                 summary += number;
             }
+        } else if (result_.hits.empty() && result_.mappingRequested && result_.mapping.count) {
+            summary = Text(L"Mapped-file path observations: ", L"Совпадений путей отображённых файлов: ") +
+                std::to_wstring(result_.mapping.count);
         } else if (result_.hits.empty() &&
                    DiagnosticIncomplete(result_)) {
             summary = Text(L"Scan incomplete: no confirmed matches",
@@ -554,6 +557,13 @@ class App {
                 std::to_wstring(result_.provisional.size()) +
                 Text(L". See copied report; no action targets.", L". См. копируемый отчёт; без действий.");
         }
+        if (result_.mappingRequested) {
+            details += Text(L" Mapped-file path observations: ", L" Совпадений путей отображённых файлов: ") +
+                std::to_wstring(result_.mapping.count) +
+                Text(L". See copied report; no action targets.", L". См. копируемый отчёт; без действий.");
+            if (MappingCoverageIncomplete(result_.mapping))
+                details += Text(L" Mapping coverage incomplete.", L" Охват отображений неполный.");
+        } else details += Text(L" Mapped files not checked.", L" Отображённые файлы не проверялись.");
         if (result_.inaccessible) {
             details += Text(L" Inaccessible processes: ", L" Нет доступа к процессам: ") +
                        std::to_wstring(result_.inaccessible);
@@ -702,6 +712,10 @@ class App {
             (!result_.targetIdentityAvailable || waitIdentity_.volume != result_.targetVolume ||
              waitIdentity_.fileId != result_.targetFileId))
             result_.provisional.clear();
+        if (waiting_) {
+            result_.mappingRequested = false;
+            result_.mapping = {};
+        }
         RefreshList();
         const auto observation = EvaluateWaitObservation(waiting_, hadMatches_, waitIdentity_, result_);
         if (observation == WaitObservation::Replaced) {
@@ -764,14 +778,14 @@ class App {
         const DWORD timerError = ArmTimer(kCompletionTimer, 200);
         if (timerError) { FailScanStart(timerError); return; }
         try {
-            thread_ = std::thread([this, destination, path = selected_, currentGeneration]() {
+            thread_ = std::thread([this, destination, path = selected_, currentGeneration, extended = !waiting_]() {
                 uint32_t error = 0;
                 try {
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
                     auto scan = regressionCheck_ && !regressionD3Owned_ ?
-                        RegressionScan(path) : RunIsolatedScan(path, &stop_);
+                        RegressionScan(path) : (extended ? RunExtendedDiagnosticScan(path, &stop_) : RunIsolatedScan(path, &stop_));
 #else
-                    auto scan = RunIsolatedScan(path, &stop_);
+                    auto scan = extended ? RunExtendedDiagnosticScan(path, &stop_) : RunIsolatedScan(path, &stop_);
 #endif
                     std::lock_guard<std::mutex> lock(resultMutex_);
                     pendingResult_.Publish(currentGeneration, std::move(scan));
@@ -1217,6 +1231,7 @@ class App {
                        std::wstring(Text(L" | Service: ", L" | Служба: ")) + hit.service) + L"\r\n";
         }
         report += ProvisionalReport(result_, english_);
+        report += MappingReport(result_, english_);
         report += Text(L"Target file identity: ", L"Идентичность выбранного файла: ");
         report += result_.targetIdentityAvailable ?
             Text(L"verified in scan", L"подтверждена при проверке") :

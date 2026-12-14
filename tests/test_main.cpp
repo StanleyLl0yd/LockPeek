@@ -566,6 +566,23 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
           isolatedControl.requested == 1 && isolatedControl.inspected == 1 &&
           !isolatedControl.count && !isolatedControl.flags,
           "ordinary isolated mapping worker finds no observed match for distinct control");
+    const auto extended = RunExtendedDiagnosticScan(files.data, nullptr);
+    const auto& mapped = extended.mapping;
+    bool foundChild = false;
+    for (uint32_t i = 0; i < mapped.count; ++i) {
+        const auto& row = mapped.hits[i];
+        if (row.pid == child.pid && row.creation == identity.QuadPart && row.dataRegions && !row.imageRegions)
+            foundChild = true;
+    }
+    const auto json = DiagnosticJsonLine(0, files.data, extended);
+    Check(extended.mappingRequested && ValidMappingSweep(mapped) && !mapped.error && foundChild &&
+          json.find("\"mapping_observation\":{") != std::string::npos &&
+          json.find("\"action_authority\":false") != std::string::npos &&
+          MappingReport(extended, true).find(L"not action targets") != std::wstring::npos,
+          "ordinary full snapshot extended scan reports actual owned mapped data separately");
+    bool childInHandleRows = false;
+    for (const auto& hit : extended.hits) if (hit.pid == child.pid) childInHandleRows = true;
+    Check(!childInHandleRows, "mapping-only child is never synthesized into handle/action rows");
     Check(WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "mapping observations leave owned child running");
     std::printf("MAPPING OWNED REMOTE data=%u image=%u control=%u uncertain=%u/%u/%u limited=%d/%d/%d timedOut=%d/%d/%d\n",
         data.dataMatches, image.imageMatches, absent.imageMatches + absent.dataMatches,
@@ -4305,6 +4322,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         return lockpeek::RunScanWorker(argv[2]);
     }
+    if (argc == 5 && std::wstring_view(argv[1]) == L"--mapping-worker")
+        return lockpeek::RunMappingWorker(argv[2], argv[3], argv[4]);
     if (argc == 6 && std::wstring_view(argv[1]) == L"--mapping-test-worker") {
         wchar_t fault[32]{};
         const auto n = GetEnvironmentVariableW(L"LOCKPEEK_TEST_MAPPING_FAULT", fault,
