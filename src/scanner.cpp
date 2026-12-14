@@ -3,6 +3,10 @@
 #include "scanner.h"
 #include "scan_progress.h"
 #include "mapping_wire.h"
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+#include "../tests/ipc_mutation.h"
+#include <cstdio>
+#endif
 #include <mutex>
 #include <type_traits>
 #include "folder_diagnostics.h"
@@ -3000,4 +3004,46 @@ ScanResult RunExtendedDiagnosticScan(const std::wstring& filename, const volatil
     }
     return result;
 }
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+int PrivateIpcMutationTests() {
+    const D3Selection expected{{42, 123}, {1, {1}}, 1};
+    WireD3Review review = D3Reply(D3ReviewStatus::HolderObserved, ERROR_SUCCESS, &expected);
+    review.scope.flags = 1;
+    review.scope.candidates = review.scope.matches = 1;
+    bool ok = ValidD3Review(review, expected, false) &&
+        qa::Mutations(review, [&](const WireD3Review& w) {
+            if (!ValidD3Review(w, expected, false)) return true;
+            if (w.error) return w.file == TargetIdentity{} && !w.pid && !w.creation && !w.observedAt;
+            return w.file == expected.file && w.pid == expected.process.pid &&
+                w.creation == expected.process.creation && w.observedAt &&
+                ValidScopedHolderObservation(w.scope,
+                    w.status == static_cast<uint32_t>(D3ReviewStatus::HolderObserved));
+        }, 0x4c445235u);
+    const auto force = D3Reply(D3ReviewStatus::ForceReady, ERROR_SUCCESS, &expected);
+    ok = ok && ValidD3Review(force, expected, true) &&
+        qa::Mutations(force, [&](const WireD3Review& w) {
+            if (!ValidD3Review(w, expected, true)) return true;
+            if (w.error) return w.file == TargetIdentity{} && !w.pid && !w.creation && !w.observedAt;
+            return w.file == expected.file && w.pid == expected.process.pid &&
+                w.creation == expected.process.creation && w.scope == ScopedHolderObservation{};
+        }, 0x464f5243u);
+    qa::Random rng{0x4c504944u};
+    const auto encoded = EncodeIdentity(expected.file);
+    for (size_t i = 0; i < 2048; ++i) {
+        auto value = encoded;
+        qa::Mutate(std::as_writable_bytes(std::span{value.data(), value.size()}), rng, i);
+        if (i % 3 == 0) value.resize(rng.index(value.size() + 1));
+        TargetIdentity id{};
+        if (ParseIdentity(value, id) && (!UsableIdentity(id) || EncodeIdentity(id) != value)) ok = false;
+        auto number = std::wstring(L"18446744073709551615");
+        qa::Mutate(std::as_writable_bytes(std::span{number.data(), number.size()}), rng, i);
+        if (i % 3 == 0) number.resize(rng.index(number.size() + 1));
+        uint64_t parsed = 0;
+        if (MappingDecimal(number, parsed) && (!parsed || std::to_wstring(parsed) != number)) ok = false;
+    }
+    std::printf("%s: deterministic IPC mutations D3 review/force and identity/decimal requests\n",
+        ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+#endif
 } // namespace lockpeek

@@ -37,6 +37,7 @@
 
 int ScanProgressContractTests();
 int MappingCoverageContractTests();
+int IpcMutationTests();
 int M4CReadOnlyEvidenceTests();
 int M4CScopedEvidenceTests(bool requireOrdinary);
 int M4CScopedChild(wchar_t** argv);
@@ -4195,6 +4196,8 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--ipc-mutations")
+        return IpcMutationTests() ? 1 : 0;
     if (argc == 3 && std::wstring_view(argv[1]) == L"--explorer-menu-fixture")
         return ExplorerMenuFixture(argv[2]);
     if ((argc == 4 && std::wstring_view(argv[1]) == L"--cli-mapping-fixture") ||
@@ -4411,6 +4414,7 @@ int wmain(int argc, wchar_t** argv) {
     UnitTests();
     failures += ScanProgressContractTests();
     failures += MappingCoverageContractTests();
+    failures += IpcMutationTests();
     OwnedMappedPathTests();
     OwnedRemoteMappingTests(false);
     failures += M4CReadOnlyEvidenceTests();
