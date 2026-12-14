@@ -32,8 +32,18 @@ try {
         if ($Mode -eq 'Analyze') {
             if ($covered.Count -ne $commands.Count) { throw 'Static analysis omitted a compiler command' }
             if ($logText -match '(?im)\bwarning\s+C\d{4,5}\b') { throw 'Compiler/analysis warnings require disposition' }
-        } elseif (!($covered | Where-Object { $_.Groups[2].Value -match '(?i)ipc_mutation_tests\.cpp' })) {
-            throw 'AddressSanitizer flag missing for mutation test translation unit'
+        } else {
+            $testCommands = @($commands | Where-Object {
+                $_.Groups[2].Value -notmatch '(?i)(?:^|[\\\s])mapping_fixture\.cpp(?=\s|$)'
+            })
+            if (!$testCommands.Count -or $testCommands.Count -ne $covered.Count) {
+                throw 'AddressSanitizer omitted a QA compiler command'
+            }
+            foreach ($source in @('test_main.cpp','ipc_mutation_tests.cpp','scanner.cpp','mapping_scan.cpp','mapping_coverage.cpp')) {
+                if (!($covered | Where-Object { $_.Groups[2].Value -match [regex]::Escape($source) })) {
+                    throw "AddressSanitizer compiler evidence missing for $source"
+                }
+            }
         }
         Write-Host "$Mode actual stable compiler flag verification PASS"
     }

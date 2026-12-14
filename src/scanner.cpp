@@ -3008,6 +3008,7 @@ ScanResult RunExtendedDiagnosticScan(const std::wstring& filename, const volatil
 int PrivateIpcMutationTests() {
     const D3Selection expected{{42, 123}, {1, {1}}, 1};
     WireD3Review review = D3Reply(D3ReviewStatus::HolderObserved, ERROR_SUCCESS, &expected);
+    review.observedAt = 1;
     review.scope.flags = 1;
     review.scope.candidates = review.scope.matches = 1;
     bool ok = ValidD3Review(review, expected, false) &&
@@ -3019,7 +3020,8 @@ int PrivateIpcMutationTests() {
                 ValidScopedHolderObservation(w.scope,
                     w.status == static_cast<uint32_t>(D3ReviewStatus::HolderObserved));
         }, 0x4c445235u);
-    const auto force = D3Reply(D3ReviewStatus::ForceReady, ERROR_SUCCESS, &expected);
+    auto force = D3Reply(D3ReviewStatus::ForceReady, ERROR_SUCCESS, &expected);
+    force.observedAt = 1;
     ok = ok && ValidD3Review(force, expected, true) &&
         qa::Mutations(force, [&](const WireD3Review& w) {
             if (!ValidD3Review(w, expected, true)) return true;
