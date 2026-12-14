@@ -7,6 +7,7 @@
 #include "ipc_mutation.h"
 #include <algorithm>
 #include <cstdio>
+#include <memory>
 
 namespace lockpeek { int PrivateIpcMutationTests(); }
 namespace {
@@ -43,19 +44,26 @@ bool ProgressMutations() {
     WireScanProgress first{};
     first.size = sizeof(first);
     first.hit = {42, static_cast<uint32_t>(Match::FileId), 123};
-    WireResult final{};
+    auto finalStorage = std::make_unique<WireResult>();
+    auto& final = *finalStorage;
     final.size = sizeof(final);
-    std::array<std::byte, sizeof(first) + sizeof(final) + 1> seed{};
+    using Stream = std::array<std::byte, sizeof(first) + sizeof(final) + 1>;
+    auto seedStorage = std::make_unique<Stream>();
+    auto& seed = *seedStorage;
     std::memcpy(seed.data(), &first, sizeof(first));
     std::memcpy(seed.data() + sizeof(first), &final, sizeof(final));
     qa::Random rng{0x4c505031u};
     for (size_t i = 0; i < 2048; ++i) {
-        auto bytes = seed;
+        auto bytesStorage = std::make_unique<Stream>(seed);
+        auto& bytes = *bytesStorage;
         qa::Mutate(bytes, rng, i);
         const size_t length = i % 4 == 0 ? rng.index(bytes.size() + 1) :
             (i % 4 == 1 ? bytes.size() : bytes.size() - 1);
         const auto input = std::span<const std::byte>{bytes}.first(length);
-        ScanProgressReader whole, fragmented;
+        auto wholeStorage = std::make_unique<ScanProgressReader>();
+        auto fragmentedStorage = std::make_unique<ScanProgressReader>();
+        auto& whole = *wholeStorage;
+        auto& fragmented = *fragmentedStorage;
         const bool ok = whole.append(input);
         bool fragmentsOk = true;
         size_t pos = 0;

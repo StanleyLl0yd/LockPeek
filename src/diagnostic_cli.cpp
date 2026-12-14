@@ -12,15 +12,23 @@ namespace lockpeek {
 namespace {
 constexpr char kHex[] = "0123456789abcdef";
 constexpr size_t kMetadataLimit = 1024;
-volatile LONG cliCancel = 0;
+class CliCancellation {
+    volatile LONG value_ = 0;
+public:
+    void set(LONG state) noexcept { InterlockedExchange(&value_, state); }
+    bool requested() noexcept { return InterlockedCompareExchange(&value_, 0, 0) != 0; }
+    // Scanner consumers also read the flag exclusively through InterlockedCompareExchange.
+    const volatile LONG* address() const noexcept { return &value_; }
+};
+CliCancellation cliCancel;
 volatile LONG cliTimeout = 0;
 
-bool Canceled() noexcept { return InterlockedCompareExchange(&cliCancel, 0, 0) != 0; }
+bool Canceled() noexcept { return cliCancel.requested(); }
 bool TimedOut() noexcept { return InterlockedCompareExchange(&cliTimeout, 0, 0) != 0; }
 
 BOOL WINAPI DiagnosticControl(DWORD type) {
     if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT) return FALSE;
-    InterlockedExchange(&cliCancel, 1);
+    cliCancel.set(1);
     return TRUE;
 }
 class Budget {
@@ -34,7 +42,7 @@ public:
             timer_ = std::thread([this, durationMs] {
                 if (WaitForSingleObject(done_, durationMs) != WAIT_OBJECT_0) {
                     InterlockedExchange(&cliTimeout, 1);
-                    InterlockedExchange(&cliCancel, 1);
+                    cliCancel.set(1);
                 }
             });
         } catch (...) {
@@ -256,7 +264,7 @@ int RunBoundedWait(HANDLE output, const std::wstring& path, DWORD durationMs, UL
             break;
         }
         ++samples;
-        result = RunIsolatedScan(path, &cliCancel);
+        result = RunIsolatedScan(path, cliCancel.address());
         // Even a canceled/failed scan must not attribute another file's
         // holders to the pinned identity.
         if (!DiagnosticIdentityKnown(result) ||
@@ -336,7 +344,7 @@ int RunDiagnosticCli(std::span<const std::wstring> paths, const std::wstring& fo
         output = GetStdHandle(STD_OUTPUT_HANDLE);
         if (!OutputValid(output)) return 4;
     }
-    InterlockedExchange(&cliCancel, 0);
+    cliCancel.set(0);
     InterlockedExchange(&cliTimeout, 0);
     ControlGuard control;
     const auto started = GetTickCount64();
@@ -348,7 +356,7 @@ int RunDiagnosticCli(std::span<const std::wstring> paths, const std::wstring& fo
         std::vector<std::wstring> folderPaths;
         bool complete = true;
         if (!folder.empty()) {
-            enumeration = RunIsolatedFolder(folder, &cliCancel);
+            enumeration = RunIsolatedFolder(folder, cliCancel.address());
             if (Canceled()) enumeration.canceled = true;
             if (enumeration.canceled && TimedOut()) enumeration.timeout = true;
             const auto& wire = enumeration.wire;
@@ -379,9 +387,9 @@ int RunDiagnosticCli(std::span<const std::wstring> paths, const std::wstring& fo
         for (size_t index = 0; index < paths.size(); ++index) {
             const size_t offset = index % kScanGroupSize;
             if (!offset) {
-                if (folder.empty() && paths.size() == 1) group = {RunExtendedDiagnosticScan(paths[index], &cliCancel)};
+                if (folder.empty() && paths.size() == 1) group = {RunExtendedDiagnosticScan(paths[index], cliCancel.address())};
                 else group = RunIsolatedDiagnosticGroup(paths.subspan(index,
-                    std::min(kScanGroupSize, paths.size() - index)), &cliCancel);
+                    std::min(kScanGroupSize, paths.size() - index)), cliCancel.address());
             }
             if (offset >= group.size()) return 5;
             ScanResult result = std::move(group[offset]);

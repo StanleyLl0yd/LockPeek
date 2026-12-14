@@ -187,7 +187,8 @@ class App {
     }
     static UINT WindowDpi(HWND h) {
         using Fn = UINT(WINAPI*)(HWND);
-        auto* fn = reinterpret_cast<Fn>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+        const auto user32 = GetModuleHandleW(L"user32.dll");
+        auto* fn = user32 ? reinterpret_cast<Fn>(GetProcAddress(user32, "GetDpiForWindow")) : nullptr;
         const UINT dpi = fn ? fn(h) : 0u;
         return dpi ? dpi : 96u;
     }
@@ -2269,7 +2270,8 @@ public:
         wc.hbrBackground = nullptr;
         if (!RegisterClassExW(&wc)) return 1;
         using DpiFn = UINT(WINAPI*)();
-        const auto systemDpi = reinterpret_cast<DpiFn>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForSystem"));
+        const auto user32 = GetModuleHandleW(L"user32.dll");
+        const auto systemDpi = user32 ? reinterpret_cast<DpiFn>(GetProcAddress(user32, "GetDpiForSystem")) : nullptr;
         const int dpi = systemDpi ? static_cast<int>(systemDpi()) : 96;
         RECT work{};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);

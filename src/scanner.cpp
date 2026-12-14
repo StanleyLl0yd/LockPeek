@@ -1307,10 +1307,11 @@ D3ReviewResult D3MachineRole(HANDLE process, const D3Selection& selection, const
     if (physical.empty() || !self.valid() || !FileIdentity(executable.get(), imageId) ||
         !FileIdentity(self.get(), selfId)) return unavailable(ERROR_INVALID_DATA);
     if (SameIdentity(imageId, selfId)) return excluded;
-    wchar_t windows[32768]{};
-    const UINT length = GetSystemWindowsDirectoryW(windows, static_cast<UINT>(std::size(windows)));
-    if (!length || length >= std::size(windows)) return unavailable(ERROR_INVALID_DATA);
-    const Handle root(CreateFileW(windows, FILE_READ_ATTRIBUTES, kAllFileShares, nullptr, OPEN_EXISTING,
+    std::wstring windows(32768, L'\0');
+    const UINT length = GetSystemWindowsDirectoryW(windows.data(), static_cast<UINT>(windows.size()));
+    if (!length || length >= windows.size()) return unavailable(ERROR_INVALID_DATA);
+    windows.resize(length);
+    const Handle root(CreateFileW(windows.c_str(), FILE_READ_ATTRIBUTES, kAllFileShares, nullptr, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS, nullptr));
     if (!root.valid()) return unavailable(GetLastError());
     const auto systemRoot = NormalizePath(FinalPath(root.get()));

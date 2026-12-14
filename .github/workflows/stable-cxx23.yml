@@ -137,6 +137,7 @@ jobs:
         with:
           name: LockPeek-assurance-logs
           path: .artifacts/assurance-*.txt
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 14
       - name: Upload stable-compiler unsigned artifact (not a release)

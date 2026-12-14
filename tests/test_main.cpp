@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <memory>
 #include <cwchar>
 #include <string>
 #include <vector>
@@ -317,24 +318,28 @@ void OwnedMappedPathTests() {
     expected.volume = originalId.VolumeSerialNumber;
     std::memcpy(expected.fileId.data(), originalId.FileId.Identifier, expected.fileId.size());
     const auto pid = static_cast<uint32_t>(GetCurrentProcessId());
-    const auto isolated = RunIsolatedMappingTest(temporary, expected, pid,
-        GetTickCount64() + kMappingSweepBudgetMs);
+    const std::unique_ptr<MappingSweep> isolatedStorage(new MappingSweep(RunIsolatedMappingTest(temporary, expected, pid,
+        GetTickCount64() + kMappingSweepBudgetMs)));
+    const auto& isolated = *isolatedStorage;
     Check(ValidMappingSweep(isolated) && !isolated.error && isolated.count == 1 &&
           isolated.hits[0].pid == pid && isolated.hits[0].creation &&
           isolated.hits[0].dataRegions > 0 && !isolated.hits[0].imageRegions,
           "actual isolated mapping worker observes owned retained data without source handles");
     auto wrong = expected;
     wrong.fileId[0] ^= 1;
-    const auto changed = RunIsolatedMappingTest(temporary, wrong, pid,
-        GetTickCount64() + kMappingSweepBudgetMs);
+    const std::unique_ptr<MappingSweep> changedStorage(new MappingSweep(RunIsolatedMappingTest(temporary, wrong, pid,
+        GetTickCount64() + kMappingSweepBudgetMs)));
+    const auto& changed = *changedStorage;
     Check(changed.error && !changed.count && ValidMappingSweep(changed),
           "isolated mapping worker rejects mismatched requested File ID");
     volatile LONG canceledWorker = 1;
-    const auto canceledReply = RunIsolatedMappingTest(temporary, expected, pid,
-        GetTickCount64() + kMappingSweepBudgetMs, &canceledWorker);
+    const std::unique_ptr<MappingSweep> canceledReplyStorage(new MappingSweep(RunIsolatedMappingTest(temporary, expected, pid,
+        GetTickCount64() + kMappingSweepBudgetMs, &canceledWorker)));
+    const auto& canceledReply = *canceledReplyStorage;
     Check(canceledReply.error == ERROR_CANCELLED && canceledReply.flags == MappingCanceled &&
           !canceledReply.count, "isolated mapping transport refuses preexisting cancellation");
-    const auto expired = RunIsolatedMappingTest(temporary, expected, pid, GetTickCount64());
+    const std::unique_ptr<MappingSweep> expiredStorage(new MappingSweep(RunIsolatedMappingTest(temporary, expected, pid, GetTickCount64())));
+    const auto& expired = *expiredStorage;
     Check(expired.error == ERROR_TIMEOUT && expired.flags == MappingTimedOut && !expired.count,
           "isolated mapping transport refuses exhausted enclosing deadline");
     constexpr wchar_t mappingFault[] = L"LOCKPEEK_TEST_MAPPING_FAULT";
@@ -343,8 +348,9 @@ void OwnedMappedPathTests() {
         if (!SetEnvironmentVariableW(mappingFault, fault)) {
             Check(false, "set owned mapping transport fault fixture"); break;
         }
-        const auto reply = RunIsolatedMappingTest(temporary, expected, pid,
-            GetTickCount64() + (std::wstring_view(fault) == L"hang" ? 1000 : kMappingSweepBudgetMs));
+        const std::unique_ptr<MappingSweep> replyStorage(new MappingSweep(RunIsolatedMappingTest(temporary, expected, pid,
+            GetTickCount64() + (std::wstring_view(fault) == L"hang" ? 1000 : kMappingSweepBudgetMs))));
+        const auto& reply = *replyStorage;
         const auto mode = std::wstring_view(fault);
         Check(ValidMappingSweep(reply) && !reply.count &&
               (mode == L"hang" ? reply.error == ERROR_TIMEOUT && reply.flags == MappingTimedOut :

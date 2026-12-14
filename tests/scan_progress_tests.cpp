@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include "../src/scan_progress.h"
 #include <cstdio>
+#include <memory>
 
 int ScanProgressContractTests() {
     using namespace lockpeek;
@@ -14,11 +15,13 @@ int ScanProgressContractTests() {
     first.size = sizeof(first);
     first.hit = {42, static_cast<uint32_t>(Match::FileId), 123};
     const auto bytes = std::as_bytes(std::span{&first, size_t{1}});
-    WireResult final{};
+    auto finalStorage = std::make_unique<WireResult>();
+    auto& final = *finalStorage;
     final.size = sizeof(final);
     const auto end = std::as_bytes(std::span{&final, size_t{1}});
     check(ValidWire(final), "progress terminal fixture matches existing wire validation");
-    ScanProgressReader fragmented;
+    auto fragmentedStorage = std::make_unique<ScanProgressReader>();
+    auto& fragmented = *fragmentedStorage;
     bool accepted = true;
     for (const auto& byte : bytes) accepted = fragmented.append({&byte, 1}) && accepted;
     check(accepted && fragmented.provisional().size() == 1 && !fragmented.terminal() &&
@@ -31,19 +34,23 @@ int ScanProgressContractTests() {
     check(!fragmented.append(bytes) && fragmented.invalid() &&
           fragmented.provisional().empty() && !fragmented.terminal(),
           "progress rejects trailing records and hides corrupted stream evidence");
-    ScanProgressReader duplicate;
+    auto duplicateStorage = std::make_unique<ScanProgressReader>();
+    auto& duplicate = *duplicateStorage;
     check(duplicate.append(bytes) && !duplicate.append(bytes) && duplicate.provisional().empty(),
           "progress rejects duplicate process records");
-    ScanProgressReader invalid;
+    auto invalidStorage = std::make_unique<ScanProgressReader>();
+    auto& invalid = *invalidStorage;
     auto wrong = first;
     wrong.hit.creation = 0;
     check(!invalid.append(std::as_bytes(std::span{&wrong, size_t{1}})),
           "progress rejects unverified provisional process identity");
-    ScanProgressReader badLength;
+    auto badLengthStorage = std::make_unique<ScanProgressReader>();
+    auto& badLength = *badLengthStorage;
     wrong = first; wrong.size = 0xffffffffu;
     check(!badLength.append(std::as_bytes(std::span{&wrong, size_t{1}})),
           "progress rejects malformed size before payload");
-    ScanProgressReader capped;
+    auto cappedStorage = std::make_unique<ScanProgressReader>();
+    auto& capped = *cappedStorage;
     bool all = true;
     for (uint32_t i = 1; i <= kMaxHits; ++i) {
         first.hit.pid = i;
@@ -53,14 +60,16 @@ int ScanProgressContractTests() {
     first.hit.pid = kMaxHits + 1;
     check(!capped.append(std::as_bytes(std::span{&first, size_t{1}})),
           "progress rejects records above capacity");
-    ScanProgressReader prefix;
+    auto prefixStorage = std::make_unique<ScanProgressReader>();
+    auto& prefix = *prefixStorage;
     first.hit.pid = 42;
     check(prefix.append(bytes) && prefix.provisional().size() == 1, "progress accepts initial frame prefix");
     first.hit.pid = 43;
     check(prefix.append(bytes.first(bytes.size() - 1)) && prefix.incompleteRecord() &&
           prefix.provisional().size() == 1 && !prefix.terminal(),
           "partial following frame is never exposed as a second observation");
-    ScanProgressReader old;
+    auto oldStorage = std::make_unique<ScanProgressReader>();
+    auto& old = *oldStorage;
     check(old.append(end) && old.terminal() && old.provisional().empty(),
           "progress supports final-only worker response");
     return failures;
