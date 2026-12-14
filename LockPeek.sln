@@ -6,6 +6,8 @@ Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "LockPeek", "LockPeek.vcxpro
 EndProject
 Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "LockPeekTests", "LockPeekTests.vcxproj", "{52F09E22-0ABA-487A-927F-69537D9E4ADF}"
 EndProject
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "LockPeekMappingFixture", "LockPeekMappingFixture.vcxproj", "{4194A638-881F-4FA0-9B33-8A673F5C13D9}"
+EndProject
 Global
     GlobalSection(SolutionConfigurationPlatforms) = preSolution
         Release|x64 = Release|x64
@@ -15,5 +17,7 @@ Global
         {3C90977A-01F4-4DA8-9729-8896EAE6C66D}.Release|x64.Build.0 = Release|x64
         {52F09E22-0ABA-487A-927F-69537D9E4ADF}.Release|x64.ActiveCfg = Release|x64
         {52F09E22-0ABA-487A-927F-69537D9E4ADF}.Release|x64.Build.0 = Release|x64
+        {4194A638-881F-4FA0-9B33-8A673F5C13D9}.Release|x64.ActiveCfg = Release|x64
+        {4194A638-881F-4FA0-9B33-8A673F5C13D9}.Release|x64.Build.0 = Release|x64
     EndGlobalSection
 EndGlobal
