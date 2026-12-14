@@ -9,6 +9,7 @@
 #include <string_view>
 #include <span>
 #include <vector>
+#include "mapping_coverage.h"
 
 namespace lockpeek {
 constexpr unsigned kMaxHits = 128;
@@ -74,6 +75,8 @@ struct ScanResult {
     std::vector<Hit> hits;
     uint32_t groupTargetCount = 0, groupSnapshotCount = 0;
     std::vector<ProvisionalHit> provisional; // historical observations, never action candidates
+    bool mappingRequested = false;
+    MappingSweep mapping{}; // separate exact-path evidence; never a holder/action row
 };
 
 // Fixed-size, versioned IPC payload. No C++ objects or pointers cross the pipe.
@@ -172,6 +175,8 @@ std::wstring QuoteArgument(const std::wstring& s);
 ScanResult ScanHandles(const std::wstring& filename, HANDLE progressPipe = nullptr); // INTERNAL SUBPROCESS ONLY
 int RunScanWorker(const std::wstring& filename);
 ScanResult RunIsolatedScan(const std::wstring& file, const volatile LONG* cancellation);
+ScanResult RunExtendedDiagnosticScan(const std::wstring& file, const volatile LONG* cancellation);
+int RunMappingWorker(const std::wstring& file, std::wstring_view identity, std::wstring_view deadline);
 
 // Ordinary read-only diagnostics in groups of up to three paths. The compact
 // reply retains the full per-file holder limit, but omits unused per-PID

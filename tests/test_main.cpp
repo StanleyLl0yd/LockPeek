@@ -184,7 +184,7 @@ int HoldMappedFile(const wchar_t* filename, const wchar_t* ready, const wchar_t*
     const Handle readyEvent(OpenEventW(EVENT_MODIFY_STATE, FALSE, ready));
     const Handle stopEvent(OpenEventW(SYNCHRONIZE, FALSE, stop));
     if (!readyEvent.good() || !stopEvent.good() || !SetEvent(readyEvent.get())) return 6;
-    return WaitForSingleObject(stopEvent.get(), 60000) == WAIT_OBJECT_0 ? 0 : 7;
+    return WaitForSingleObject(stopEvent.get(), 120000) == WAIT_OBJECT_0 ? 0 : 7;
 }
 
 void OwnedMappedPathTests() {
@@ -566,6 +566,26 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
           isolatedControl.requested == 1 && isolatedControl.inspected == 1 &&
           !isolatedControl.count && !isolatedControl.flags,
           "ordinary isolated mapping worker finds no observed match for distinct control");
+    const auto extended = RunExtendedDiagnosticScan(files.data, nullptr);
+    const auto& mapped = extended.mapping;
+    bool foundChild = false;
+    for (uint32_t i = 0; i < mapped.count; ++i) {
+        const auto& row = mapped.hits[i];
+        if (row.pid == child.pid && row.creation == identity.QuadPart && row.dataRegions && !row.imageRegions)
+            foundChild = true;
+    }
+    const auto json = DiagnosticJsonLine(0, files.data, extended);
+    Check(extended.mappingRequested && ValidMappingSweep(mapped) && !mapped.error && foundChild &&
+          json.find("\"mapping_observation\":{") != std::string::npos &&
+          json.find("\"action_authority\":false") != std::string::npos &&
+          MappingReport(extended, true).find(L"not action targets") != std::wstring::npos,
+          "ordinary full snapshot extended scan reports actual owned mapped data separately");
+    bool childInHandleRows = false;
+    for (const auto& hit : extended.hits) if (hit.pid == child.pid) childInHandleRows = true;
+    Check(!childInHandleRows, "mapping-only child is never synthesized into handle/action rows");
+    if (requireOrdinary && foundChild)
+        Check(RunUiMappingRegression(GetModuleHandleW(nullptr), files.data, child.p, Check) == 0,
+              "ordinary actual native mapping regression completed");
     Check(WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "mapping observations leave owned child running");
     std::printf("MAPPING OWNED REMOTE data=%u image=%u control=%u uncertain=%u/%u/%u limited=%d/%d/%d timedOut=%d/%d/%d\n",
         data.dataMatches, image.imageMatches, absent.imageMatches + absent.dataMatches,
@@ -998,6 +1018,28 @@ void DiagnosticCliTests() {
         json.find("\"pid\":42") != std::string::npos &&
         json.find("\"lock_release_guaranteed\":false") != std::string::npos,
         "diagnostic CLI JSON preserves identity precision, escapes text and reports uncertainty");
+    ScanResult mappingOnly{};
+    mappingOnly.targetIdentityAvailable = true;
+    mappingOnly.targetFileId[0] = 1;
+    mappingOnly.mappingRequested = true;
+    auto& mapped = mappingOnly.mapping;
+    mapped.requested = mapped.visited = mapped.inspected = 1;
+    mapped.regions = mapped.candidates = mapped.nameQueries = 1;
+    mapped.matchedProcesses = mapped.count = 1;
+    mapped.hits[0] = {UINT64_MAX, 77, 0, 1};
+    const auto mappedJson = DiagnosticJsonLine(0, paths[0], mappingOnly);
+    Check(ValidMappingSweep(mapped) &&
+          mappedJson.find("\"mapping_observation\":{") != std::string::npos &&
+          mappedJson.find("\"observations\":[{\"pid\":77,\"creation\":\"18446744073709551615\",\"image_regions\":0,\"data_regions\":1}]") != std::string::npos &&
+          mappedJson.find("\"holders\":[]") != std::string::npos &&
+          !D3SelectionFor(mappingOnly, 0, 1, 0) &&
+          MappingReport(mappingOnly, true).find(L"not action targets") != std::wstring::npos &&
+          MappingReport(mappingOnly, false).find(L"эвристика; без действий") != std::wstring::npos,
+          "mapping-only evidence remains separate in bilingual report, CLI and action admission");
+    mappingOnly.canceled = true;
+    Check(DiagnosticJsonLine(0, paths[0], mappingOnly).find("\"observations\":[]") != std::string::npos &&
+          MappingReport(mappingOnly, true).find(L"PID 77") == std::wstring::npos,
+          "interrupted extended result suppresses mapped rows");
     observed.inaccessible = 1;
     Check(!DiagnosticComplete(observed) && DiagnosticJsonLine(0, paths[0], observed).find(
         "\"status\":\"incomplete\"") != std::string::npos, "diagnostic CLI reports incomplete evidence");
@@ -4031,11 +4073,26 @@ int ExplorerMenuFixture(const std::wstring& exe) {
 int DiagnosticOwnedFixture(wchar_t** argv) {
     using namespace lockpeek;
     if (RequireOrdinaryToken() != ERROR_SUCCESS) return 20;
-    const Handle first(CreateFileW(argv[3], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    const Handle second(CreateFileW(argv[4], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    if (!first.good() || !second.good()) return 21;
+    const bool mapping = std::wstring_view(argv[1]) == L"--cli-mapping-fixture";
+    const Handle first(mapping ? nullptr : CreateFileW(argv[3], GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    const Handle second(mapping ? nullptr : CreateFileW(argv[4], GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    struct MappingView {
+        void* view = nullptr;
+        ~MappingView() { if (view) UnmapViewOfFile(view); }
+    } retained;
+    if (mapping) {
+        const Handle data(CreateFileW(argv[3], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
+            FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!data.good()) return 21;
+        const Handle section(CreateFileMappingW(data.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+        if (!section.good()) return 21;
+        retained.view = MapViewOfFile(section.get(), FILE_MAP_READ, 0, 0, 0);
+        if (!retained.view) return 21;
+    } else if (!first.good() || !second.good()) return 21;
     const bool routing = std::wstring_view(argv[1]) == L"--cli-owned-fixture";
     const auto eventPrefix = L"Local\\LockPeekGroupFixture-" +
         std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
@@ -4114,7 +4171,8 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
     const bool folder = std::wstring_view(argv[1]) == L"--cli-folder-fixture";
     const bool wait = std::wstring_view(argv[1]) == L"--cli-wait-fixture";
     std::wstring command = QuoteArgument(argv[2]) + (folder ? L" --diagnose-folder" : wait ? L" --wait-file" : L" --diagnose");
-    if (wait) command += L" " + QuoteArgument(argv[5]) + L" " + QuoteArgument(argv[3]);
+    if (mapping) command += L" " + QuoteArgument(argv[3]);
+    else if (wait) command += L" " + QuoteArgument(argv[5]) + L" " + QuoteArgument(argv[3]);
     else if (folder) command += L" " + QuoteArgument(argv[5]);
     else for (int i = 3; i <= 6; ++i) command += L" " + QuoteArgument(argv[i]);
     PROCESS_INFORMATION pi{};
@@ -4139,7 +4197,8 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
 int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wstring_view(argv[1]) == L"--explorer-menu-fixture")
         return ExplorerMenuFixture(argv[2]);
-    if ((argc == 7 && std::wstring_view(argv[1]) == L"--cli-owned-fixture") ||
+    if ((argc == 4 && std::wstring_view(argv[1]) == L"--cli-mapping-fixture") ||
+        (argc == 7 && std::wstring_view(argv[1]) == L"--cli-owned-fixture") ||
         (argc == 6 && (std::wstring_view(argv[1]) == L"--cli-folder-fixture" ||
                        std::wstring_view(argv[1]) == L"--cli-wait-fixture")))
         return DiagnosticOwnedFixture(argv);
@@ -4305,6 +4364,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         return lockpeek::RunScanWorker(argv[2]);
     }
+    if (argc == 5 && std::wstring_view(argv[1]) == L"--mapping-worker")
+        return lockpeek::RunMappingWorker(argv[2], argv[3], argv[4]);
     if (argc == 6 && std::wstring_view(argv[1]) == L"--mapping-test-worker") {
         wchar_t fault[32]{};
         const auto n = GetEnvironmentVariableW(L"LOCKPEEK_TEST_MAPPING_FAULT", fault,

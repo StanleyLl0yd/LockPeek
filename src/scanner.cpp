@@ -2,9 +2,7 @@
 #define NOMINMAX
 #include "scanner.h"
 #include "scan_progress.h"
-#ifdef LOCKPEEK_UI_REGRESSION_TESTS
 #include "mapping_wire.h"
-#endif
 #include <mutex>
 #include <type_traits>
 #include "folder_diagnostics.h"
@@ -2210,7 +2208,6 @@ void PopulateIsolatedServices(ScanResult& result, const volatile LONG* cancel) {
 }
 } // namespace
 
-#ifdef LOCKPEEK_UI_REGRESSION_TESTS
 namespace {
 MappingSweep MappingFailure(DWORD error, uint32_t flags = 0) noexcept {
     MappingSweep result{};
@@ -2234,8 +2231,8 @@ DWORD MappingRemaining(ULONGLONG deadline) noexcept {
     if (deadline <= now || deadline - now > kMappingSweepBudgetMs) return 0;
     return static_cast<DWORD>(deadline - now);
 }
-MappingSweep ObserveOwnedMappingRequest(const std::wstring& filename, const TargetIdentity& expected,
-                                       uint32_t pid, ULONGLONG deadline) {
+MappingSweep ObserveMappingRequest(const std::wstring& filename, const TargetIdentity& expected,
+                                  uint32_t pid, ULONGLONG deadline) {
     if (!MappingRemaining(deadline)) return MappingFailure(ERROR_TIMEOUT, MappingTimedOut);
     auto error = CheckProbePath(filename);
     if (error) return MappingFailure(error);
@@ -2249,7 +2246,8 @@ MappingSweep ObserveOwnedMappingRequest(const std::wstring& filename, const Targ
     const auto remaining = MappingRemaining(deadline);
     if (!remaining) return MappingFailure(ERROR_TIMEOUT, MappingTimedOut);
     const std::array pids{pid};
-    auto result = ObserveMappingProcessList(target, pids, remaining);
+    auto result = pid ? ObserveMappingProcessList(target, pids, remaining) :
+                        ObserveMappingSnapshot(target, remaining);
     if (!MappingRemaining(deadline)) return MappingFailure(ERROR_TIMEOUT, MappingTimedOut);
     error = CheckProbePath(filename);
     if (error) return MappingFailure(error);
@@ -2264,8 +2262,26 @@ MappingSweep ObserveOwnedMappingRequest(const std::wstring& filename, const Targ
     if (!MappingRemaining(deadline)) return MappingFailure(ERROR_TIMEOUT, MappingTimedOut);
     return result;
 }
+int WriteMappingReply(const MappingSweep& result) {
+    MappingWire wire{};
+    if (!EncodeMappingWire(result, wire)) return 5;
+    return WriteAll(GetStdHandle(STD_OUTPUT_HANDLE), wire.data(), sizeof(wire)) ? 0 : 6;
+}
 }
 
+int RunMappingWorker(const std::wstring& filename, std::wstring_view identity,
+                     std::wstring_view deadlineText) {
+    try {
+        TargetIdentity expected{};
+        uint64_t deadline = 0;
+        if (!ParseIdentity(identity, expected) || !MappingDecimal(deadlineText, deadline)) return 2;
+        const DWORD token = RequireOrdinaryToken();
+        if (token) return WriteMappingReply(MappingFailure(token));
+        return WriteMappingReply(ObserveMappingRequest(filename, expected, 0, deadline));
+    } catch (...) { return 5; }
+}
+
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
 int RunMappingTestWorker(const std::wstring& filename, std::wstring_view identity,
                          std::wstring_view pidText, std::wstring_view deadlineText) {
     try {
@@ -2273,27 +2289,37 @@ int RunMappingTestWorker(const std::wstring& filename, std::wstring_view identit
         uint64_t pid = 0, deadline = 0;
         if (!ParseIdentity(identity, expected) || !MappingDecimal(pidText, pid) ||
             pid > UINT32_MAX || !MappingDecimal(deadlineText, deadline)) return 2;
-        const auto result = ObserveOwnedMappingRequest(filename, expected, static_cast<uint32_t>(pid), deadline);
-        MappingWire wire{};
-        if (!EncodeMappingWire(result, wire)) return 5;
-        return WriteAll(GetStdHandle(STD_OUTPUT_HANDLE), wire.data(), sizeof(wire)) ? 0 : 6;
+        return WriteMappingReply(ObserveMappingRequest(filename, expected, static_cast<uint32_t>(pid), deadline));
     } catch (...) {
         return 5;
     }
 }
 
-MappingSweep RunIsolatedMappingTest(const std::wstring& filename, const TargetIdentity& expected,
+#endif
+namespace {
+MappingSweep RunMappingTransport(const std::wstring& filename, const TargetIdentity& expected,
     uint32_t ownedPid, ULONGLONG deadline, const volatile LONG* cancel) {
     if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0))
         return MappingFailure(ERROR_CANCELLED, MappingCanceled);
-    if (!ownedPid || !UsableIdentity(expected) || !RevealPathEligible(filename))
+    if (!UsableIdentity(expected) || !RevealPathEligible(filename))
         return MappingFailure(ERROR_INVALID_PARAMETER);
     const auto remaining = MappingRemaining(deadline);
     if (!remaining) return MappingFailure(ERROR_TIMEOUT, MappingTimedOut);
     MappingWire wire{};
-    const auto transport = RunWorkerTransport(L" --mapping-test-worker " + QuoteArgument(filename) +
-        L" " + EncodeIdentity(expected) + L" " + std::to_wstring(ownedPid) +
-        L" " + std::to_wstring(deadline), cancel, wire, remaining);
+    std::wstring command;
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+    if (ownedPid) command = L" --mapping-test-worker " + QuoteArgument(filename) +
+        L" " + EncodeIdentity(expected) + L" " + std::to_wstring(ownedPid);
+    else
+#endif
+    {
+        if (ownedPid) return MappingFailure(ERROR_INVALID_PARAMETER);
+        const DWORD token = RequireOrdinaryToken();
+        if (token) return MappingFailure(token);
+        command = L" --mapping-worker " + QuoteArgument(filename) + L" " + EncodeIdentity(expected);
+    }
+    const auto transport = RunWorkerTransport(command + L" " + std::to_wstring(deadline),
+        cancel, wire, remaining);
     if (transport.canceled) return MappingFailure(ERROR_CANCELLED, MappingCanceled);
     if (transport.timeout || !MappingRemaining(deadline))
         return MappingFailure(ERROR_TIMEOUT, MappingTimedOut);
@@ -2301,12 +2327,19 @@ MappingSweep RunIsolatedMappingTest(const std::wstring& filename, const TargetId
     MappingSweep result{};
     if (!DecodeMappingWire(std::as_bytes(std::span{wire}), result))
         return MappingFailure(ERROR_INVALID_DATA);
-    if (result.requested > 1 || (!result.error && result.requested != 1) ||
+    if (ownedPid && (result.requested > 1 || (!result.error && result.requested != 1) ||
         (result.flags & MappingSnapshotIncomplete) ||
-        (result.count && result.hits[0].pid != ownedPid))
+        (result.count && result.hits[0].pid != ownedPid)))
         return MappingFailure(ERROR_INVALID_DATA);
     if (result.error) return MappingFailure(result.error, result.flags & (MappingTimedOut | MappingCanceled));
     return result;
+}
+}
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+MappingSweep RunIsolatedMappingTest(const std::wstring& filename, const TargetIdentity& expected,
+    uint32_t ownedPid, ULONGLONG deadline, const volatile LONG* cancel) {
+    if (!ownedPid) return MappingFailure(ERROR_INVALID_PARAMETER);
+    return RunMappingTransport(filename, expected, ownedPid, deadline, cancel);
 }
 #endif
 
@@ -2930,6 +2963,40 @@ ScanResult RunIsolatedScan(const std::wstring& filename, const volatile LONG* ca
         PopulateProcessNames(result, cancel);
     } catch (const std::bad_alloc&) {
         result.partial = true; // optional metadata may be incomplete
+    }
+    return result;
+}
+
+ScanResult RunExtendedDiagnosticScan(const std::wstring& filename, const volatile LONG* cancel) {
+    const auto started = GetTickCount64();
+    auto result = RunIsolatedScan(filename, cancel);
+    result.mappingRequested = true;
+    if (result.canceled || (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0))) {
+        result.mapping = MappingFailure(ERROR_CANCELLED, MappingCanceled);
+        return result;
+    }
+    if (result.timeout || GetTickCount64() - started >= kScanDeadlineMs) {
+        result.mapping = MappingFailure(ERROR_TIMEOUT, MappingTimedOut);
+        return result;
+    }
+    const TargetIdentity expected{result.targetVolume, result.targetFileId};
+    if (result.win32Error || result.ntstatus || !result.targetIdentityAvailable || !UsableIdentity(expected)) {
+        result.mapping = MappingFailure(ERROR_INVALID_DATA);
+        return result;
+    }
+    const auto now = GetTickCount64();
+    const auto elapsed = now - started;
+    if (elapsed >= kScanDeadlineMs) {
+        result.mapping = MappingFailure(ERROR_TIMEOUT, MappingTimedOut);
+        return result;
+    }
+    const auto budget = (std::min)(ULONGLONG{kMappingSweepBudgetMs}, ULONGLONG{kScanDeadlineMs} - elapsed);
+    try {
+        result.mapping = RunMappingTransport(filename, expected, 0, now + budget, cancel);
+    } catch (const std::bad_alloc&) {
+        result.mapping = MappingFailure(ERROR_NOT_ENOUGH_MEMORY);
+    } catch (...) {
+        result.mapping = MappingFailure(ERROR_GEN_FAILURE);
     }
     return result;
 }

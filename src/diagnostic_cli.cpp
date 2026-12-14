@@ -159,7 +159,38 @@ std::string DiagnosticJsonLine(size_t index, std::wstring_view path,
         out += hit.match == Match::FileId ? "file_id" : "path_heuristic";
         out += "\",\"confirmed\":false}";
     }
-    out += "],\"lock_release_guaranteed\":false,\"holders\":[";
+    out += "],\"mapping_observation\":";
+    if (!result.mappingRequested) out += "null";
+    else {
+        const auto& m = result.mapping;
+        out += "{\"match\":\"exact_native_path_heuristic\",\"action_authority\":false,\"incomplete\":";
+        Bool(out, interrupted || MappingCoverageIncomplete(m));
+        out += ",\"win32_error\":" + std::to_string(m.error);
+        out += ",\"flags\":" + std::to_string(m.flags);
+        out += ",\"requested_processes\":" + std::to_string(m.requested);
+        out += ",\"visited_processes\":" + std::to_string(m.visited);
+        out += ",\"excluded_processes\":" + std::to_string(m.excluded);
+        out += ",\"unavailable_processes\":" + std::to_string(m.unavailable);
+        out += ",\"unstable_processes\":" + std::to_string(m.unstable);
+        out += ",\"inspected_processes\":" + std::to_string(m.inspected);
+        out += ",\"incomplete_processes\":" + std::to_string(m.incompleteProcesses);
+        out += ",\"regions\":" + std::to_string(m.regions);
+        out += ",\"candidates\":" + std::to_string(m.candidates);
+        out += ",\"uncertain_names\":" + std::to_string(m.uncertain);
+        out += ",\"name_queries\":" + std::to_string(m.nameQueries);
+        out += ",\"reused_names\":" + std::to_string(m.reusedNames);
+        out += ",\"observations\":[";
+        if (!interrupted) for (uint32_t i = 0; i < m.count; ++i) {
+            if (i) out += ',';
+            const auto& row = m.hits[i];
+            out += "{\"pid\":" + std::to_string(row.pid) + ",\"creation\":";
+            NumberString(out, row.creation);
+            out += ",\"image_regions\":" + std::to_string(row.imageRegions);
+            out += ",\"data_regions\":" + std::to_string(row.dataRegions) + '}';
+        }
+        out += "]}";
+    }
+    out += ",\"lock_release_guaranteed\":false,\"holders\":[";
     if (interrupted) { out += "]}\n"; return out; }
     bool first = true;
     for (const auto& hit : result.hits) {
@@ -341,8 +372,11 @@ int RunDiagnosticCli(std::span<const std::wstring> paths, const std::wstring& fo
         std::vector<ScanResult> group;
         for (size_t index = 0; index < paths.size(); ++index) {
             const size_t offset = index % kScanGroupSize;
-            if (!offset) group = RunIsolatedDiagnosticGroup(paths.subspan(index,
-                std::min(kScanGroupSize, paths.size() - index)), &cliCancel);
+            if (!offset) {
+                if (folder.empty() && paths.size() == 1) group = {RunExtendedDiagnosticScan(paths[index], &cliCancel)};
+                else group = RunIsolatedDiagnosticGroup(paths.subspan(index,
+                    std::min(kScanGroupSize, paths.size() - index)), &cliCancel);
+            }
             if (offset >= group.size()) return 5;
             ScanResult result = std::move(group[offset]);
             // A cancellation during optional post-scan enrichment must not

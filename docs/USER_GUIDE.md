@@ -4,7 +4,7 @@
 
 [Official project page](https://stanleyll0yd.github.io/en/apps/lockpeek/)
 
-LockPeek is a diagnostic tool. An open file handle **does not prove** that a process is preventing deletion, moving or renaming. Current handle-only scans can miss executable images, loaded DLLs and retained file mappings. Single-file worker interruption can retain bounded historical initial observations when complete valid frames were received; they are not current holders. Grouped scans can still lose in-flight observations; see [known limitations](LIMITATIONS.md). Inaccessible processes, driver handles, share flags, remote filesystems and permissions may make the result incomplete.
+LockPeek is a diagnostic tool. An open file handle **does not prove** that a process is preventing deletion, moving or renaming. Ordinary single-file scans separately report mapped EXE/DLL/data regions by exact native path; use Copy report for PID/creation and coverage details. Mapped paths are heuristic (not File ID), not action targets and may miss aliases, hardlinks or replacements. Waiting, multiple-file and folder diagnostics remain handle-only. Single-file worker interruption can retain bounded historical initial observations when complete valid frames were received; they are not current holders. Grouped scans can still lose in-flight observations; see [known limitations](LIMITATIONS.md). Inaccessible processes, driver handles, share flags, remote filesystems and permissions may make the result incomplete.
 
 ## Features
 
@@ -138,3 +138,7 @@ The capabilities of the checked-out source are described above; see the linked r
 The [roadmap](../ROADMAP.md#product-first-delivery-priorities) defines delivery priorities and known product gaps. [Development instructions](../AGENTS.md) define the engineering strategy. LockHunter, PowerToys File Locksmith and other tools are reference points, not a feature-parity mandate or evidence of comparative performance.
 
 Since v0.5.4, in batch and folder reports, select a verified observed file after the report completes and choose **Inspect file** to open a new ordinary single-file scan of its current path. Prior observations, process selection and consent are not transferred. **Copy report** copies the displayed completed report. No action is performed by either button on a file or another process.
+
+### Mapped-file observations (single-file diagnostic)
+
+In ordinary context, a single explicit GUI scan and single-file `--diagnose` use the remaining original scan budget (up to six seconds for mapping) after the progressive handle scan. The copied report and schema-1 `mapping_observation` object distinguish exact native-path heuristic evidence, image and data **region** counts, and coverage counters. `action_authority:false`; these observations never enter `holders` or action selection. A null mapping object means not checked (wait/batch/folder); an incomplete/error object means unavailable or limited coverage, not absence. Elevation does not enable mapping; the ordinary-token mapping worker has query-only rights and no memory-content reads. If mapping cannot finish in the remaining budget, prior handle evidence remains. The Wait for handles button and CLI wait observe handle matches only, not mapped-file release. No deletion guarantee.

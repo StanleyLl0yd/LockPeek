@@ -110,6 +110,38 @@ try {
         $cliErr = Join-Path $root 'cli-errors.txt'
         $process.Dispose()
         $process = $null
+        $mappingOut = Join-Path $root 'mapping-cli.jsonl'
+        $mappingErr = Join-Path $root 'mapping-cli-errors.txt'
+        $arguments = @('--cli-mapping-fixture', ('"' + $appExe + '"'), ('"' + $first + '"'))
+        $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $mappingOut -RedirectStandardError $mappingErr -PassThru
+        if (!$process.WaitForExit(90000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw 'Ordinary mapped-file diagnostic CLI fixture exceeded deadline'
+        }
+        $mappingLines = @(Get-Content -LiteralPath $mappingOut -Encoding utf8)
+        $mappingLines | Write-Host
+        $mappingLines | Set-Content -LiteralPath ($Report + '.mapping.jsonl') -Encoding utf8
+        Get-Content -LiteralPath $mappingErr | Write-Host
+        if ($mappingLines.Count -ne 1 -or $process.ExitCode -notin @(0,1)) {
+            throw 'Actual product mapping CLI did not emit one observation'
+        }
+        $mappingRow = ConvertFrom-Json -InputObject $mappingLines[0]
+        $mapping = $mappingRow.mapping_observation
+        $mappedOwner = @($mapping.observations | Where-Object { $_.pid -eq $process.Id -and $_.creation -and $_.data_regions -gt 0 -and $_.image_regions -eq 0 })
+        if ($mappingRow.schema -ne 1 -or $mappingRow.path -cne $first -or
+            !$mappingRow.target_identity_known -or $mappingRow.lock_release_guaranteed -ne $false -or
+            !$mapping -or $mapping.match -cne 'exact_native_path_heuristic' -or
+            $mapping.action_authority -ne $false -or $mapping.win32_error -ne 0 -or
+            $mappedOwner.Count -ne 1 -or
+            @($mappingRow.holders | Where-Object { $_.pid -eq $process.Id }).Count -ne 0 -or
+            (($process.ExitCode -eq 1) -ne [bool]$mappingRow.incomplete) -or
+            (Get-FileHash -LiteralPath $first).Hash -cne $firstHash) {
+            throw 'Actual ordinary mapped-file CLI evidence, separation or content check failed'
+        }
+        Write-Host 'PASS: actual ordinary product mapping CLI reports retained data view separately from holders'
+        $process.Dispose()
+        $process = $null
         $arguments = @('--cli-owned-fixture', ('"' + $appExe + '"'), ('"' + $first + '"'),
             ('"' + $second + '"'), ('"' + $alias + '"'), ('"' + $missing + '"'))
         $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -Environment @{ TEMP = $temp; TMP = $temp } -RedirectStandardOutput $cliOut -RedirectStandardError $cliErr -PassThru

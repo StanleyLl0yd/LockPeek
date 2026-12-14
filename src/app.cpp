@@ -140,6 +140,7 @@ class App {
     bool regressionModalCompleted_ = false;
     bool regressionAppearanceCompleted_ = false;
     HANDLE regressionD3Owned_ = nullptr;
+    HANDLE regressionMappingOwned_ = nullptr;
     std::wstring regressionD3Path_;
     DWORD regressionD3Pid_ = 0;
     uint64_t regressionD3Creation_ = 0;
@@ -439,7 +440,7 @@ class App {
         EnableWindow(copy_, !selected_.empty() && !busy_);
         EnableWindow(elevate_, !busy_ && Ordinary());
         SetWindowTextW(wait_, waiting_ ? Text(L"Stop waiting", L"Остановить ожидание") :
-                                       Text(L"Wait for release", L"Ждать освобождения"));
+                                       Text(L"Wait for handles", L"Ждать закрытия"));
         std::wstring metrics;
         if (d3Executing_) metrics = Text(L"Completing confirmed close…", L"Подтверждённое завершение…");
         else if (d3Busy_) metrics = Text(L"Checking close prerequisites…", L"Проверка условий завершения…");
@@ -536,6 +537,9 @@ class App {
                 swprintf_s(number, L" (NTSTATUS 0x%08X)", result_.ntstatus);
                 summary += number;
             }
+        } else if (result_.hits.empty() && result_.mappingRequested && result_.mapping.count) {
+            summary = Text(L"Mapped-file path observations: ", L"Совпадений путей отображённых файлов: ") +
+                std::to_wstring(result_.mapping.count);
         } else if (result_.hits.empty() &&
                    DiagnosticIncomplete(result_)) {
             summary = Text(L"Scan incomplete: no confirmed matches",
@@ -554,6 +558,13 @@ class App {
                 std::to_wstring(result_.provisional.size()) +
                 Text(L". See copied report; no action targets.", L". См. копируемый отчёт; без действий.");
         }
+        if (result_.mappingRequested) {
+            details += Text(L" Mapped-file path observations: ", L" Совпадений путей отображённых файлов: ") +
+                std::to_wstring(result_.mapping.count) +
+                Text(L". See copied report; no action targets.", L". См. копируемый отчёт; без действий.");
+            if (MappingCoverageIncomplete(result_.mapping))
+                details += Text(L" Mapping coverage incomplete.", L" Охват отображений неполный.");
+        } else details += Text(L" Mapped files not checked.", L" Отображённые файлы не проверялись.");
         if (result_.inaccessible) {
             details += Text(L" Inaccessible processes: ", L" Нет доступа к процессам: ") +
                        std::to_wstring(result_.inaccessible);
@@ -702,6 +713,10 @@ class App {
             (!result_.targetIdentityAvailable || waitIdentity_.volume != result_.targetVolume ||
              waitIdentity_.fileId != result_.targetFileId))
             result_.provisional.clear();
+        if (waiting_) {
+            result_.mappingRequested = false;
+            result_.mapping = {};
+        }
         RefreshList();
         const auto observation = EvaluateWaitObservation(waiting_, hadMatches_, waitIdentity_, result_);
         if (observation == WaitObservation::Replaced) {
@@ -764,14 +779,14 @@ class App {
         const DWORD timerError = ArmTimer(kCompletionTimer, 200);
         if (timerError) { FailScanStart(timerError); return; }
         try {
-            thread_ = std::thread([this, destination, path = selected_, currentGeneration]() {
+            thread_ = std::thread([this, destination, path = selected_, currentGeneration, extended = !waiting_]() {
                 uint32_t error = 0;
                 try {
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
-                    auto scan = regressionCheck_ && !regressionD3Owned_ ?
-                        RegressionScan(path) : RunIsolatedScan(path, &stop_);
+                    auto scan = regressionCheck_ && !regressionD3Owned_ && !regressionMappingOwned_ ?
+                        RegressionScan(path) : (extended ? RunExtendedDiagnosticScan(path, &stop_) : RunIsolatedScan(path, &stop_));
 #else
-                    auto scan = RunIsolatedScan(path, &stop_);
+                    auto scan = extended ? RunExtendedDiagnosticScan(path, &stop_) : RunIsolatedScan(path, &stop_);
 #endif
                     std::lock_guard<std::mutex> lock(resultMutex_);
                     pendingResult_.Publish(currentGeneration, std::move(scan));
@@ -1217,6 +1232,7 @@ class App {
                        std::wstring(Text(L" | Service: ", L" | Служба: ")) + hit.service) + L"\r\n";
         }
         report += ProvisionalReport(result_, english_);
+        report += MappingReport(result_, english_);
         report += Text(L"Target file identity: ", L"Идентичность выбранного файла: ");
         report += result_.targetIdentityAvailable ?
             Text(L"verified in scan", L"подтверждена при проверке") :
@@ -1890,6 +1906,42 @@ class App {
         if (GetDlgItem(dialog, IDOK)) click(IDOK);
         else click(IDCANCEL);
     }
+    void RunMappingRegressionChecks(const std::wstring& path) {
+        auto check = regressionCheck_;
+        FILETIME created{}, exited{}, kernel{}, user{};
+        const DWORD pid = GetProcessId(regressionMappingOwned_);
+        const bool context = Ordinary() && pid &&
+            WaitForSingleObject(regressionMappingOwned_, 0) == WAIT_TIMEOUT &&
+            GetProcessTimes(regressionMappingOwned_, &created, &exited, &kernel, &user);
+        check(context, "mapping UI fixture uses ordinary retained owned process");
+        if (!context) return;
+        ULARGE_INTEGER stamp{};
+        stamp.LowPart = created.dwLowDateTime;
+        stamp.HighPart = created.dwHighDateTime;
+        Select(path);
+        if (!PumpRegressionCompletion(30000)) {
+            check(false, "mapping native scan completes"); return;
+        }
+        bool mapped = false, holder = false;
+        for (uint32_t i = 0; i < result_.mapping.count; ++i) {
+            const auto& row = result_.mapping.hits[i];
+            if (row.pid == pid && row.creation == stamp.QuadPart && row.dataRegions && !row.imageRegions)
+                mapped = true;
+        }
+        for (const auto& hit : result_.hits) if (hit.pid == pid) holder = true;
+        wchar_t details[1024]{};
+        GetWindowTextW(statusDetails_, details, static_cast<int>(std::size(details)));
+        check(result_.mappingRequested && !result_.mapping.error && mapped &&
+            std::wstring_view(details).find(Text(L"Mapped-file path observations:",
+                L"Совпадений путей отображённых файлов:")) != std::wstring_view::npos &&
+            Report().find(Text(L"Mapped images/data (exact native path; heuristic; not action targets)",
+                L"Отображённые EXE/DLL и данные (точный системный путь; эвристика; без действий)")) != std::wstring::npos &&
+            Report().find(L"PID " + std::to_wstring(pid) + L" |") != std::wstring::npos &&
+            IsWindowEnabled(copy_), "ordinary native mapping status and copied report identify owned mapped child");
+        check(!holder && ListView_GetItemCount(list_) == static_cast<int>(result_.hits.size()) &&
+            WaitForSingleObject(regressionMappingOwned_, 0) == WAIT_TIMEOUT,
+            "ordinary native mapping-only observation creates no actionable handle row");
+    }
     void RunD3RegressionChecks(const std::wstring& path) {
         auto check = regressionCheck_;
         const auto previous = LoadPreferences();
@@ -2139,6 +2191,11 @@ public:
         regressionCheck_ = check;
         return Run({}, SW_SHOWNORMAL, false);
     }
+    int RunMappingRegression(const std::wstring& path, HANDLE owned, void (*check)(bool, const char*)) {
+        regressionCheck_ = check;
+        regressionMappingOwned_ = owned;
+        return Run(path, SW_SHOWNORMAL, false);
+    }
     int RunD3Regression(const std::wstring& path, HANDLE owned, void (*check)(bool, const char*)) {
         regressionCheck_ = check;
         regressionD3Owned_ = owned;
@@ -2206,6 +2263,7 @@ public:
             ShowWindow(window_, SW_SHOWNORMAL);
             UpdateWindow(window_);
             if (regressionD3Owned_) RunD3RegressionChecks(initialFile);
+            else if (regressionMappingOwned_) RunMappingRegressionChecks(initialFile);
             else RunRegressionChecks();
             DestroyWindow(window_);
             MSG quit{};
@@ -2536,7 +2594,7 @@ private:
                 Text(L"Choose a file above or drop it onto the window.",
                      L"Выберите файл выше или перетащите его в окно."), SS_LEFT | SS_NOPREFIX, kStatusDetails);
             retry_ = Make(L"BUTTON", Text(L"Scan again", L"Проверить снова"), WS_TABSTOP | BS_OWNERDRAW, kRetry);
-            wait_ = Make(L"BUTTON", Text(L"Wait for release", L"Ждать освобождения"), WS_TABSTOP | BS_OWNERDRAW, kWait);
+            wait_ = Make(L"BUTTON", Text(L"Wait for handles", L"Ждать закрытия"), WS_TABSTOP | BS_OWNERDRAW, kWait);
             copy_ = Make(L"BUTTON", Text(L"Copy report", L"Копировать отчёт"), WS_TABSTOP | BS_OWNERDRAW, kCopy);
             deleteProbeButton_ = Make(L"BUTTON", Text(L"DELETE access", L"DELETE-доступ"),
                                       WS_TABSTOP | BS_OWNERDRAW, kDeleteProbeButton);
@@ -2781,6 +2839,10 @@ int RunApplication(HINSTANCE instance, const std::wstring& initialFile, int show
 int RunUiCompletionRegression(HINSTANCE instance, void (*check)(bool, const char*)) {
     App app(instance);
     return app.RunRegression(check);
+}
+int RunUiMappingRegression(HINSTANCE instance, const std::wstring& path, HANDLE owned, void (*check)(bool, const char*)) {
+    App app(instance);
+    return app.RunMappingRegression(path, owned, check);
 }
 int RunUiD3Regression(HINSTANCE instance, const std::wstring& path, HANDLE owned, void (*check)(bool, const char*)) {
     App app(instance);
