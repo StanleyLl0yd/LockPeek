@@ -11,7 +11,7 @@ namespace lockpeek {
 constexpr bool DiagnosticIncomplete(const ScanResult& r) noexcept {
     return !r.provisional.empty() || r.partial || r.truncated || r.timeout || r.canceled ||
            r.win32Error || r.ntstatus || r.inaccessible || r.uninspectable ||
-           r.skippedPathQueries;
+           r.skippedPathQueries || (r.mappingRequested && MappingCoverageIncomplete(r.mapping));
 }
 inline std::wstring DiagnosticReasons(const ScanResult& r, bool english) {
     std::wstring reasons;
@@ -27,6 +27,7 @@ inline std::wstring DiagnosticReasons(const ScanResult& r, bool english) {
     if (r.uninspectable) add(L"unverified accessible candidates", L"непроверенные доступные кандидаты");
     if (r.skippedPathQueries) add(L"path lookups skipped", L"запросы пути пропущены");
     if (!r.provisional.empty()) add(L"unconfirmed initial observations", L"неподтверждённые первоначальные наблюдения");
+    if (r.mappingRequested && MappingCoverageIncomplete(r.mapping)) add(L"mapped-file observation incomplete", L"неполная проверка отображённых файлов");
     if (r.partial && reasons.empty()) add(L"other incomplete evidence", L"другие неполные данные");
     return reasons;
 }
@@ -44,6 +45,36 @@ inline std::wstring ProvisionalReport(const ScanResult& r, bool english) {
     }
     report += text(L"Not confirmed by the final scan; the process or file may have changed.\r\n",
                    L"Не подтверждены окончательной проверкой; процесс или файл могли измениться.\r\n");
+    return report;
+}
+inline std::wstring MappingReport(const ScanResult& r, bool english) {
+    const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
+    if (!r.mappingRequested) return text(L"Mapped files: not checked in this scan.\r\n",
+                                         L"Отображённые файлы: в этой проверке не проверялись.\r\n");
+    const auto& m = r.mapping;
+    std::wstring report = text(L"Mapped images/data (exact native path; heuristic; not action targets): ",
+                               L"Отображённые EXE/DLL и данные (точный системный путь; эвристика; без действий): ");
+    const bool interrupted = r.canceled || r.timeout;
+    report += std::to_wstring(interrupted ? 0u : m.count) + L"\r\n";
+    if (!interrupted) for (uint32_t i = 0; i < m.count; ++i) {
+        const auto& hit = m.hits[i];
+        report += L"  PID " + std::to_wstring(hit.pid) +
+            text(L" | creation ", L" | время создания ") + std::to_wstring(hit.creation) +
+            text(L" | image regions ", L" | области EXE/DLL ") + std::to_wstring(hit.imageRegions) +
+            text(L" | data regions ", L" | области данных ") + std::to_wstring(hit.dataRegions) + L"\r\n";
+    }
+    report += text(L"Mapping coverage: visited/observed list ", L"Охват отображений: обработано/в списке ") +
+        std::to_wstring(m.visited) + L"/" + std::to_wstring(m.requested) +
+        text(L"; unavailable/unstable/incomplete processes ", L"; недоступные/изменившиеся/неполные процессы ") +
+        std::to_wstring(m.unavailable) + L"/" + std::to_wstring(m.unstable) + L"/" +
+        std::to_wstring(m.incompleteProcesses) +
+        text(L"; uncertain names ", L"; неопределённые имена ") + std::to_wstring(m.uncertain) + L"\r\n";
+    if (m.error) report += text(L"Mapping Win32 error: ", L"Ошибка Windows при проверке отображений: ") +
+        std::to_wstring(m.error) + L"\r\n";
+    if (interrupted || MappingCoverageIncomplete(m))
+        report += text(L"Mapping observation incomplete.\r\n", L"Проверка отображений неполная.\r\n");
+    report += text(L"Counts are memory regions, not handles. Aliases, hardlinks and replacements can be missed or misattributed; no file identity or deletion guarantee.\r\n",
+                   L"Числа обозначают области памяти, а не дескрипторы. Алиасы, жёсткие ссылки и замены могут быть пропущены или неверно сопоставлены; идентичность файла и удаление не гарантируются.\r\n");
     return report;
 }
 inline bool RecordedImageAvailable(const Hit& hit) noexcept {
