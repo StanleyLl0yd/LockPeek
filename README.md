@@ -17,15 +17,15 @@ A free, portable native Windows utility for finding processes with open handles 
 
 - Native C++23/Win32, portable, Russian and English, light/dark appearance and Explorer integration.
 - File ID matches or explicitly heuristic path matches, process metadata and service information where obtainable.
-- Bounded single-file, multi-file and direct-folder diagnostics, copied reports and read-only JSON Lines CLI.
+- Bounded single-file, multi-file and direct-folder diagnostics, copied reports and read-only JSON Lines CLI. Single-file scans retain bounded unconfirmed initial observations when interrupted.
 - Optional waiting and notifications, explicit non-mutating DELETE-access check, default-off confirmed termination of one eligible ordinary application.
 - No installer, background service, driver, application telemetry or dedicated network client.
 
 ## Important limitations
 
-An open handle does **not** prove a deletion lock. The current scanner does not separately enumerate executable images, loaded DLLs or file-backed memory mappings whose original file handles have closed. Inaccessible processes and uninspectable handles can hide evidence. If a worker is interrupted before returning its final result, in-flight observations may be lost; an empty or interrupted result is not proof of release. Forced termination can lose data and does not guarantee deletion. D4 foreign-handle closure is not shipped.
+An open handle does **not** prove a deletion lock. The current scanner does not separately enumerate executable images, loaded DLLs or file-backed memory mappings whose original file handles have closed. Inaccessible processes and uninspectable handles can hide evidence. An interrupted single-file scan can retain up to 128 historical initial observations, separately from confirmed holders; unsent observations and in-flight grouped results can still be lost. An empty or interrupted result is not proof of release. Forced termination can lose data and does not guarantee deletion. D4 foreign-handle closure is not shipped.
 
-See [known limitations](docs/LIMITATIONS.md) and [roadmap](ROADMAP.md). Comprehensive mapping detection and progressive fault-tolerant diagnostics are the next priorities.
+See [known limitations](docs/LIMITATIONS.md) and [roadmap](ROADMAP.md). Comprehensive mapping detection follows qualified progressive diagnostic retention.
 
 ## Documentation
 

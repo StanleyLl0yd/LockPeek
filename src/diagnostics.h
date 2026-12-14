@@ -9,7 +9,7 @@ namespace lockpeek {
 // Report the same uncertainty for every presentation, including counter-only
 // partial observations and cancellation. Target identity is reported separately.
 constexpr bool DiagnosticIncomplete(const ScanResult& r) noexcept {
-    return r.partial || r.truncated || r.timeout || r.canceled ||
+    return !r.provisional.empty() || r.partial || r.truncated || r.timeout || r.canceled ||
            r.win32Error || r.ntstatus || r.inaccessible || r.uninspectable ||
            r.skippedPathQueries;
 }
@@ -26,8 +26,25 @@ inline std::wstring DiagnosticReasons(const ScanResult& r, bool english) {
     if (r.inaccessible) add(L"inaccessible processes", L"недоступные процессы");
     if (r.uninspectable) add(L"unverified accessible candidates", L"непроверенные доступные кандидаты");
     if (r.skippedPathQueries) add(L"path lookups skipped", L"запросы пути пропущены");
+    if (!r.provisional.empty()) add(L"unconfirmed initial observations", L"неподтверждённые первоначальные наблюдения");
     if (r.partial && reasons.empty()) add(L"other incomplete evidence", L"другие неполные данные");
     return reasons;
+}
+inline std::wstring ProvisionalReport(const ScanResult& r, bool english) {
+    if (r.provisional.empty()) return {};
+    const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
+    std::wstring report = text(L"Unconfirmed initial observations (historical; not action targets): ",
+                               L"Неподтверждённые первоначальные наблюдения (исторические; без действий): ");
+    report += std::to_wstring(r.provisional.size()) + L"\r\n";
+    for (const auto& hit : r.provisional) {
+        report += L"  PID " + std::to_wstring(hit.pid) +
+                  text(L" | creation ", L" | время создания ") + std::to_wstring(hit.creation) +
+                  (hit.match == Match::FileId ? text(L" | initial File ID", L" | первоначальный File ID") :
+                   text(L" | initial heuristic path", L" | первоначальный путь (эвристика)")) + L"\r\n";
+    }
+    report += text(L"Not confirmed by the final scan; the process or file may have changed.\r\n",
+                   L"Не подтверждены окончательной проверкой; процесс или файл могли измениться.\r\n");
+    return report;
 }
 inline bool RecordedImageAvailable(const Hit& hit) noexcept {
     return hit.pid != 0 && hit.creation != 0 && !hit.image.empty();
@@ -116,7 +133,7 @@ inline std::wstring DeleteProbeDescription(const DeleteProbeResult& probe, bool 
 
 inline std::optional<D3Selection> D3SelectionFor(const ScanResult& result, size_t index,
                                                   uint64_t generation, DWORD self) noexcept {
-    if (!generation || index >= result.hits.size() || !result.targetIdentityAvailable ||
+    if (!generation || index >= result.hits.size() || !result.provisional.empty() || !result.targetIdentityAvailable ||
         result.win32Error || result.ntstatus || result.timeout || result.canceled ||
         !std::any_of(result.targetFileId.begin(), result.targetFileId.end(), [](uint8_t b) { return b != 0; }))
         return {};

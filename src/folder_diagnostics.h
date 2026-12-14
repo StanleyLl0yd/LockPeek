@@ -42,6 +42,7 @@ inline void ReconcileFolderObservation(ScanResult& result, const WireFolder& wir
         result.targetVolume == wire.volume && result.targetFileId == wire.entries[index].fileId)
         return;
     result.hits.clear();
+    result.provisional.clear();
     result.targetIdentityAvailable = false;
     result.targetVolume = 0;
     result.targetFileId = {};

@@ -148,7 +148,18 @@ std::string DiagnosticJsonLine(size_t index, std::wstring_view path,
     out += ",\"canceled\":"; Bool(out, result.canceled);
     const bool interrupted = result.canceled || result.timeout;
     out += ",\"holders_omitted_due_to_interruption\":"; Bool(out, interrupted);
-    out += ",\"lock_release_guaranteed\":false,\"holders\":[";
+    out += ",\"provisional_observations\":[";
+    bool firstProvisional = true;
+    for (const auto& hit : result.provisional) {
+        if (!firstProvisional) out += ',';
+        firstProvisional = false;
+        out += "{\"pid\":" + std::to_string(hit.pid) + ",\"creation\":";
+        NumberString(out, hit.creation);
+        out += ",\"initial_match\":\"";
+        out += hit.match == Match::FileId ? "file_id" : "path_heuristic";
+        out += "\",\"confirmed\":false}";
+    }
+    out += "],\"lock_release_guaranteed\":false,\"holders\":[";
     if (interrupted) { out += "]}\n"; return out; }
     bool first = true;
     for (const auto& hit : result.hits) {
@@ -183,7 +194,7 @@ DWORD ParseDiagnosticWaitMs(std::wstring_view seconds) noexcept {
 DiagnosticWaitObservation EvaluateDiagnosticWait(const TargetIdentity* expected,
                                                   const ScanResult& result) noexcept {
     if (result.canceled || result.timeout || result.win32Error || result.ntstatus ||
-        !DiagnosticIdentityKnown(result)) return DiagnosticWaitObservation::Unavailable;
+        !result.provisional.empty() || !DiagnosticIdentityKnown(result)) return DiagnosticWaitObservation::Unavailable;
     if (expected && (expected->volume != result.targetVolume || expected->fileId != result.targetFileId))
         return DiagnosticWaitObservation::Changed;
     if (!result.hits.empty()) return DiagnosticWaitObservation::Continue;
@@ -212,8 +223,10 @@ int RunBoundedWait(HANDLE output, const std::wstring& path, DWORD durationMs, UL
         // Even a canceled/failed scan must not attribute another file's
         // holders to the pinned identity.
         if (!DiagnosticIdentityKnown(result) ||
-            (pinned && (expected.volume != result.targetVolume || expected.fileId != result.targetFileId)))
+            (pinned && (expected.volume != result.targetVolume || expected.fileId != result.targetFileId))) {
             result.hits.clear();
+            result.provisional.clear();
+        }
         if (expired() || Canceled()) {
             result.partial = result.canceled = true;
             result.timeout = result.timeout || expired();
@@ -228,6 +241,7 @@ int RunBoundedWait(HANDLE output, const std::wstring& path, DWORD durationMs, UL
         if (observation == DiagnosticWaitObservation::Changed) {
             result.partial = true;
             result.hits.clear(); // never attribute replacement-file holders to the pinned file
+            result.provisional.clear();
             outcome = "target_changed";
             break;
         }

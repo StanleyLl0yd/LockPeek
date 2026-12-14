@@ -681,6 +681,7 @@ struct BatchState {
                     if (hit.serviceMetadataUnavailable) line += Text(L" [service information unavailable]", L" [сведения о службах недоступны]");
                     line += L"\r\n";
                 }
+                line += ProvisionalReport(result, english);
                 std::lock_guard lock(mutex);
                 report += line;
                 allComplete = allComplete && complete;
