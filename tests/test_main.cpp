@@ -338,7 +338,7 @@ void OwnedMappedPathTests() {
           "isolated mapping transport refuses exhausted enclosing deadline");
     constexpr wchar_t mappingFault[] = L"LOCKPEEK_TEST_MAPPING_FAULT";
     struct ClearMappingFault { ~ClearMappingFault() { SetEnvironmentVariableW(L"LOCKPEEK_TEST_MAPPING_FAULT", nullptr); } } clearMappingFault;
-    for (const auto* fault : {L"short", L"oversized", L"malformed", L"abnormal", L"hang"}) {
+    for (const auto* fault : {L"short", L"oversized", L"malformed", L"empty", L"foreign", L"abnormal", L"hang"}) {
         if (!SetEnvironmentVariableW(mappingFault, fault)) {
             Check(false, "set owned mapping transport fault fixture"); break;
         }
@@ -4313,9 +4313,17 @@ int wmain(int argc, wchar_t** argv) {
             const std::wstring_view mode(fault);
             if (mode == L"hang") { Sleep(60000); return 5; }
             if (mode == L"abnormal") return 5;
-            if (mode == L"short" || mode == L"oversized" || mode == L"malformed") {
+            if (mode == L"short" || mode == L"oversized" || mode == L"malformed" ||
+                mode == L"empty" || mode == L"foreign") {
+                lockpeek::MappingSweep fake{};
+                if (mode == L"foreign") {
+                    fake.requested = fake.visited = fake.inspected = 1;
+                    fake.regions = fake.candidates = fake.nameQueries = 1;
+                    fake.matchedProcesses = fake.count = 1;
+                    fake.hits[0] = {1, 0xffffffffu, 0, 1};
+                }
                 lockpeek::MappingWire wire{};
-                if (!lockpeek::EncodeMappingWire(lockpeek::MappingSweep{}, wire)) return 5;
+                if (!lockpeek::EncodeMappingWire(fake, wire)) return 5;
                 if (mode == L"malformed") wire[0] = 0;
                 std::array<std::byte, sizeof(wire) + 1> bytes{};
                 std::memcpy(bytes.data(), wire.data(), sizeof(wire));

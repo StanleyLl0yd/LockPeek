@@ -2301,8 +2301,11 @@ MappingSweep RunIsolatedMappingTest(const std::wstring& filename, const TargetId
     MappingSweep result{};
     if (!DecodeMappingWire(std::as_bytes(std::span{wire}), result))
         return MappingFailure(ERROR_INVALID_DATA);
-    if (result.requested > 1 || (result.count && result.hits[0].pid != ownedPid))
+    if (result.requested > 1 || (!result.error && result.requested != 1) ||
+        (result.flags & MappingSnapshotIncomplete) ||
+        (result.count && result.hits[0].pid != ownedPid))
         return MappingFailure(ERROR_INVALID_DATA);
+    if (result.error) return MappingFailure(result.error, result.flags & (MappingTimedOut | MappingCanceled));
     return result;
 }
 #endif
