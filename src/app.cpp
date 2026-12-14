@@ -1923,12 +1923,24 @@ class App {
         if (!PumpRegressionCompletion(30000)) {
             check(false, "mapping native scan completes"); return;
         }
-        bool mapped = false, holder = false;
+        bool mapped = false, holder = false, named = false;
+        std::wstring executable(32768, L'\0');
+        DWORD length = static_cast<DWORD>(executable.size());
+        const bool imageKnown = QueryFullProcessImageNameW(regressionMappingOwned_, 0,
+            executable.data(), &length) && length && length < executable.size();
+        if (imageKnown) executable.resize(length);
+        else executable.clear();
+        const auto slash = executable.find_last_of(L"\\/");
+        const auto expectedName = executable.substr(slash == std::wstring::npos ? 0 : slash + 1);
         for (uint32_t i = 0; i < result_.mapping.count; ++i) {
             const auto& row = result_.mapping.hits[i];
-            if (row.pid == pid && row.creation == stamp.QuadPart && row.dataRegions && !row.imageRegions)
+            if (row.pid == pid && row.creation == stamp.QuadPart && row.dataRegions && !row.imageRegions) {
                 mapped = true;
+                named = imageKnown && !expectedName.empty() && MappingProcessName(result_, i) == expectedName;
+            }
         }
+        check(named && Report().find(expectedName) != std::wstring::npos,
+              "ordinary native mapping report names the exact owned executable");
         for (const auto& hit : result_.hits) if (hit.pid == pid) holder = true;
         wchar_t details[1024]{};
         GetWindowTextW(statusDetails_, details, static_cast<int>(std::size(details)));

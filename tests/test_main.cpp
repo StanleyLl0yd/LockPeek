@@ -591,9 +591,16 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
           "ordinary mapped data report attributes executable basename to exact owned process identity");
     const auto nameFault = L"LOCKPEEK_TEST_MAPPING_NAMES_FAULT";
     struct ClearNameFault { const wchar_t* name; ~ClearNameFault() { SetEnvironmentVariableW(name, nullptr); } } clearNameFault{nameFault};
-    Check(SetEnvironmentVariableW(nameFault, L"hang") != FALSE, "set owned optional mapping name timeout fixture");
+    const auto faultEventName = L"Local\\LockPeekMappingNamesFault-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    const Handle faultStarted(CreateEventW(nullptr, TRUE, FALSE, faultEventName.c_str()));
+    const bool freshFaultEvent = faultStarted.good() && GetLastError() != ERROR_ALREADY_EXISTS;
+    Check(freshFaultEvent && SetEnvironmentVariableW(nameFault, faultEventName.c_str()) != FALSE,
+          "set owned optional mapping name timeout fixture");
     const auto unnamed = RunExtendedDiagnosticScan(files.data, nullptr);
     SetEnvironmentVariableW(nameFault, nullptr);
+    Check(freshFaultEvent && WaitForSingleObject(faultStarted.get(), 0) == WAIT_OBJECT_0,
+          "actual optional mapping name worker reached owned hang fixture");
     bool retained = false;
     for (uint32_t i = 0; i < unnamed.mapping.count; ++i)
         if (unnamed.mapping.hits[i].pid == child.pid &&
@@ -4532,10 +4539,13 @@ int wmain(int argc, wchar_t** argv) {
         return lockpeek::RunScanWorker(argv[2]);
     }
     if (argc == 3 && std::wstring_view(argv[1]) == L"--mapping-names-worker") {
-        wchar_t fault[16]{};
+        wchar_t fault[128]{};
         const auto length = GetEnvironmentVariableW(L"LOCKPEEK_TEST_MAPPING_NAMES_FAULT", fault,
             static_cast<DWORD>(std::size(fault)));
-        if (length && length < std::size(fault) && std::wstring_view(fault) == L"hang") {
+        if (length && length < std::size(fault) &&
+            std::wstring_view(fault).starts_with(L"Local\\LockPeekMappingNamesFault-")) {
+            const Handle started(OpenEventW(EVENT_MODIFY_STATE, FALSE, fault));
+            if (!started.good() || !SetEvent(started.get())) return 5;
             Sleep(60000); return 5;
         }
         return lockpeek::RunMappingNamesWorker(argv[2]);
