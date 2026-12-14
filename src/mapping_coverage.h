@@ -35,6 +35,8 @@ constexpr bool ValidMappingSweep(const MappingSweep& s) noexcept {
         s.incompleteProcesses > s.inspected || s.regions > kMappingRegionLimit ||
         s.candidates > s.regions || s.uncertain > s.nameQueries ||
         uint64_t{s.nameQueries} + s.reusedNames != s.candidates ||
+        (s.reusedNames && s.nameQueries == s.uncertain) ||
+        (!s.inspected && !s.unstable && s.regions) ||
         s.matchedProcesses > s.inspected ||
         s.count != (s.matchedProcesses < kMappingHitLimit ? s.matchedProcesses : kMappingHitLimit) ||
         ((s.flags & MappingTruncated) != 0) != (s.matchedProcesses > kMappingHitLimit) ||

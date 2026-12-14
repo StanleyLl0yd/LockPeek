@@ -1,6 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
-#include "../src/mapping_coverage.h"
+#include "../src/mapping_wire.h"
 #include <cstdio>
 
 int MappingCoverageContractTests() {
@@ -32,6 +32,47 @@ int MappingCoverageContractTests() {
     check(!ValidMappingSweep(bad), "mapping coverage rejects overflowing name-query counts");
     bad = valid; bad.uncertain = 4;
     check(!ValidMappingSweep(bad), "mapping coverage never treats cached results as query failures");
+    bad = valid; bad.uncertain = bad.nameQueries;
+    check(!ValidMappingSweep(bad), "mapping coverage refuses cache reuse without a known query");
+    MappingSweep noProcess{};
+    noProcess.regions = 1;
+    check(!ValidMappingSweep(noProcess), "mapping coverage refuses regions without an inspected or unstable process");
+    MappingWire wire{};
+    MappingSweep decoded{};
+    valid.hits[0].creation = 0x123456789abcdef0ull;
+    check(EncodeMappingWire(valid, wire) &&
+          DecodeMappingWire(std::as_bytes(std::span{wire}), decoded) &&
+          decoded.hits[0] == valid.hits[0] && decoded.nameQueries == valid.nameQueries &&
+          decoded.reusedNames == valid.reusedNames && decoded.uncertain == valid.uncertain,
+          "mapping IPC round trip preserves counters and full process creation identity");
+    const auto encoded = wire;
+    const auto bytes = std::as_bytes(std::span{wire});
+    bool prefixesRejected = true;
+    for (size_t length = 0; length < bytes.size(); ++length) {
+        decoded = valid;
+        if (DecodeMappingWire(bytes.first(length), decoded) || decoded.count ||
+            decoded.hits[0] != MappingProcessHit{}) prefixesRejected = false;
+    }
+    check(prefixesRejected, "mapping IPC rejects every truncated prefix and clears old observations");
+    std::array<std::byte, sizeof(MappingWire) + 1> trailing{};
+    std::memcpy(trailing.data(), bytes.data(), bytes.size());
+    check(!DecodeMappingWire(trailing, decoded), "mapping IPC rejects trailing bytes");
+    const auto rejects = [&](size_t index, uint32_t value) {
+        wire = encoded; wire[index] = value; decoded = valid;
+        return !DecodeMappingWire(std::as_bytes(std::span{wire}), decoded) &&
+            !decoded.count && decoded.hits[0] == MappingProcessHit{};
+    };
+    check(rejects(0, 0) && rejects(1, 0), "mapping IPC rejects unknown version or size");
+    check(rejects(15, 0xffffffffu) && rejects(16, 32),
+          "mapping IPC rejects oversized hit count and unknown flags");
+    check(rejects(kMappingWireHeaderWords + 2, 0) &&
+          rejects(kMappingWireHeaderWords + kMappingWireHitWords + 2, 99),
+          "mapping IPC rejects invalid declared identity and hidden unused rows");
+    check(rejects(12, 0xffffffffu) && rejects(13, 0xffffffffu),
+          "mapping IPC rejects malformed name accounting");
+    bad = valid; bad.count = 0xffffffffu;
+    check(!EncodeMappingWire(bad, wire) && wire == MappingWire{},
+          "mapping IPC refuses invalid producer data without emitting observations");
     MappingNameCache cache;
     bool matched = false;
     cache.remember(0x1000, 0x1000, 0x2000, MEM_IMAGE, true);
