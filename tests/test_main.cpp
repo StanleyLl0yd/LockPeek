@@ -4073,11 +4073,26 @@ int ExplorerMenuFixture(const std::wstring& exe) {
 int DiagnosticOwnedFixture(wchar_t** argv) {
     using namespace lockpeek;
     if (RequireOrdinaryToken() != ERROR_SUCCESS) return 20;
-    const Handle first(CreateFileW(argv[3], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    const Handle second(CreateFileW(argv[4], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    if (!first.good() || !second.good()) return 21;
+    const bool mapping = std::wstring_view(argv[1]) == L"--cli-mapping-fixture";
+    const Handle first(mapping ? nullptr : CreateFileW(argv[3], GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    const Handle second(mapping ? nullptr : CreateFileW(argv[4], GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    struct MappingView {
+        void* view = nullptr;
+        ~MappingView() { if (view) UnmapViewOfFile(view); }
+    } retained;
+    if (mapping) {
+        const Handle data(CreateFileW(argv[3], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
+            FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!data.good()) return 21;
+        const Handle section(CreateFileMappingW(data.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+        if (!section.good()) return 21;
+        retained.view = MapViewOfFile(section.get(), FILE_MAP_READ, 0, 0, 0);
+        if (!retained.view) return 21;
+    } else if (!first.good() || !second.good()) return 21;
     const bool routing = std::wstring_view(argv[1]) == L"--cli-owned-fixture";
     const auto eventPrefix = L"Local\\LockPeekGroupFixture-" +
         std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
@@ -4156,7 +4171,8 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
     const bool folder = std::wstring_view(argv[1]) == L"--cli-folder-fixture";
     const bool wait = std::wstring_view(argv[1]) == L"--cli-wait-fixture";
     std::wstring command = QuoteArgument(argv[2]) + (folder ? L" --diagnose-folder" : wait ? L" --wait-file" : L" --diagnose");
-    if (wait) command += L" " + QuoteArgument(argv[5]) + L" " + QuoteArgument(argv[3]);
+    if (mapping) command += L" " + QuoteArgument(argv[3]);
+    else if (wait) command += L" " + QuoteArgument(argv[5]) + L" " + QuoteArgument(argv[3]);
     else if (folder) command += L" " + QuoteArgument(argv[5]);
     else for (int i = 3; i <= 6; ++i) command += L" " + QuoteArgument(argv[i]);
     PROCESS_INFORMATION pi{};
@@ -4181,7 +4197,8 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
 int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wstring_view(argv[1]) == L"--explorer-menu-fixture")
         return ExplorerMenuFixture(argv[2]);
-    if ((argc == 7 && std::wstring_view(argv[1]) == L"--cli-owned-fixture") ||
+    if ((argc == 4 && std::wstring_view(argv[1]) == L"--cli-mapping-fixture") ||
+        (argc == 7 && std::wstring_view(argv[1]) == L"--cli-owned-fixture") ||
         (argc == 6 && (std::wstring_view(argv[1]) == L"--cli-folder-fixture" ||
                        std::wstring_view(argv[1]) == L"--cli-wait-fixture")))
         return DiagnosticOwnedFixture(argv);
