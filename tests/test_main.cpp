@@ -2,7 +2,7 @@
 #define NOMINMAX
 #include "../src/scanner.h"
 #include "../src/mapping_scan.h"
-#include "../src/mapping_coverage.h"
+#include "../src/mapping_wire.h"
 #include "../src/version.h"
 #include "../src/settings.h"
 #include "../src/placement.h"
@@ -312,6 +312,45 @@ void OwnedMappedPathTests() {
         return seen.dataMatches;
     };
     Check(originalIdentityKnown, "owned mapping fixture has a File ID for alias comparison");
+    TargetIdentity expected{};
+    expected.volume = originalId.VolumeSerialNumber;
+    std::memcpy(expected.fileId.data(), originalId.FileId.Identifier, expected.fileId.size());
+    const auto pid = static_cast<uint32_t>(GetCurrentProcessId());
+    const auto isolated = RunIsolatedMappingTest(temporary, expected, pid,
+        GetTickCount64() + kMappingSweepBudgetMs);
+    Check(ValidMappingSweep(isolated) && !isolated.error && isolated.count == 1 &&
+          isolated.hits[0].pid == pid && isolated.hits[0].creation &&
+          isolated.hits[0].dataRegions > 0 && !isolated.hits[0].imageRegions,
+          "actual isolated mapping worker observes owned retained data without source handles");
+    auto wrong = expected;
+    wrong.fileId[0] ^= 1;
+    const auto changed = RunIsolatedMappingTest(temporary, wrong, pid,
+        GetTickCount64() + kMappingSweepBudgetMs);
+    Check(changed.error && !changed.count && ValidMappingSweep(changed),
+          "isolated mapping worker rejects mismatched requested File ID");
+    volatile LONG canceledWorker = 1;
+    const auto canceledReply = RunIsolatedMappingTest(temporary, expected, pid,
+        GetTickCount64() + kMappingSweepBudgetMs, &canceledWorker);
+    Check(canceledReply.error == ERROR_CANCELLED && canceledReply.flags == MappingCanceled &&
+          !canceledReply.count, "isolated mapping transport refuses preexisting cancellation");
+    const auto expired = RunIsolatedMappingTest(temporary, expected, pid, GetTickCount64());
+    Check(expired.error == ERROR_TIMEOUT && expired.flags == MappingTimedOut && !expired.count,
+          "isolated mapping transport refuses exhausted enclosing deadline");
+    constexpr wchar_t mappingFault[] = L"LOCKPEEK_TEST_MAPPING_FAULT";
+    struct ClearMappingFault { ~ClearMappingFault() { SetEnvironmentVariableW(L"LOCKPEEK_TEST_MAPPING_FAULT", nullptr); } } clearMappingFault;
+    for (const auto* fault : {L"short", L"oversized", L"malformed", L"abnormal", L"hang"}) {
+        if (!SetEnvironmentVariableW(mappingFault, fault)) {
+            Check(false, "set owned mapping transport fault fixture"); break;
+        }
+        const auto reply = RunIsolatedMappingTest(temporary, expected, pid,
+            GetTickCount64() + (std::wstring_view(fault) == L"hang" ? 1000 : kMappingSweepBudgetMs));
+        const auto mode = std::wstring_view(fault);
+        Check(ValidMappingSweep(reply) && !reply.count &&
+              (mode == L"hang" ? reply.error == ERROR_TIMEOUT && reply.flags == MappingTimedOut :
+               mode == L"abnormal" ? reply.error == ERROR_GEN_FAILURE : reply.error == ERROR_INVALID_DATA),
+              "isolated mapping transport rejects owned fault without retaining rows");
+    }
+    SetEnvironmentVariableW(mappingFault, nullptr);
     const auto aliasPath = std::wstring(temporary) + L"-alias";
     if (CreateHardLinkW(aliasPath.c_str(), temporary, nullptr)) {
         cleanup.alias = aliasPath;
@@ -4227,6 +4266,30 @@ int wmain(int argc, wchar_t** argv) {
         }
         return lockpeek::RunScanWorker(argv[2]);
     }
+    if (argc == 6 && std::wstring_view(argv[1]) == L"--mapping-test-worker") {
+        wchar_t fault[32]{};
+        const auto n = GetEnvironmentVariableW(L"LOCKPEEK_TEST_MAPPING_FAULT", fault,
+            static_cast<DWORD>(std::size(fault)));
+        if (n && n < std::size(fault)) {
+            const std::wstring_view mode(fault);
+            if (mode == L"hang") { Sleep(60000); return 5; }
+            if (mode == L"abnormal") return 5;
+            if (mode == L"short" || mode == L"oversized" || mode == L"malformed") {
+                lockpeek::MappingWire wire{};
+                if (!lockpeek::EncodeMappingWire(lockpeek::MappingSweep{}, wire)) return 5;
+                if (mode == L"malformed") wire[0] = 0;
+                std::array<std::byte, sizeof(wire) + 1> bytes{};
+                std::memcpy(bytes.data(), wire.data(), sizeof(wire));
+                DWORD size = static_cast<DWORD>(sizeof(wire));
+                if (mode == L"short") --size;
+                if (mode == L"oversized") ++size;
+                DWORD written = 0;
+                return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), bytes.data(), size, &written, nullptr) &&
+                    written == size ? 0 : 6;
+            }
+        }
+        return lockpeek::RunMappingTestWorker(argv[2], argv[3], argv[4], argv[5]);
+    }
     if (argc == 5 && std::wstring_view(argv[1]) == L"--hold-mapping")
         return HoldMappedFile(argv[2], argv[3], argv[4]);
     if ((argc == 5 || argc == 6) && std::wstring(argv[1]) == L"--hold") {
@@ -4236,6 +4299,7 @@ int wmain(int argc, wchar_t** argv) {
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_DELETE_PROBE_FAULT", nullptr);
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SERVICE_FAULT", nullptr);
+    SetEnvironmentVariableW(L"LOCKPEEK_TEST_MAPPING_FAULT", nullptr);
     UnitTests();
     failures += ScanProgressContractTests();
     failures += MappingCoverageContractTests();

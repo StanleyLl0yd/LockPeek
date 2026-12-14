@@ -2,6 +2,9 @@
 #include "mapping_coverage.h"
 #include <cstddef>
 #include <cstring>
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+#include "scanner.h"
+#endif
 
 namespace lockpeek {
 inline constexpr uint32_t kMappingWireMagic = 0x314d504c; // LPM1
@@ -53,4 +56,11 @@ inline bool DecodeMappingWire(std::span<const std::byte> bytes, MappingSweep& ou
     out = s;
     return true;
 }
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+// Only the QA runner dispatches this isolated worker until product qualification.
+MappingSweep RunIsolatedMappingTest(const std::wstring& filename, const TargetIdentity& expected,
+    uint32_t ownedPid, ULONGLONG deadline, const volatile LONG* cancel = nullptr);
+int RunMappingTestWorker(const std::wstring& filename, std::wstring_view identity,
+    std::wstring_view pid, std::wstring_view deadline);
+#endif
 }
