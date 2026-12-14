@@ -1142,7 +1142,19 @@ void DiagnosticCliTests() {
           "interrupted CLI and bilingual report separate historical initial observations");
     Check(!NoMatchingHandlesObserved(observed) && !DiagnosticComplete(observed),
           "historical observations cannot establish complete absence");
+    Check(retainedJson.find("\"provisional_target_identity\":null") != std::string::npos,
+          "single-file history does not invent a pinned group identity");
+    observed.targetIdentityAvailable = false;
+    observed.provisionalIdentity = TargetIdentity{42, {1}};
+    const auto groupHistoryJson = DiagnosticJsonLine(0, paths[0], observed);
+    Check(groupHistoryJson.find("\"target_identity_known\":false") != std::string::npos &&
+          groupHistoryJson.find("\"provisional_target_identity\":{\"volume\":\"42\",\"file_id\":\"01000000000000000000000000000000\"}") != std::string::npos &&
+          groupHistoryJson.find("\"holders\":[]") != std::string::npos &&
+          ProvisionalReport(observed, true).find(L"initial file identity, not the current path") != std::wstring::npos &&
+          ProvisionalReport(observed, false).find(L"а не с текущим путём") != std::wstring::npos,
+          "group historical identity remains separate from current identity and holders");
     observed.provisional.clear();
+    observed.provisionalIdentity.reset();
     Check(!DiagnosticComplete(ScanResult{}), "diagnostic CLI requires verified identity");
     Check(ParseDiagnosticWaitMs(L"1") == 1000 && ParseDiagnosticWaitMs(L"120") == 120000,
           "bounded wait accepts explicit finite duration");
