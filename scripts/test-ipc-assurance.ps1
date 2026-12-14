@@ -34,7 +34,7 @@ try {
             if ($logText -match '(?im)\bwarning\s+C\d{4,5}\b') { throw 'Compiler/analysis warnings require disposition' }
         } else {
             $testCommands = @($commands | Where-Object {
-                $_.Groups[2].Value -notmatch '(?i)(?:^|[\\\s])mapping_fixture\.cpp(?=\s|$)'
+                $_.Groups[2].Value -notmatch '(?i)(?:^|[\\\s"])mapping_fixture\.cpp(?=[\s"]|$)'
             })
             if (!$testCommands.Count -or $testCommands.Count -ne $covered.Count) {
                 throw 'AddressSanitizer omitted a QA compiler command'

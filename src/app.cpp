@@ -537,9 +537,9 @@ class App {
                 swprintf_s(number, L" (NTSTATUS 0x%08X)", result_.ntstatus);
                 summary += number;
             }
-        } else if (result_.hits.empty() && result_.mappingRequested && result_.mapping.count) {
+        } else if (result_.hits.empty() && VisibleMappingCount(result_)) {
             summary = Text(L"Mapped-file path observations: ", L"Совпадений путей отображённых файлов: ") +
-                std::to_wstring(result_.mapping.count);
+                std::to_wstring(VisibleMappingCount(result_));
         } else if (result_.hits.empty() &&
                    DiagnosticIncomplete(result_)) {
             summary = Text(L"Scan incomplete: no confirmed matches",
@@ -560,10 +560,11 @@ class App {
         }
         if (result_.mappingRequested) {
             details += Text(L" Mapped-file path observations: ", L" Совпадений путей отображённых файлов: ") +
-                std::to_wstring(result_.mapping.count) +
+                std::to_wstring(VisibleMappingCount(result_)) +
                 Text(L". See copied report; no action targets.", L". См. копируемый отчёт; без действий.");
-            if (MappingCoverageIncomplete(result_.mapping))
-                details += Text(L" Mapping coverage incomplete.", L" Охват отображений неполный.");
+            const auto reasons = MappingReasons(result_, english_);
+            if (!reasons.empty()) details += Text(L" Mapping coverage incomplete: ", L" Охват отображений неполный: ") +
+                reasons + L".";
         } else details += Text(L" Mapped files not checked.", L" Отображённые файлы не проверялись.");
         if (result_.inaccessible) {
             details += Text(L" Inaccessible processes: ", L" Нет доступа к процессам: ") +
@@ -717,6 +718,7 @@ class App {
             result_.mappingRequested = false;
             result_.mapping = {};
             result_.mappingNames.clear();
+            result_.mappingElapsedMs.reset();
         }
         RefreshList();
         const auto observation = EvaluateWaitObservation(waiting_, hadMatches_, waitIdentity_, result_);

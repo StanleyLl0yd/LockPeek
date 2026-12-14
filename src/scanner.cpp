@@ -3116,6 +3116,8 @@ ScanResult RunExtendedDiagnosticScan(const std::wstring& filename, const volatil
     }
     try { PopulateMappingNames(result, now + budget, cancel); }
     catch (...) {} // optional metadata never discards mapped-path evidence
+    result.mappingElapsedMs = static_cast<uint32_t>((std::min)(
+        GetTickCount64() - now, ULONGLONG{UINT32_MAX}));
     return result;
 }
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS

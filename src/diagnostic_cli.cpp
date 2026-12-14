@@ -165,6 +165,8 @@ std::string DiagnosticJsonLine(size_t index, std::wstring_view path,
         const auto& m = result.mapping;
         out += "{\"match\":\"exact_native_path_heuristic\",\"action_authority\":false,\"incomplete\":";
         Bool(out, interrupted || MappingCoverageIncomplete(m));
+        out += ",\"elapsed_ms\":";
+        if (result.mappingElapsedMs) out += std::to_string(*result.mappingElapsedMs); else out += "null";
         out += ",\"win32_error\":" + std::to_string(m.error);
         out += ",\"flags\":" + std::to_string(m.flags);
         out += ",\"requested_processes\":" + std::to_string(m.requested);
@@ -180,7 +182,7 @@ std::string DiagnosticJsonLine(size_t index, std::wstring_view path,
         out += ",\"name_queries\":" + std::to_string(m.nameQueries);
         out += ",\"reused_names\":" + std::to_string(m.reusedNames);
         out += ",\"observations\":[";
-        if (!interrupted) for (uint32_t i = 0; i < m.count; ++i) {
+        for (uint32_t i = 0; i < VisibleMappingCount(result); ++i) {
             if (i) out += ',';
             const auto& row = m.hits[i];
             out += "{\"pid\":" + std::to_string(row.pid) + ",\"creation\":";

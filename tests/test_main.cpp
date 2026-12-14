@@ -1055,19 +1055,33 @@ void DiagnosticCliTests() {
     mapped.regions = mapped.candidates = mapped.nameQueries = 1;
     mapped.matchedProcesses = mapped.count = 1;
     mapped.hits[0] = {UINT64_MAX, 77, 0, 1};
+    mappingOnly.mappingElapsedMs = 321;
     const auto mappedJson = DiagnosticJsonLine(0, paths[0], mappingOnly);
     Check(ValidMappingSweep(mapped) &&
           mappedJson.find("\"mapping_observation\":{") != std::string::npos &&
           mappedJson.find("\"observations\":[{\"pid\":77,\"creation\":\"18446744073709551615\",\"image_regions\":0,\"data_regions\":1,\"process_basename\":null}]") != std::string::npos &&
           mappedJson.find("\"holders\":[]") != std::string::npos &&
+          mappedJson.find("\"elapsed_ms\":321") != std::string::npos &&
+          MappingReport(mappingOnly, true).find(L"321 ms") != std::wstring::npos &&
+          MappingReasons(mappingOnly, true).empty() && VisibleMappingCount(mappingOnly) == 1 &&
           !D3SelectionFor(mappingOnly, 0, 1, 0) &&
           MappingReport(mappingOnly, true).find(L"not action targets") != std::wstring::npos &&
           MappingReport(mappingOnly, false).find(L"эвристика; без действий") != std::wstring::npos,
           "mapping-only evidence remains separate in bilingual report, CLI and action admission");
     mappingOnly.canceled = true;
-    Check(DiagnosticJsonLine(0, paths[0], mappingOnly).find("\"observations\":[]") != std::string::npos &&
+    Check(VisibleMappingCount(mappingOnly) == 0 &&
+          DiagnosticJsonLine(0, paths[0], mappingOnly).find("\"observations\":[]") != std::string::npos &&
           MappingReport(mappingOnly, true).find(L"PID 77") == std::wstring::npos,
           "interrupted extended result suppresses mapped rows");
+    ScanResult mappingUnavailable{};
+    mappingUnavailable.mappingRequested = true;
+    mappingUnavailable.mapping.flags = MappingTimedOut | MappingSnapshotIncomplete;
+    mappingUnavailable.mapping.error = ERROR_TIMEOUT;
+    Check(MappingReasons(mappingUnavailable, true).find(L"time limit reached") != std::wstring::npos &&
+          MappingReasons(mappingUnavailable, true).find(L"process list incomplete") != std::wstring::npos &&
+          MappingReport(mappingUnavailable, false).find(L"не запускалась") != std::wstring::npos &&
+          DiagnosticJsonLine(0, paths[0], mappingUnavailable).find("\"elapsed_ms\":null") != std::string::npos,
+          "mapping phase reports explicit incomplete reasons and absent timing");
     observed.inaccessible = 1;
     Check(!DiagnosticComplete(observed) && DiagnosticJsonLine(0, paths[0], observed).find(
         "\"status\":\"incomplete\"") != std::string::npos, "diagnostic CLI reports incomplete evidence");

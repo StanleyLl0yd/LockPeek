@@ -52,6 +52,31 @@ inline std::wstring_view MappingProcessName(const ScanResult& r, size_t index) n
         r.mappingNames.size() != r.mapping.count) return {};
     return r.mappingNames[index];
 }
+inline uint32_t VisibleMappingCount(const ScanResult& r) noexcept {
+    return r.mappingRequested && !r.canceled && !r.timeout ? r.mapping.count : 0u;
+}
+inline std::wstring MappingReasons(const ScanResult& r, bool english) {
+    if (!r.mappingRequested) return {};
+    const auto& m = r.mapping;
+    std::wstring reasons;
+    const auto add = [&](const wchar_t* en, const wchar_t* ru) {
+        if (!reasons.empty()) reasons += L"; ";
+        reasons += english ? en : ru;
+    };
+    if (r.canceled || (m.flags & MappingCanceled)) add(L"canceled", L"отменена");
+    if (r.timeout || (m.flags & MappingTimedOut)) add(L"time limit reached", L"достигнут лимит времени");
+    if (m.flags & MappingLimited) add(L"inspection limit reached", L"достигнут лимит проверки");
+    if (m.flags & MappingSnapshotIncomplete) add(L"process list incomplete", L"неполный список процессов");
+    if (m.flags & MappingTruncated) add(L"match limit reached", L"достигнут лимит совпадений");
+    if (!m.requested || m.visited != m.requested) add(L"process list not fully visited", L"список процессов обработан не полностью");
+    if (m.excluded) add(L"excluded processes", L"исключённые процессы");
+    if (m.unavailable) add(L"inaccessible processes", L"недоступные процессы");
+    if (m.unstable) add(L"changed process identities", L"изменившиеся процессы");
+    if (m.incompleteProcesses) add(L"incomplete region walks", L"неполные обходы областей");
+    if (m.uncertain) add(L"uncertain mapped names", L"неопределённые имена отображений");
+    if (m.error) add(L"Windows error", L"ошибка Windows");
+    return reasons;
+}
 inline std::wstring MappingReport(const ScanResult& r, bool english) {
     const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
     if (!r.mappingRequested) return text(L"Mapped files: not checked in this scan.\r\n",
@@ -59,9 +84,9 @@ inline std::wstring MappingReport(const ScanResult& r, bool english) {
     const auto& m = r.mapping;
     std::wstring report = text(L"Mapped images/data (exact native path; heuristic; not action targets): ",
                                L"Отображённые EXE/DLL и данные (точный системный путь; эвристика; без действий): ");
-    const bool interrupted = r.canceled || r.timeout;
-    report += std::to_wstring(interrupted ? 0u : m.count) + L"\r\n";
-    if (!interrupted) for (uint32_t i = 0; i < m.count; ++i) {
+    const auto visible = VisibleMappingCount(r);
+    report += std::to_wstring(visible) + L"\r\n";
+    for (uint32_t i = 0; i < visible; ++i) {
         const auto& hit = m.hits[i];
         report += L"  PID " + std::to_wstring(hit.pid) +
             text(L" | creation ", L" | время создания ") + std::to_wstring(hit.creation) +
@@ -80,8 +105,13 @@ inline std::wstring MappingReport(const ScanResult& r, bool english) {
         text(L"; uncertain names ", L"; неопределённые имена ") + std::to_wstring(m.uncertain) + L"\r\n";
     if (m.error) report += text(L"Mapping Win32 error: ", L"Ошибка Windows при проверке отображений: ") +
         std::to_wstring(m.error) + L"\r\n";
-    if (interrupted || MappingCoverageIncomplete(m))
-        report += text(L"Mapping observation incomplete.\r\n", L"Проверка отображений неполная.\r\n");
+    report += text(L"Mapping phase elapsed: ", L"Время проверки отображений: ");
+    if (r.mappingElapsedMs)
+        report += std::to_wstring(*r.mappingElapsedMs) + text(L" ms\r\n", L" мс\r\n");
+    else report += text(L"not started\r\n", L"не запускалась\r\n");
+    const auto reasons = MappingReasons(r, english);
+    if (!reasons.empty()) report += text(L"Mapping observation incomplete: ", L"Проверка отображений неполная: ") +
+        reasons + L".\r\n";
     report += text(L"Counts are memory regions, not handles. Aliases, hardlinks and replacements can be missed or misattributed; no file identity or deletion guarantee.\r\n",
                    L"Числа обозначают области памяти, а не дескрипторы. Алиасы, жёсткие ссылки и замены могут быть пропущены или неверно сопоставлены; идентичность файла и удаление не гарантируются.\r\n");
     return report;

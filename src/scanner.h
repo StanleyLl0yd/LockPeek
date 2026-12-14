@@ -9,6 +9,7 @@
 #include <string_view>
 #include <span>
 #include <vector>
+#include <optional>
 #include "mapping_coverage.h"
 
 namespace lockpeek {
@@ -78,6 +79,7 @@ struct ScanResult {
     bool mappingRequested = false;
     MappingSweep mapping{}; // separate exact-path evidence; never a holder/action row
     std::vector<std::wstring> mappingNames; // optional basenames in mapping row order
+    std::optional<uint32_t> mappingElapsedMs; // parent-observed mapping phase, including metadata/cleanup
 };
 
 // Fixed-size, versioned IPC payload. No C++ objects or pointers cross the pipe.
