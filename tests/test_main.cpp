@@ -581,6 +581,26 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
           json.find("\"action_authority\":false") != std::string::npos &&
           MappingReport(extended, true).find(L"not action targets") != std::wstring::npos,
           "ordinary full snapshot extended scan reports actual owned mapped data separately");
+    bool named = false;
+    const auto slash = files.exe.find_last_of(L"\\/");
+    const auto expectedName = files.exe.substr(slash == std::wstring::npos ? 0 : slash + 1);
+    for (uint32_t i = 0; i < mapped.count; ++i)
+        if (mapped.hits[i].pid == child.pid && MappingProcessName(extended, i) == expectedName) named = true;
+    Check(named && MappingReport(extended, true).find(expectedName) != std::wstring::npos &&
+          json.find("\"process_basename\":") != std::string::npos,
+          "ordinary mapped data report attributes executable basename to exact owned process identity");
+    const auto nameFault = L"LOCKPEEK_TEST_MAPPING_NAMES_FAULT";
+    struct ClearNameFault { const wchar_t* name; ~ClearNameFault() { SetEnvironmentVariableW(name, nullptr); } } clearNameFault{nameFault};
+    Check(SetEnvironmentVariableW(nameFault, L"hang") != FALSE, "set owned optional mapping name timeout fixture");
+    const auto unnamed = RunExtendedDiagnosticScan(files.data, nullptr);
+    SetEnvironmentVariableW(nameFault, nullptr);
+    bool retained = false;
+    for (uint32_t i = 0; i < unnamed.mapping.count; ++i)
+        if (unnamed.mapping.hits[i].pid == child.pid &&
+            unnamed.mapping.hits[i].creation == identity.QuadPart &&
+            unnamed.mapping.hits[i].dataRegions && MappingProcessName(unnamed, i).empty()) retained = true;
+    Check(!unnamed.mapping.error && retained,
+          "optional mapping name timeout retains actual owned mapped-path evidence");
     bool childInHandleRows = false;
     for (const auto& hit : extended.hits) if (hit.pid == child.pid) childInHandleRows = true;
     Check(!childInHandleRows, "mapping-only child is never synthesized into handle/action rows");
@@ -1031,7 +1051,7 @@ void DiagnosticCliTests() {
     const auto mappedJson = DiagnosticJsonLine(0, paths[0], mappingOnly);
     Check(ValidMappingSweep(mapped) &&
           mappedJson.find("\"mapping_observation\":{") != std::string::npos &&
-          mappedJson.find("\"observations\":[{\"pid\":77,\"creation\":\"18446744073709551615\",\"image_regions\":0,\"data_regions\":1}]") != std::string::npos &&
+          mappedJson.find("\"observations\":[{\"pid\":77,\"creation\":\"18446744073709551615\",\"image_regions\":0,\"data_regions\":1,\"process_basename\":null}]") != std::string::npos &&
           mappedJson.find("\"holders\":[]") != std::string::npos &&
           !D3SelectionFor(mappingOnly, 0, 1, 0) &&
           MappingReport(mappingOnly, true).find(L"not action targets") != std::wstring::npos &&
@@ -4510,6 +4530,15 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         return lockpeek::RunScanWorker(argv[2]);
+    }
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--mapping-names-worker") {
+        wchar_t fault[16]{};
+        const auto length = GetEnvironmentVariableW(L"LOCKPEEK_TEST_MAPPING_NAMES_FAULT", fault,
+            static_cast<DWORD>(std::size(fault)));
+        if (length && length < std::size(fault) && std::wstring_view(fault) == L"hang") {
+            Sleep(60000); return 5;
+        }
+        return lockpeek::RunMappingNamesWorker(argv[2]);
     }
     if (argc == 5 && std::wstring_view(argv[1]) == L"--mapping-worker")
         return lockpeek::RunMappingWorker(argv[2], argv[3], argv[4]);

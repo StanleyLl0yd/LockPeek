@@ -176,6 +176,49 @@ bool ServiceMutations() {
     return true;
 }
 
+bool MappingNameMutations() {
+    const std::array<ServiceIdentity, 2> request{{{42, 123}, {43, 456}}};
+    WireServiceResult seed{};
+    seed.magic = kMappingNamesMagic;
+    seed.size = sizeof(seed);
+    seed.count = 2;
+    constexpr std::wstring_view name = L"owned.exe";
+    seed.used = static_cast<uint32_t>(name.size());
+    seed.entries[0] = {42, seed.used, 123};
+    seed.entries[1] = {43, kServiceUnavailable, 456};
+    std::memcpy(seed.text, name.data(), name.size() * sizeof(wchar_t));
+    if (!ValidMappingNamesWire(seed, request) || ValidServiceWire(seed, request)) return false;
+    auto bad = seed;
+    bad.text[0] = L'\\';
+    if (ValidMappingNamesWire(bad, request)) return false;
+    bad = seed; bad.text[0] = static_cast<wchar_t>(0x202e);
+    if (ValidMappingNamesWire(bad, request)) return false;
+    bad = seed; ++bad.entries[0].creation;
+    if (ValidMappingNamesWire(bad, request)) return false;
+    bad = seed; bad.magic = kServiceMagic;
+    if (ValidMappingNamesWire(bad, request)) return false;
+    bad = seed; bad.entries[0].length = bad.used = 0;
+    if (ValidMappingNamesWire(bad, request)) return false;
+    return qa::Mutations(seed, [&](const WireServiceResult& w) {
+        if (!ValidMappingNamesWire(w, request)) return true;
+        if (w.magic != kMappingNamesMagic || w.count != request.size() || w.used > kServiceTextCapacity)
+            return false;
+        uint64_t consumed = 0;
+        for (size_t i = 0; i < request.size(); ++i) {
+            if (w.entries[i].pid != request[i].pid || w.entries[i].creation != request[i].creation)
+                return false;
+            const auto length = w.entries[i].length;
+            if (length != kServiceUnavailable) {
+                if (!length || length > 255 || consumed + length > w.used) return false;
+                const std::wstring_view namePart(w.text + consumed, length);
+                if (namePart.find_first_of(L"\\/:|") != std::wstring_view::npos) return false;
+                consumed += length;
+            }
+        }
+        return consumed == w.used;
+    }, 0x4c504e31u);
+}
+
 bool DeleteMutations() {
     const TargetIdentity expected{1, {1}};
     WireDeleteProbe seed{};
@@ -222,6 +265,7 @@ int IpcMutationTests() {
     run(GroupMutations(), "group");
     run(FolderMutations(), "folder");
     run(ServiceMutations(), "SCM reply/request");
+    run(MappingNameMutations(), "mapping process basename reply");
     run(DeleteMutations(), "DELETE probe");
     run(HandleBufferMutations(), "native handle buffer bounds");
     failures += lockpeek::PrivateIpcMutationTests();

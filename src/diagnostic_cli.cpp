@@ -186,7 +186,11 @@ std::string DiagnosticJsonLine(size_t index, std::wstring_view path,
             out += "{\"pid\":" + std::to_string(row.pid) + ",\"creation\":";
             NumberString(out, row.creation);
             out += ",\"image_regions\":" + std::to_string(row.imageRegions);
-            out += ",\"data_regions\":" + std::to_string(row.dataRegions) + '}';
+            out += ",\"data_regions\":" + std::to_string(row.dataRegions);
+            out += ",\"process_basename\":";
+            const auto name = MappingProcessName(result, i);
+            if (name.empty()) out += "null"; else JsonString(out, name);
+            out += '}';
         }
         out += "]}";
     }

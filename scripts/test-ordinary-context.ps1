@@ -148,7 +148,7 @@ try {
         }
         $mappingRow = ConvertFrom-Json -InputObject $mappingLines[0]
         $mapping = $mappingRow.mapping_observation
-        $mappedOwner = @($mapping.observations | Where-Object { $_.pid -eq $process.Id -and $_.creation -and $_.data_regions -gt 0 -and $_.image_regions -eq 0 })
+        $mappedOwner = @($mapping.observations | Where-Object { $_.pid -eq $process.Id -and $_.creation -and $_.data_regions -gt 0 -and $_.image_regions -eq 0 -and $_.process_basename -ceq 'LockPeekTests.exe' })
         if ($mappingRow.schema -ne 1 -or $mappingRow.path -cne $first -or
             !$mappingRow.target_identity_known -or $mappingRow.lock_release_guaranteed -ne $false -or
             !$mapping -or $mapping.match -cne 'exact_native_path_heuristic' -or

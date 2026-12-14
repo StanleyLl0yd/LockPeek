@@ -716,6 +716,7 @@ class App {
         if (waiting_) {
             result_.mappingRequested = false;
             result_.mapping = {};
+            result_.mappingNames.clear();
         }
         RefreshList();
         const auto observation = EvaluateWaitObservation(waiting_, hadMatches_, waitIdentity_, result_);

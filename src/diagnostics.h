@@ -47,6 +47,11 @@ inline std::wstring ProvisionalReport(const ScanResult& r, bool english) {
                    L"Не подтверждены окончательной проверкой; процесс или файл могли измениться.\r\n");
     return report;
 }
+inline std::wstring_view MappingProcessName(const ScanResult& r, size_t index) noexcept {
+    if (!r.mappingRequested || index >= r.mapping.count ||
+        r.mappingNames.size() != r.mapping.count) return {};
+    return r.mappingNames[index];
+}
 inline std::wstring MappingReport(const ScanResult& r, bool english) {
     const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
     if (!r.mappingRequested) return text(L"Mapped files: not checked in this scan.\r\n",
@@ -61,7 +66,11 @@ inline std::wstring MappingReport(const ScanResult& r, bool english) {
         report += L"  PID " + std::to_wstring(hit.pid) +
             text(L" | creation ", L" | время создания ") + std::to_wstring(hit.creation) +
             text(L" | image regions ", L" | области EXE/DLL ") + std::to_wstring(hit.imageRegions) +
-            text(L" | data regions ", L" | области данных ") + std::to_wstring(hit.dataRegions) + L"\r\n";
+            text(L" | data regions ", L" | области данных ") + std::to_wstring(hit.dataRegions);
+        report += text(L" | image name ", L" | имя EXE ");
+        const auto name = MappingProcessName(r, i);
+        report += name.empty() ? text(L"[unavailable]", L"[недоступно]") : std::wstring(name);
+        report += L"\r\n";
     }
     report += text(L"Mapping coverage: visited/observed list ", L"Охват отображений: обработано/в списке ") +
         std::to_wstring(m.visited) + L"/" + std::to_wstring(m.requested) +

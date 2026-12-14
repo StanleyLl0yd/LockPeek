@@ -1837,6 +1837,17 @@ bool SafeServiceText(std::wstring_view text) noexcept {
     }
     return true;
 }
+bool SafeMappingName(std::wstring_view name) noexcept {
+    if (name.empty() || name.size() > 255 || name == L"." || name == L".." ||
+        !SafeServiceText(name)) return false;
+    for (const auto c : name) {
+        if (c == L'\\' || c == L'/' || c == L':' || c == L'|' ||
+            c == L'"' || c == L'<' || c == L'>' || c == L'*' || c == L'?' ||
+            (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) ||
+            c == 0x200e || c == 0x200f || c == 0x061c) return false;
+    }
+    return true;
+}
 bool LiveServiceProcess(HANDLE process, uint64_t creation) noexcept {
     return process && process != INVALID_HANDLE_VALUE && creation &&
            CreationTime(process) == creation && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
@@ -1891,8 +1902,11 @@ bool DecodeServiceRequest(std::wstring_view encoded, std::vector<ServiceIdentity
     request = std::move(parsed);
     return true;
 }
-bool ValidServiceWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request) noexcept {
-    if (wire.magic != kServiceMagic || wire.size != sizeof(wire) || request.empty() ||
+namespace {
+bool ValidMetadataWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request,
+                       bool mappingNames) noexcept {
+    if (wire.magic != (mappingNames ? kMappingNamesMagic : kServiceMagic) ||
+        wire.size != sizeof(wire) || request.empty() ||
         request.size() > kMaxHits || wire.count != request.size() || wire.used > kServiceTextCapacity) return false;
     uint32_t consumed = 0;
     for (size_t i = 0; i < request.size(); ++i) {
@@ -1901,11 +1915,56 @@ bool ValidServiceWire(const WireServiceResult& wire, std::span<const ServiceIden
             return false;
         for (size_t j = 0; j < i; ++j) if (wire.entries[j].pid == entry.pid) return false;
         if (entry.length == kServiceUnavailable) continue;
-        if (entry.length > wire.used - consumed ||
-            !SafeServiceText(std::wstring_view(wire.text + consumed, entry.length))) return false;
+        if (entry.length > wire.used - consumed) return false;
+        const std::wstring_view value(wire.text + consumed, entry.length);
+        if (mappingNames ? !SafeMappingName(value) : !SafeServiceText(value)) return false;
         consumed += entry.length;
     }
     return consumed == wire.used;
+}
+}
+bool ValidServiceWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request) noexcept {
+    return ValidMetadataWire(wire, request, false);
+}
+bool ValidMappingNamesWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request) noexcept {
+    return ValidMetadataWire(wire, request, true);
+}
+
+int RunMappingNamesWorker(std::wstring_view encoded) {
+    try {
+        if (RequireOrdinaryToken() != ERROR_SUCCESS) return 2;
+        std::vector<ServiceIdentity> request;
+        if (!DecodeServiceRequest(encoded, request)) return 2;
+        WireServiceResult wire{};
+        wire.magic = kMappingNamesMagic;
+        wire.size = sizeof(wire);
+        wire.count = static_cast<uint32_t>(request.size());
+        std::wstring path(32768, L'\0');
+        for (size_t i = 0; i < request.size(); ++i) {
+            const auto& id = request[i];
+            auto& entry = wire.entries[i];
+            entry.pid = id.pid;
+            entry.creation = id.creation;
+            const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, id.pid));
+            if (!LiveServiceProcess(process.get(), id.creation) || GetProcessId(process.get()) != id.pid)
+                continue;
+            DWORD length = static_cast<DWORD>(path.size());
+            if (!QueryFullProcessImageNameW(process.get(), 0, path.data(), &length) ||
+                !length || length >= path.size() || !LiveServiceProcess(process.get(), id.creation))
+                continue;
+            const std::wstring_view full(path.data(), length);
+            const auto slash = full.find_last_of(L"\\/");
+            const auto name = slash == std::wstring_view::npos ? full : full.substr(slash + 1);
+            if (!SafeMappingName(name) || name.size() > kServiceTextCapacity - wire.used) continue;
+            std::memcpy(wire.text + wire.used, name.data(), name.size() * sizeof(wchar_t));
+            entry.length = static_cast<uint32_t>(name.size());
+            wire.used += entry.length;
+        }
+        if (!ValidMappingNamesWire(wire, request)) return 5;
+        const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!output || output == INVALID_HANDLE_VALUE) return 3;
+        return WriteAll(output, &wire, sizeof(wire)) ? 0 : 4;
+    } catch (...) { return 5; }
 }
 
 int RunServiceWorker(std::wstring_view encoded) {
@@ -2987,6 +3046,43 @@ ScanResult RunIsolatedScan(const std::wstring& filename, const volatile LONG* ca
     return result;
 }
 
+namespace {
+void PopulateMappingNames(ScanResult& result, ULONGLONG deadline, const volatile LONG* cancel) {
+    if (result.mapping.error || !result.mapping.count || result.mapping.flags & (MappingCanceled | MappingTimedOut))
+        return;
+    const auto now = GetTickCount64();
+    if (deadline <= now || deadline - now < 300 ||
+        (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0))) return;
+    std::vector<ServiceIdentity> request;
+    request.reserve(result.mapping.count);
+    for (uint32_t i = 0; i < result.mapping.count; ++i) {
+        const auto& row = result.mapping.hits[i];
+        request.push_back({row.pid, row.creation});
+    }
+    const auto encoded = EncodeServiceRequest(request);
+    if (encoded.empty()) return;
+    const auto beforeLaunch = GetTickCount64();
+    if (deadline <= beforeLaunch || deadline - beforeLaunch < 300) return;
+    const auto budget = static_cast<DWORD>((std::min)(1000ULL, deadline - beforeLaunch));
+    WireServiceResult wire{};
+    const auto transport = RunWorkerTransport(L" --mapping-names-worker " + QuoteArgument(encoded),
+        cancel, wire, budget);
+    if (transport.canceled || transport.timeout || transport.win32Error ||
+        GetTickCount64() >= deadline || !ValidMappingNamesWire(wire, request)) return;
+    std::vector<std::wstring> names(request.size());
+    uint32_t offset = 0;
+    for (size_t i = 0; i < request.size(); ++i) {
+        const auto length = wire.entries[i].length;
+        if (length == kServiceUnavailable) continue;
+        names[i].assign(wire.text + offset, length);
+        offset += length;
+    }
+    if (GetTickCount64() < deadline &&
+        !(cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)))
+        result.mappingNames = std::move(names);
+}
+}
+
 ScanResult RunExtendedDiagnosticScan(const std::wstring& filename, const volatile LONG* cancel) {
     const auto started = GetTickCount64();
     auto result = RunIsolatedScan(filename, cancel);
@@ -3018,6 +3114,8 @@ ScanResult RunExtendedDiagnosticScan(const std::wstring& filename, const volatil
     } catch (...) {
         result.mapping = MappingFailure(ERROR_GEN_FAILURE);
     }
+    try { PopulateMappingNames(result, now + budget, cancel); }
+    catch (...) {} // optional metadata never discards mapped-path evidence
     return result;
 }
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS

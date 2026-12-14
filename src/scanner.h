@@ -77,6 +77,7 @@ struct ScanResult {
     std::vector<ProvisionalHit> provisional; // historical observations, never action candidates
     bool mappingRequested = false;
     MappingSweep mapping{}; // separate exact-path evidence; never a holder/action row
+    std::vector<std::wstring> mappingNames; // optional basenames in mapping row order
 };
 
 // Fixed-size, versioned IPC payload. No C++ objects or pointers cross the pipe.
@@ -205,6 +206,7 @@ std::vector<ScanResult> RunIsolatedDiagnosticGroup(std::span<const std::wstring>
 // Separate optional SCM metadata reply; the mandatory scan record is unchanged.
 constexpr DWORD kServiceDeadlineMs = 4000;
 constexpr uint32_t kServiceMagic = 0x3153504C; // LPS1
+constexpr uint32_t kMappingNamesMagic = 0x314e504c; // LPN1
 constexpr uint32_t kServiceUnavailable = 0xffffffffu;
 constexpr uint32_t kServiceTextCapacity = 3000;
 struct ServiceIdentity {
@@ -231,6 +233,8 @@ std::wstring EncodeServiceRequest(std::span<const ServiceIdentity> request);
 bool DecodeServiceRequest(std::wstring_view encoded, std::vector<ServiceIdentity>& request);
 bool ValidServiceWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request) noexcept;
 int RunServiceWorker(std::wstring_view encoded);
+bool ValidMappingNamesWire(const WireServiceResult& wire, std::span<const ServiceIdentity> request) noexcept;
+int RunMappingNamesWorker(std::wstring_view encoded);
 void PopulateProcessNames(ScanResult& result, const volatile LONG* cancellation = nullptr);
 // D3 technical observations are not action authority; only the confirmed GUI lifecycle can act.
 constexpr ULONGLONG kD3PreflightFreshMs = 3000;
