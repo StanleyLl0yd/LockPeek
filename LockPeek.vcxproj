@@ -31,7 +31,7 @@
     <IntDir>$(OutDir)obj\</IntDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(LockPeekAssurance)'=='Analyze'">
-    <LockPeekAnalyze>/analyze</LockPeekAnalyze>
+    <LockPeekAnalyze>/analyze /analyze:WX-</LockPeekAnalyze>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
     <ClCompile>

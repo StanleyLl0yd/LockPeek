@@ -31,7 +31,15 @@ try {
         if (!$covered.Count) { throw "$Mode actual compiler flag missing" }
         if ($Mode -eq 'Analyze') {
             if ($covered.Count -ne $commands.Count) { throw 'Static analysis omitted a compiler command' }
-            if ($logText -match '(?im)\bwarning\s+C\d{4,5}\b') { throw 'Compiler/analysis warnings require disposition' }
+            foreach ($command in $covered) {
+                if ($command.Groups[2].Value -notmatch '(?i)(?:^|\s)/WX(?=\s|$)' -or
+                    $command.Groups[2].Value -notmatch '(?i)(?:^|\s)/analyze:WX-(?=\s|$)') {
+                    throw 'Analyze requires ordinary compiler /WX and full analysis warning collection'
+                }
+            }
+            if ($logText -match '(?im)\bwarning\s+(?:C|D|LNK|MSB)\d{4,5}\b') {
+                throw 'Compiler/analysis warnings require disposition'
+            }
         } else {
             $testCommands = @($commands | Where-Object {
                 $_.Groups[2].Value -notmatch '(?i)(?:^|[\\\s"])mapping_fixture\.cpp(?=[\s"]|$)'

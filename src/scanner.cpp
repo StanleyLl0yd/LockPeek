@@ -1681,7 +1681,9 @@ WireFolder EnumerateFolder(const std::wstring& folder) {
     out.volume = rootId.VolumeSerialNumber;
     // The documented FileIdExtdDirectoryInfo record supplies 128-bit IDs.
     // Read only the pinned directory, never descend into child directories.
-    alignas(8) std::array<std::byte, 32768> buffer{};
+    struct alignas(8) DirectoryBuffer { std::array<std::byte, 32768> bytes{}; };
+    const auto storage = std::make_unique<DirectoryBuffer>();
+    auto& buffer = storage->bytes;
     constexpr size_t headerSize = offsetof(FILE_ID_EXTD_DIR_INFO, FileName);
     bool first = true, finished = false;
     while (!finished) {

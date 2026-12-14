@@ -24,7 +24,7 @@
     <IntDir>$(OutDir)mapping-fixture-obj\</IntDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(LockPeekAssurance)'=='Analyze'">
-    <LockPeekAnalyze>/analyze</LockPeekAnalyze>
+    <LockPeekAnalyze>/analyze /analyze:WX-</LockPeekAnalyze>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError>

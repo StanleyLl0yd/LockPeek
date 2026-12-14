@@ -515,7 +515,8 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
     const auto dll = ObserveMappedPath(query.get(), dllNative, 65536, 5000);
     const auto absent = ObserveMappedPath(query.get(), negative, 65536, 5000);
     const uint32_t pids[]{static_cast<uint32_t>(child.pid)};
-    const auto coverage = ObserveMappingProcessList(target, pids, 5000);
+    const std::unique_ptr<MappingSweep> coverageStorage(new MappingSweep(ObserveMappingProcessList(target, pids, 5000)));
+    const auto& coverage = *coverageStorage;
     FILETIME created{}, exited{}, kernel{}, user{};
     ULARGE_INTEGER identity{};
     if (GetProcessTimes(child.p, &created, &exited, &kernel, &user)) {
@@ -554,10 +555,14 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
         return RunIsolatedMappingTest(path, expected, static_cast<uint32_t>(child.pid),
             GetTickCount64() + kMappingSweepBudgetMs);
     };
-    const auto isolatedData = observeIsolated(files.data);
-    const auto isolatedImage = observeIsolated(files.exe);
-    const auto isolatedDll = observeIsolated(files.data + L"-fixture.dll");
-    const auto isolatedControl = observeIsolated(files.control);
+    const std::unique_ptr<MappingSweep> isolatedDataStorage(new MappingSweep(observeIsolated(files.data)));
+    const auto& isolatedData = *isolatedDataStorage;
+    const std::unique_ptr<MappingSweep> isolatedImageStorage(new MappingSweep(observeIsolated(files.exe)));
+    const auto& isolatedImage = *isolatedImageStorage;
+    const std::unique_ptr<MappingSweep> isolatedDllStorage(new MappingSweep(observeIsolated(files.data + L"-fixture.dll")));
+    const auto& isolatedDll = *isolatedDllStorage;
+    const std::unique_ptr<MappingSweep> isolatedControlStorage(new MappingSweep(observeIsolated(files.control)));
+    const auto& isolatedControl = *isolatedControlStorage;
     const auto observedChild = [&](const MappingSweep& reply, bool imageExpected) {
         return ValidMappingSweep(reply) && !reply.error && reply.count == 1 &&
             reply.hits[0].pid == child.pid && reply.hits[0].creation == identity.QuadPart &&
@@ -574,7 +579,8 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
           isolatedControl.requested == 1 && isolatedControl.inspected == 1 &&
           !isolatedControl.count && !isolatedControl.flags,
           "ordinary isolated mapping worker finds no observed match for distinct control");
-    const auto extended = RunExtendedDiagnosticScan(files.data, nullptr);
+    const std::unique_ptr<ScanResult> extendedStorage(new ScanResult(RunExtendedDiagnosticScan(files.data, nullptr)));
+    const auto& extended = *extendedStorage;
     const auto& mapped = extended.mapping;
     bool foundChild = false;
     for (uint32_t i = 0; i < mapped.count; ++i) {
@@ -604,7 +610,8 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
     const bool freshFaultEvent = faultStarted.good() && GetLastError() != ERROR_ALREADY_EXISTS;
     Check(freshFaultEvent && SetEnvironmentVariableW(nameFault, faultEventName.c_str()) != FALSE,
           "set owned optional mapping name timeout fixture");
-    const auto unnamed = RunExtendedDiagnosticScan(files.data, nullptr);
+    const std::unique_ptr<ScanResult> unnamedStorage(new ScanResult(RunExtendedDiagnosticScan(files.data, nullptr)));
+    const auto& unnamed = *unnamedStorage;
     SetEnvironmentVariableW(nameFault, nullptr);
     Check(freshFaultEvent && WaitForSingleObject(faultStarted.get(), 0) == WAIT_OBJECT_0,
           "actual optional mapping name worker reached owned hang fixture");

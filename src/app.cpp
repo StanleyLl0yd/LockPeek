@@ -1823,7 +1823,7 @@ class App {
         wchar_t text[4096]{};
         wchar_t type[16]{};
         if (GetClassNameW(child, type, static_cast<int>(std::size(type))) &&
-            lstrcmpiW(type, L"Static") == 0 &&
+            CompareStringOrdinal(type, -1, L"Static", -1, TRUE) == CSTR_EQUAL &&
             GetWindowTextW(child, text, static_cast<int>(std::size(text)))) {
             auto& out = *reinterpret_cast<std::wstring*>(data);
             out += text;
@@ -2790,7 +2790,7 @@ private:
                     const auto item = static_cast<int>(draw->nmcd.dwItemSpec);
                     if (!(ListView_GetItemState(list_, item, LVIS_SELECTED) & LVIS_SELECTED)) {
                         draw->clrText = ink_;
-                        draw->clrTextBk = item % 2 ? alternate_ : surface_;
+                        draw->clrTextBk = (item % 2 != 0) ? alternate_ : surface_;
                     } else if (dark_) {
                         draw->clrText = GetSysColor(COLOR_HIGHLIGHTTEXT);
                         draw->clrTextBk = GetSysColor(COLOR_HIGHLIGHT);
