@@ -1915,6 +1915,53 @@ class App {
             ListView_SetItemState(list_, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         check(RegressionD3TargetCurrent(), "D3 actual native scan selects exact retained owned holder");
         if (!RegressionD3TargetCurrent()) return;
+        // Exercise the real isolated scanner and native presentation before D3.
+        {
+            struct ClearProgressFault {
+                ~ClearProgressFault() {
+                    SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);
+                    SetEnvironmentVariableW(L"LOCKPEEK_TEST_PROGRESS_PID", nullptr);
+                }
+            };
+            const ClearProgressFault clear{};
+            if (!SetEnvironmentVariableW(L"LOCKPEEK_TEST_PROGRESS_PID",
+                    std::to_wstring(regressionD3Pid_).c_str()) ||
+                !SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", L"progress-exit")) {
+                check(false, "prepare ordinary native progressive report fixture"); return;
+            }
+            Select(path);
+            if (!PumpRegressionCompletion(30000)) {
+                check(false, "ordinary native interrupted scan completes"); return;
+            }
+            const auto observed = std::find_if(result_.provisional.begin(), result_.provisional.end(),
+                [&](const ProvisionalHit& hit) {
+                    return hit.pid == regressionD3Pid_ && hit.creation == regressionD3Creation_ &&
+                        hit.match == Match::FileId;
+                });
+            wchar_t details[1024]{};
+            GetWindowTextW(statusDetails_, details, static_cast<int>(std::size(details)));
+            const auto report = Report();
+            check(result_.win32Error == ERROR_GEN_FAILURE && result_.partial &&
+                observed != result_.provisional.end() && result_.hits.empty() &&
+                ListView_GetItemCount(list_) == 0 && !ProcessIndex(0) &&
+                !NoMatchingHandlesObserved(result_) &&
+                report.find(Text(L"Unconfirmed initial observations (historical; not action targets)",
+                    L"Неподтверждённые первоначальные наблюдения (исторические; без действий)")) != std::wstring::npos &&
+                report.find(L"PID " + std::to_wstring(regressionD3Pid_) + L" |") != std::wstring::npos &&
+                std::wstring_view(details).find(Text(L"Unconfirmed initial observations: ",
+                    L"Неподтверждённых первоначальных наблюдений: ")) != std::wstring_view::npos &&
+                WaitForSingleObject(regressionD3Owned_, 0) == WAIT_TIMEOUT,
+                "ordinary native interrupted scan retains historical report without actionable rows");
+        }
+        Select(path);
+        if (!PumpRegressionCompletion(30000)) { check(false, "ordinary native fresh rescan completes"); return; }
+        if (ListView_GetItemCount(list_) == 1)
+            ListView_SetItemState(list_, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        check(result_.provisional.empty() && RegressionD3TargetCurrent() &&
+              Report().find(Text(L"Unconfirmed initial observations (historical; not action targets)",
+                    L"Неподтверждённые первоначальные наблюдения (исторические; без действий)")) == std::wstring::npos,
+              "ordinary native fresh scan clears provisional records and restores exact holder");
+        if (!RegressionD3TargetCurrent()) return;
         // Observe the actual ordinary scan already obtained for the owned fixture.
         const auto d4Index = ProcessIndex(ListView_GetNextItem(list_, -1, LVNI_SELECTED));
         if (!d4Index) { check(false, "D4 actual owned scan selection available"); return; }

@@ -1,6 +1,6 @@
 # LockPeek roadmap
 
-Status: 2026-12-13. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. v0.4.0 default-off confirmed D3 is published and byte-verified ([48286293408](https://github.com/StanleyLl0yd/LockPeek/actions/runs/48286293408)); [v0.5.10](https://github.com/StanleyLl0yd/LockPeek/releases/tag/v0.5.10) is published and byte-verified ([49136997653](https://github.com/StanleyLl0yd/LockPeek/actions/runs/49136997653)). D4 production implementation and qualified release are owner-authorized, not yet shipped. File ownership evidence is not proof of a deletion lock.
+Status: 2026-12-14. Scope: a lightweight, portable native Windows diagnostic utility, without additional libraries/frameworks, drivers, services or telemetry. v0.4.0 default-off confirmed D3 is published and byte-verified ([48286293408](https://github.com/StanleyLl0yd/LockPeek/actions/runs/48286293408)); [v0.5.11](https://github.com/StanleyLl0yd/LockPeek/releases/tag/v0.5.11) is published under GPL-3.0-or-later and byte-verified ([49153551286](https://github.com/StanleyLl0yd/LockPeek/actions/runs/49153551286)). The progressive single-file scan candidate v0.5.12 requires exact-head qualification; initial #78 native/Stable/attribution passed on 7841221. D4 production implementation and qualified release are owner-authorized, not yet shipped. File ownership evidence is not proof of a deletion lock.
 
 | Milestone | Target | Status |
 | --- | --- | --- |
