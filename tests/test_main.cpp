@@ -26,6 +26,7 @@
 #include <processsnapshot.h>
 #include <winsvc.h>
 #include <thread>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -3393,6 +3394,64 @@ int MappingResourceSmoke() {
         if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
             return fail("creation", GetLastError());
         const auto creation = FileTimeTicks(created);
+        wchar_t systemDirectory[MAX_PATH]{};
+        const auto systemLength = GetSystemDirectoryW(systemDirectory, MAX_PATH);
+        if (!systemLength || systemLength >= MAX_PATH)
+            return fail("system-directory", GetLastError());
+        const std::wstring consoleHost = std::wstring(systemDirectory) + L"\\conhost.exe";
+        std::vector<ServiceIdentity> initialConsoleHosts;
+        const auto snapshotChildren = [&](bool initial, DWORD& threads, DWORD& newChildren) {
+            const Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+            PROCESSENTRY32W entry{};
+            entry.dwSize = sizeof(entry);
+            if (!snapshot.good() || !Process32FirstW(snapshot.get(), &entry))
+                return fail("process-snapshot", GetLastError());
+            threads = newChildren = 0;
+            do {
+                if (entry.th32ProcessID == pid) { threads = entry.cntThreads; continue; }
+                if (entry.th32ParentProcessID != pid) continue;
+                // Snapshot parent IDs alone do not establish live process identity.
+                const Handle child(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                    FALSE, entry.th32ProcessID));
+                FILETIME birth{}, exit{}, childKernel{}, childUser{};
+                std::wstring image(32768, L'\0');
+                DWORD imageLength = static_cast<DWORD>(image.size());
+                const bool known = child.good() && GetProcessId(child.get()) == entry.th32ProcessID &&
+                    GetProcessTimes(child.get(), &birth, &exit, &childKernel, &childUser) &&
+                    QueryFullProcessImageNameW(child.get(), 0, image.data(), &imageLength) &&
+                    imageLength && imageLength < image.size();
+                if (known) image.resize(imageLength);
+                const auto stamp = known ? FileTimeTicks(birth) : 0;
+                const auto state = child.good() ? WaitForSingleObject(child.get(), 0) : WAIT_FAILED;
+                const bool verifiedConsole = known && state == WAIT_TIMEOUT && stamp >= creation &&
+                    CompareStringOrdinal(image.c_str(), static_cast<int>(image.size()),
+                        consoleHost.c_str(), static_cast<int>(consoleHost.size()), TRUE) == CSTR_EQUAL;
+                const ServiceIdentity identity{entry.th32ProcessID, stamp};
+                const bool admitted = verifiedConsole &&
+                    (initial || std::find(initialConsoleHosts.begin(), initialConsoleHosts.end(), identity) !=
+                        initialConsoleHosts.end());
+                if (initial && admitted) initialConsoleHosts.push_back(identity);
+                if (!admitted) ++newChildren;
+                if (initial || !admitted) {
+                    const auto name = known ? image.substr(image.find_last_of(L"\\/") + 1) :
+                        std::wstring(L"[unavailable]");
+                    std::printf("MAPPING RESOURCE child initial=%d pid=%lu creation=%llu name=%ls state=%lu baseline_console=%d\n",
+                        initial, static_cast<unsigned long>(entry.th32ProcessID),
+                        static_cast<unsigned long long>(stamp), name.c_str(),
+                        static_cast<unsigned long>(state), admitted);
+                }
+            } while (Process32NextW(snapshot.get(), &entry));
+            const auto enumerationError = GetLastError();
+            if (enumerationError != ERROR_NO_MORE_FILES || !threads)
+                return fail("process-enumeration", enumerationError);
+            return true;
+        };
+        DWORD initialThreads = 0, initialUnexpected = 0;
+        if (!snapshotChildren(true, initialThreads, initialUnexpected) || initialUnexpected)
+            return fail("initial-child-baseline", ERROR_INVALID_DATA);
+        std::printf("MAPPING RESOURCE pre-scan console_baseline=%zu threads=%lu unexpected=%lu\n",
+            initialConsoleHosts.size(), static_cast<unsigned long>(initialThreads),
+            static_cast<unsigned long>(initialUnexpected));
         const auto start = GetTickCount64();
         constexpr unsigned warmup = 4, iterations = 16;
         const auto scan = [&](const char* phase, unsigned index) {
@@ -3420,21 +3479,7 @@ int MappingResourceSmoke() {
         const auto sample = [&](GuiSoakSample& out) {
             const auto deadline = GetTickCount64() + 2000;
             do {
-                {
-                    const Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
-                    PROCESSENTRY32W entry{};
-                    entry.dwSize = sizeof(entry);
-                    if (!snapshot.good() || !Process32FirstW(snapshot.get(), &entry))
-                        return fail("process-snapshot", GetLastError());
-                    out.threads = out.childEntries = 0;
-                    do {
-                        if (entry.th32ProcessID == pid) out.threads = entry.cntThreads;
-                        else if (entry.th32ParentProcessID == pid) ++out.childEntries;
-                    } while (Process32NextW(snapshot.get(), &entry));
-                    const auto enumerationError = GetLastError();
-                    if (enumerationError != ERROR_NO_MORE_FILES || !out.threads)
-                        return fail("process-enumeration", enumerationError);
-                }
+                if (!snapshotChildren(false, out.threads, out.childEntries)) return false;
                 if (!out.childEntries) {
                     PROCESS_MEMORY_COUNTERS_EX memory{};
                     memory.cb = sizeof(memory);
