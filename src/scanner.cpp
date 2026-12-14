@@ -2144,10 +2144,13 @@ ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG
     }
     // Only these three standard stream handles can reach the worker.
     SIZE_T attrsSize = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrsSize);
+    if (InitializeProcThreadAttributeList(nullptr, 1, 0, &attrsSize) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || !attrsSize) {
+        result.win32Error = ERROR_INVALID_DATA; return result;
+    }
     std::vector<std::byte> attrStorage(attrsSize);
     auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrStorage.data());
-    if (!InitializeProcThreadAttributeList(attrs, 1, 0, &attrsSize)) {
+    if (!attrs || !InitializeProcThreadAttributeList(attrs, 1, 0, &attrsSize)) {
         result.win32Error = GetLastError(); return result;
     }
     struct AttrGuard { LPPROC_THREAD_ATTRIBUTE_LIST p; ~AttrGuard() { DeleteProcThreadAttributeList(p); } } attrsGuard{attrs};
@@ -2993,8 +2996,10 @@ std::vector<ScanResult> RunIsolatedDiagnosticGroup(std::span<const std::wstring>
 }
 
 ScanResult RunIsolatedScan(const std::wstring& filename, const volatile LONG* cancel) {
-    WireResult wire{};
-    ScanProgressReader progress;
+    auto wireStorage = std::make_unique<WireResult>();
+    auto progressStorage = std::make_unique<ScanProgressReader>();
+    auto& wire = *wireStorage;
+    auto& progress = *progressStorage;
     auto result = RunWorkerTransport(L" --scan-worker " + QuoteArgument(filename), cancel, wire,
                                      kScanDeadlineMs, &progress);
     const auto retain = [&] {

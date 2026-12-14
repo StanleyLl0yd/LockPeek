@@ -936,7 +936,8 @@ void ServiceWireTests() {
 void FolderWireTests() {
     using namespace lockpeek;
     const std::wstring folder = L"C:\\Data";
-    WireFolder valid{};
+    auto validStorage = std::make_unique<WireFolder>();
+    auto& valid = *validStorage;
     valid.size = sizeof(valid);
     valid.volume = 1;
     valid.count = 1;
@@ -946,7 +947,8 @@ void FolderWireTests() {
     valid.entries[0].fileId[0] = 9;
     wcscpy_s(valid.entries[0].name, L"file.txt");
     Check(ValidFolderWire(valid, folder), "folder worker accepts bounded direct child and counts");
-    auto bad = valid;
+    auto badStorage = std::make_unique<WireFolder>(valid);
+    auto& bad = *badStorage;
     wcscpy_s(bad.entries[0].name, L"..\\file.txt");
     Check(!ValidFolderWire(bad, folder), "folder worker rejects escaping child path");
     bad = valid;
@@ -965,7 +967,8 @@ void FolderWireTests() {
     bad = valid;
     bad.flags = 1;
     Check(!ValidFolderWire(bad, folder), "folder worker rejects invented limit crossing");
-    ScanResult observed{};
+    auto observedStorage = std::make_unique<ScanResult>();
+    auto& observed = *observedStorage;
     observed.targetIdentityAvailable = true;
     observed.targetVolume = valid.volume;
     observed.targetFileId = valid.entries[0].fileId;
@@ -1203,11 +1206,13 @@ void UnitTests() {
     {
         using namespace lockpeek;
         CompletionSlot<ScanResult> slot;
-        ScanResult selected{};
+        auto selectedStorage = std::make_unique<ScanResult>();
+        auto& selected = *selectedStorage;
         selected.targetVolume = 42;
         uint32_t error = 0;
         Check(!slot.Take(1, false, selected, error), "no completion before publication");
-        ScanResult previous{};
+        auto previousStorage = std::make_unique<ScanResult>();
+        auto& previous = *previousStorage;
         previous.targetVolume = 17;
         slot.Publish(1, std::move(previous));
         Check(!slot.Take(2, false, selected, error) && selected.targetVolume == 42,
@@ -1219,7 +1224,8 @@ void UnitTests() {
         Check(slot.Take(2, false, selected, error) && error == ERROR_NOT_ENOUGH_MEMORY,
               "scalar error completion needs no result allocation");
         Check(!slot.Take(2, false, selected, error), "error completion is one shot");
-        ScanResult next{};
+        auto nextStorage = std::make_unique<ScanResult>();
+        auto& next = *nextStorage;
         next.targetVolume = 33;
         slot.Publish(3, std::move(next));
         Check(slot.Take(3, false, selected, error) && !error && selected.targetVolume == 33,
@@ -1227,7 +1233,8 @@ void UnitTests() {
     }
     {
         using namespace lockpeek;
-        ScanResult diagnostic{};
+        auto diagnosticStorage = std::make_unique<ScanResult>();
+        auto& diagnostic = *diagnosticStorage;
         Check(!DiagnosticIncomplete(diagnostic) && DiagnosticReasons(diagnostic, true).empty(),
             "empty diagnostic has no recorded incompleteness indicators");
         for (int reason = 0; reason < 9; ++reason) {
@@ -1246,7 +1253,8 @@ void UnitTests() {
             Check(DiagnosticIncomplete(diagnostic) && !DiagnosticReasons(diagnostic, true).empty() &&
                 !DiagnosticReasons(diagnostic, false).empty(), "every diagnostic uncertainty indicator is reported");
         }
-        ScanResult d3{};
+        auto d3Storage = std::make_unique<ScanResult>();
+        auto& d3 = *d3Storage;
         d3.targetIdentityAvailable = true;
         d3.targetVolume = 1;
         d3.targetFileId[0] = 2;
@@ -1299,7 +1307,8 @@ void UnitTests() {
         Check(D3SelectionFor(d3, 0, 8, 99) != selection, "D3 selection is generation bound");
         Check(!D4ReviewSelectionFor(d3, 0, 7, 99, true),
               "D4 refuses D3-permitted partial report even for a verified positive");
-        auto d4 = d3;
+        auto d4Storage = std::make_unique<ScanResult>(d3);
+        auto& d4 = *d4Storage;
         d4.partial = false;
         const auto d4Review = D4ReviewSelectionFor(d4, 0, 7, 99, true);
         Check(d4Review && selection && d4Review->process == selection->process &&
@@ -1314,24 +1323,28 @@ void UnitTests() {
         for (const auto counter : {&ScanResult::inaccessible, &ScanResult::uninspectable,
                                    &ScanResult::skippedPathQueries,
                                    &ScanResult::ntstatus, &ScanResult::debugPrivilegeError}) {
-            auto incomplete = d4;
+            auto incompleteStorage = std::make_unique<ScanResult>(d4);
+            auto& incomplete = *incompleteStorage;
             incomplete.*counter = 1;
             Check(!D4ReviewSelectionFor(incomplete, 0, 7, 99, true),
                   "D4 counter-only uncertainty refuses review selection");
         }
-        auto failedD4 = d4;
+        auto failedD4Storage = std::make_unique<ScanResult>(d4);
+        auto& failedD4 = *failedD4Storage;
         failedD4.win32Error = ERROR_ACCESS_DENIED;
         Check(!D4ReviewSelectionFor(failedD4, 0, 7, 99, true), "D4 rejects scan error");
         for (const auto flag : {&ScanResult::partial, &ScanResult::truncated, &ScanResult::timeout,
                                 &ScanResult::canceled}) {
-            auto incomplete = d4;
+            auto incompleteStorage = std::make_unique<ScanResult>(d4);
+            auto& incomplete = *incompleteStorage;
             incomplete.*flag = true;
             Check(!D4ReviewSelectionFor(incomplete, 0, 7, 99, true),
                   "D4 incomplete status refuses review selection");
         }
         for (const auto status : {DebugPrivilegeStatus::Enabled, DebugPrivilegeStatus::NotAssigned,
                                   DebugPrivilegeStatus::Failed, static_cast<DebugPrivilegeStatus>(255)}) {
-            auto nonordinary = d4;
+            auto nonordinaryStorage = std::make_unique<ScanResult>(d4);
+            auto& nonordinary = *nonordinaryStorage;
             nonordinary.debugPrivilegeStatus = status;
             Check(!D4ReviewSelectionFor(nonordinary, 0, 7, 99, true),
                   "D4 rejects nonordinary or unknown recorded debug context");
@@ -1500,7 +1513,8 @@ void UnitTests() {
           !lockpeek::UseDark(Theme::Dark, true, true), "theme override and high contrast precedence");
 
     using namespace lockpeek;
-    WireResult wire{};
+    auto wireStorage = std::make_unique<WireResult>();
+    auto& wire = *wireStorage;
     wire.size = sizeof(wire);
     Check(ValidWire(wire), "empty valid IPC payload");
     {
@@ -1513,7 +1527,8 @@ void UnitTests() {
                   "probe presentation preserves uncertainty in both languages");
         }
         TargetIdentity expected{123, {1, 2}};
-        ScanResult selected{};
+        auto selectedStorage = std::make_unique<ScanResult>();
+        auto& selected = *selectedStorage;
         selected.targetIdentityAvailable = true;
         selected.targetVolume = expected.volume;
         selected.targetFileId = expected.fileId;
@@ -1575,7 +1590,8 @@ void UnitTests() {
     wire.flags = 0;
     wire.targetFileId = {};
     wire.eligibleHandles = wire.examinedHandles = wire.cachedNegativeHandles = 0;
-    WireResult access{};
+    auto accessStorage = std::make_unique<WireResult>();
+    auto& access = *accessStorage;
     access.size = sizeof(access);
     access.eligibleHandles = access.examinedHandles = access.inaccessible = 2;
     access.inaccessibleHandleCandidates = 2;
@@ -1610,7 +1626,8 @@ void UnitTests() {
     access.flags = 1;
     access.duplicateFailures = access.uninspectable = 1;
     Check(!ValidWire(access), "reject double-counting inaccessible and attempted candidates");
-    WireResult breakdown{};
+    auto breakdownStorage = std::make_unique<WireResult>();
+    auto& breakdown = *breakdownStorage;
     breakdown.size = sizeof(breakdown);
     breakdown.flags = 1;
     breakdown.eligibleHandles = breakdown.examinedHandles = 8;
@@ -1643,7 +1660,8 @@ void UnitTests() {
     ++breakdown.cachedNegativeHandles;
     Check(!ValidWire(breakdown), "reject overlapping cached negative and failed candidate counts");
     Check(sizeof(WireResult) <= 8192, "worker IPC must fit pipe buffer");
-    WireResult privilege{};
+    auto privilegeStorage = std::make_unique<WireResult>();
+    auto& privilege = *privilegeStorage;
     privilege.size = sizeof(privilege);
     privilege.debugPrivilegeStatus = static_cast<uint32_t>(DebugPrivilegeStatus::Enabled);
     privilege.workersUsed = kElevatedScanWorkers;
@@ -1668,7 +1686,8 @@ void UnitTests() {
     Check(ValidWire(privilege), "accept bounded slowest operation timing diagnostic");
     privilege.slowestOperationStage = 0;
     Check(!ValidWire(privilege), "reject inconsistent timing without stage");
-    WireResult capped{};
+    auto cappedStorage = std::make_unique<WireResult>();
+    auto& capped = *cappedStorage;
     capped.size = sizeof(capped);
     capped.eligibleHandles = capped.examinedHandles = capped.inaccessible = kMaxInaccessibleDetails + 1;
     capped.inaccessibleHandleCandidates = capped.inaccessible;
@@ -1695,7 +1714,8 @@ void UnitTests() {
     Check(!ValidWire(wire), "reject verified File ID flag with all-zero identity");
     wire.targetFileId[0] = 1;
     Check(ValidWire(wire), "accept valid evidence");
-    auto inconsistent = wire;
+    auto inconsistentStorage = std::make_unique<WireResult>(wire);
+    auto& inconsistent = *inconsistentStorage;
     inconsistent.win32Error = ERROR_GEN_FAILURE;
     Check(!ValidWire(inconsistent), "reject confirmed holders on failed terminal scan");
     inconsistent = wire;
@@ -1740,14 +1760,16 @@ void UnitTests() {
     Check(!ValidWire(wire), "reject timeout without incomplete scan flag");
     wire.flags = 9;
     Check(ValidWire(wire), "accept versioned internal worker timeout");
-    ScanResult timeoutOriginal{};
+    auto timeoutOriginalStorage = std::make_unique<ScanResult>();
+    auto& timeoutOriginal = *timeoutOriginalStorage;
     timeoutOriginal.partial = true;
     timeoutOriginal.timeout = true;
     timeoutOriginal.targetIdentityAvailable = true;
     wire.flags = EncodeScanFlags(timeoutOriginal);
     wire.targetFileId[0] = 1;
     wire.hits[0].match = 1;
-    ScanResult timeoutRestored{};
+    auto timeoutRestoredStorage = std::make_unique<ScanResult>();
+    auto& timeoutRestored = *timeoutRestoredStorage;
     DecodeScanFlags(timeoutRestored, wire.flags);
     Check(ValidWire(wire) && timeoutRestored.timeout && timeoutRestored.partial &&
           timeoutRestored.targetIdentityAvailable && !timeoutRestored.truncated,
@@ -1767,11 +1789,12 @@ void UnitTests() {
           "cache proven pipe/character file-object nonmatches");
     Check(!IsDefiniteNonDiskType(FILE_TYPE_DISK) && !IsDefiniteNonDiskType(FILE_TYPE_UNKNOWN),
           "never cache disk handles or ambiguous file-type failures");
-    Check(kScanDeadlineMs == 26000, "parent watchdog allows a bounded 22s worker scan and reply");
+    static_assert(kScanDeadlineMs == 26000, "parent watchdog allows a bounded 22s worker scan and reply");
     Check(FairHandleOrder({}).empty(), "fair scheduling handles an empty snapshot");
     Check(FairHandleOrder({77, 77, 77}) == std::vector<size_t>({0, 1, 2}),
           "fair scheduling retains order within one process");
-    ScanResult timedOut{};
+    auto timedOutStorage = std::make_unique<ScanResult>();
+    auto& timedOut = *timedOutStorage;
     timedOut.partial = true;
     timedOut.timeout = true;
     timedOut.targetIdentityAvailable = true;
@@ -1815,7 +1838,8 @@ void UnitTests() {
     {
         using lockpeek::WaitObservation;
         const std::array<uint8_t, 16> id{};
-        ScanResult result{};
+        auto resultStorage = std::make_unique<ScanResult>();
+        auto& result = *resultStorage;
         result.targetIdentityAvailable = true;
         auto evaluate = [&](bool waiting, bool had, bool pinned) {
             const lockpeek::WaitIdentityHistory history{pinned, false, 0, id};
@@ -1850,11 +1874,13 @@ void UnitTests() {
               evaluate(true, true, false) == WaitObservation::None,
               "no notification without current identity, even with prior matches");
         lockpeek::WaitIdentityHistory history{};
-        ScanResult heuristic{};
+        auto heuristicStorage = std::make_unique<ScanResult>();
+        auto& heuristic = *heuristicStorage;
         heuristic.hits.push_back({321, 0, Match::Path, {}});
         history.Begin(heuristic);
         Check(!history.pinned && history.unverifiedMatches, "wait records initial path-only matches");
-        ScanResult verified{};
+        auto verifiedStorage = std::make_unique<ScanResult>();
+        auto& verified = *verifiedStorage;
         verified.targetIdentityAvailable = true;
         verified.targetVolume = 7;
         verified.targetFileId[0] = 9;
@@ -1889,7 +1915,8 @@ void UnitTests() {
               lockpeek::NotifyWaitObservation(true, WaitObservation::PartialUnpinned),
               "notification gate rejects opt-out, no observation and replacement");
     }
-    ScanResult observed{};
+    auto observedStorage = std::make_unique<ScanResult>();
+    auto& observed = *observedStorage;
     Check(!NoMatchingHandlesObserved(observed), "waiting does not infer release without file identity");
     observed.targetIdentityAvailable = true;
     Check(NoMatchingHandlesObserved(observed), "waiting can notice absence of observed holders");
@@ -1912,12 +1939,14 @@ void UnitTests() {
     observed.win32Error = ERROR_SUCCESS;
     observed.ntstatus = 0xC0000001u;
     Check(!NoMatchingHandlesObserved(observed), "waiting ignores NTSTATUS-only failed observations");
-    ScanResult invalidMetadata{};
+    auto invalidMetadataStorage = std::make_unique<ScanResult>();
+    auto& invalidMetadata = *invalidMetadataStorage;
     invalidMetadata.hits.push_back({0, 0, Match::Path, {}});
     PopulateProcessNames(invalidMetadata);
     Check(invalidMetadata.partial && invalidMetadata.hits.empty(),
           "uninspectable process identity is marked incomplete and invalid PID removed");
-    ScanResult staleDiagnostic{};
+    auto staleDiagnosticStorage = std::make_unique<ScanResult>();
+    auto& staleDiagnostic = *staleDiagnosticStorage;
     staleDiagnostic.inaccessibleProcesses.push_back({GetCurrentProcessId(), ERROR_ACCESS_DENIED, 1, {}});
     staleDiagnostic.inaccessibleProcesses.push_back({GetCurrentProcessId(), ERROR_ACCESS_DENIED, 0, {}});
     PopulateProcessNames(staleDiagnostic);
@@ -1929,7 +1958,8 @@ void UnitTests() {
         ULARGE_INTEGER identity{};
         identity.LowPart = created.dwLowDateTime;
         identity.HighPart = created.dwHighDateTime;
-        ScanResult namedDiagnostic{};
+        auto namedDiagnosticStorage = std::make_unique<ScanResult>();
+        auto& namedDiagnostic = *namedDiagnosticStorage;
         namedDiagnostic.inaccessibleProcesses.push_back({GetCurrentProcessId(), ERROR_ACCESS_DENIED, identity.QuadPart, {}});
         PopulateProcessNames(namedDiagnostic);
         Check(!namedDiagnostic.inaccessibleProcesses[0].image.empty(),
@@ -2241,7 +2271,8 @@ void IntegrationTests() {
                            WaitForSingleObject(ready1.get(), 10000) == WAIT_OBJECT_0;
         Check(first, "start one deterministic file holder");
         if (first) {
-            const auto single = lockpeek::RunIsolatedScan(path, nullptr);
+            const std::unique_ptr<lockpeek::ScanResult> singleStorage(new lockpeek::ScanResult(lockpeek::RunIsolatedScan(path, nullptr)));
+            const auto& single = *singleStorage;
             DescribeScan("single", single);
             bool found = false;
             for (const auto& hit : single.hits) if (hit.pid == a.pid) found = true;
@@ -2281,11 +2312,13 @@ void IntegrationTests() {
                     SetEnvironmentVariableW(progressPid, std::to_wstring(a.pid).c_str()) &&
                     SetEnvironmentVariableW(progressReady, progressName.c_str()) &&
                     SetEnvironmentVariableW(progressFault, L"progress-exit")) {
-                    const auto interrupted = lockpeek::RunIsolatedScan(path, nullptr);
+                    const std::unique_ptr<lockpeek::ScanResult> interruptedStorage(new lockpeek::ScanResult(lockpeek::RunIsolatedScan(path, nullptr)));
+                    const auto& interrupted = *interruptedStorage;
                     Check(interrupted.win32Error == ERROR_GEN_FAILURE && retained(interrupted),
                           "actual initial owned observation survives abnormal worker exit without action authority");
                     if (SetEnvironmentVariableW(progressFault, L"progress-hang")) {
-                        const auto timed = lockpeek::RunIsolatedScan(path, nullptr);
+                        const std::unique_ptr<lockpeek::ScanResult> timedStorage(new lockpeek::ScanResult(lockpeek::RunIsolatedScan(path, nullptr)));
+                        const auto& timed = *timedStorage;
                         Check(timed.timeout && !timed.canceled && retained(timed) &&
                               WaitForSingleObject(progressEvent.get(), 0) == WAIT_OBJECT_0,
                               "actual initial owned observation survives watchdog after positive frame");
@@ -2296,7 +2329,8 @@ void IntegrationTests() {
                             signaled = WaitForSingleObject(progressEvent.get(), 15000) == WAIT_OBJECT_0;
                             InterlockedExchange(&canceled, 1);
                         });
-                        const auto stopped = lockpeek::RunIsolatedScan(path, &canceled);
+                        const std::unique_ptr<lockpeek::ScanResult> stoppedStorage(new lockpeek::ScanResult(lockpeek::RunIsolatedScan(path, &canceled)));
+                        const auto& stopped = *stoppedStorage;
                         cancel.join();
                         Check(signaled && stopped.canceled && retained(stopped),
                               "actual initial owned observation survives cancellation after positive frame");
@@ -2306,7 +2340,8 @@ void IntegrationTests() {
             failures += M4COwnedHolderEvidenceTests(path, a.p, a.pid, single);
             constexpr wchar_t confirmFault[] = L"LOCKPEEK_TEST_SCAN_FAULT";
             if (SetEnvironmentVariableW(confirmFault, L"confirm-fail")) {
-                const auto failed = lockpeek::RunIsolatedScan(path, nullptr);
+                const std::unique_ptr<lockpeek::ScanResult> failedStorage(new lockpeek::ScanResult(lockpeek::RunIsolatedScan(path, nullptr)));
+                const auto& failed = *failedStorage;
                 Check(SetEnvironmentVariableW(confirmFault, nullptr) != FALSE,
                     "clear test-only confirmation failure mode");
                 Check(failed.win32Error && failed.ntstatus == 0xC0000001u && failed.partial &&
@@ -2364,7 +2399,8 @@ void IntegrationTests() {
         const bool both = first && second;
         Check(both, "start two deterministic file holders");
         if (both) {
-            const auto result = lockpeek::RunIsolatedScan(path, nullptr);
+            const std::unique_ptr<lockpeek::ScanResult> resultStorage(new lockpeek::ScanResult(lockpeek::RunIsolatedScan(path, nullptr)));
+            const auto& result = *resultStorage;
             DescribeScan("dual", result);
             Check(!result.win32Error && !result.timeout, "isolated native scan succeeded");
             bool foundA = false, foundB = false;
@@ -2375,7 +2411,8 @@ void IntegrationTests() {
             Check(foundA && foundB, "detect both holding processes by PID");
             Check(!result.hits.empty(), "return structured matching evidence");
             if (hasHardlink) {
-                const auto alternate = lockpeek::RunIsolatedScan(alias, nullptr);
+                const std::unique_ptr<lockpeek::ScanResult> alternateStorage(new lockpeek::ScanResult(lockpeek::RunIsolatedScan(alias, nullptr)));
+                const auto& alternate = *alternateStorage;
                 DescribeScan("hardlink", alternate);
                 bool aliasA = false, aliasB = false;
                 for (const auto& hit : alternate.hits) {
@@ -2390,7 +2427,8 @@ void IntegrationTests() {
         CheckHolderExit(a);
         CheckHolderExit(b);
     }
-    const auto cleared = lockpeek::RunIsolatedScan(path, nullptr);
+    const std::unique_ptr<lockpeek::ScanResult> clearedStorage(new lockpeek::ScanResult(lockpeek::RunIsolatedScan(path, nullptr)));
+    const auto& cleared = *clearedStorage;
     DescribeScan("cleared", cleared);
     Check(!cleared.win32Error && !cleared.timeout, "recheck after holders exit");
     Check(cleared.hits.empty(), "no stale holders after processes exited");
@@ -2401,7 +2439,8 @@ void IntegrationTests() {
                               WaitForSingleObject(ready3.get(), 10000) == WAIT_OBJECT_0;
         Check(launched, "start holder that explicitly allows delete sharing");
         if (launched) {
-            const auto scan = lockpeek::RunIsolatedScan(path, nullptr);
+            const std::unique_ptr<lockpeek::ScanResult> scanStorage(new lockpeek::ScanResult(lockpeek::RunIsolatedScan(path, nullptr)));
+            const auto& scan = *scanStorage;
             DescribeScan("sharing", scan);
             bool found = false;
             for (const auto& hit : scan.hits) if (hit.pid == permissive.pid) found = true;
@@ -2474,11 +2513,13 @@ void IntegrationTests() {
     Check(DeleteFileW(path.c_str()) != FALSE, "clean up temporary test file");
     Check(lockpeek::RunIsolatedDeleteProbe(path, {cleared.targetVolume, cleared.targetFileId}, nullptr).status ==
           lockpeek::DeleteProbeStatus::Missing, "missing path is not a deletion-sharing conclusion");
-    const auto absent = lockpeek::RunIsolatedScan(path, nullptr);
+    const std::unique_ptr<lockpeek::ScanResult> absentStorage(new lockpeek::ScanResult(lockpeek::RunIsolatedScan(path, nullptr)));
+    const auto& absent = *absentStorage;
     Check(absent.win32Error == ERROR_FILE_NOT_FOUND || absent.win32Error == ERROR_PATH_NOT_FOUND,
           "missing file reports precise error");
     volatile LONG alreadyCanceled = 1;
-    const auto canceled = lockpeek::RunIsolatedScan(path, &alreadyCanceled);
+    const std::unique_ptr<lockpeek::ScanResult> canceledStorage(new lockpeek::ScanResult(lockpeek::RunIsolatedScan(path, &alreadyCanceled)));
+    const auto& canceled = *canceledStorage;
     Check(canceled.canceled && canceled.partial && canceled.hits.empty(),
           "canceled scan does not start or publish stale results");
 }
@@ -2969,7 +3010,11 @@ void GuiResourceGrowthSmoke(HWND window, const Child& child) {
         beforeIdle.user, afterIdle.user);
     const auto scan = [&]() { return RecheckOwnedFile(window, child); };
     GuiResources baseline{};
-    const bool warmed = scan() && scan() && SampleGuiResources(child, window, baseline);
+    bool warmed = true;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!scan()) { warmed = false; break; }
+    }
+    warmed = warmed && SampleGuiResources(child, window, baseline);
     Check(warmed, "owned GUI resource baseline after two warmup scans");
     if (!warmed) return;
     std::printf("RESOURCE baseline: handles=%lu GDI=%lu USER=%lu\n",
@@ -4091,7 +4136,7 @@ int BatchGuiFixture(wchar_t** argv) {
     std::wstring report;
     const bool finished = AwaitBatchReport(child, search, report, 145000, true);
     Check(finished, "actual ordinary batch GUI completes both file observations");
-    if (finished) {
+    if (finished && search.window) {
         const auto marker = L"PID " + std::to_wstring(GetCurrentProcessId()) + L" [File ID]";
         const size_t a = report.find(argv[3]), b = report.find(argv[4]);
         const size_t firstHit = report.find(marker, a);
@@ -4184,21 +4229,25 @@ int FolderGuiFixture(wchar_t** argv) {
 int FolderEnumerationFixture(wchar_t** argv) {
     using namespace lockpeek;
     if (RequireOrdinaryToken() != ERROR_SUCCESS) return 20;
-    const auto limited = RunIsolatedFolder(argv[2], nullptr);
+    const std::unique_ptr<FolderResult> limitedStorage(new FolderResult(RunIsolatedFolder(argv[2], nullptr)));
+    const auto& limited = *limitedStorage;
     Check(!limited.canceled && !limited.timeout && !limited.wire.error &&
           limited.wire.flags == 1 && limited.wire.count == kFolderMaxFiles &&
           limited.wire.visited == kFolderMaxFiles + 1 &&
           !limited.wire.subdirectories && !limited.wire.skipped,
           "actual ordinary folder enumeration reports file limit instead of full coverage");
-    const auto empty = RunIsolatedFolder(argv[3], nullptr);
+    const std::unique_ptr<FolderResult> emptyStorage(new FolderResult(RunIsolatedFolder(argv[3], nullptr)));
+    const auto& empty = *emptyStorage;
     Check(!empty.wire.error && !empty.canceled && !empty.timeout &&
           !empty.wire.flags && !empty.wire.count && !empty.wire.visited,
           "actual ordinary empty folder enumeration has no direct children");
-    const auto missing = RunIsolatedFolder(argv[4], nullptr);
+    const std::unique_ptr<FolderResult> missingStorage(new FolderResult(RunIsolatedFolder(argv[4], nullptr)));
+    const auto& missing = *missingStorage;
     Check(missing.wire.error && !missing.wire.count,
           "actual ordinary missing directory fails without child evidence");
     volatile LONG canceled = 1;
-    const auto stopped = RunIsolatedFolder(argv[2], &canceled);
+    const std::unique_ptr<FolderResult> stoppedStorage(new FolderResult(RunIsolatedFolder(argv[2], &canceled)));
+    const auto& stopped = *stoppedStorage;
     Check(stopped.canceled && stopped.wire.error && !stopped.wire.count,
           "actual ordinary folder worker cancellation refuses child evidence");
     std::printf("FOLDER ENUMERATION FAILURES: %d\n", failures);
@@ -4219,10 +4268,13 @@ int ExplorerMenuFixture(const std::wstring& exe) {
         return status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND;
     };
     const auto read = [](const std::wstring& path, const wchar_t* name) {
-        wchar_t value[32768]{};
-        DWORD bytes = sizeof(value);
-        return RegGetValueW(HKEY_CURRENT_USER, path.c_str(), name, RRF_RT_REG_SZ,
-            nullptr, value, &bytes) == ERROR_SUCCESS ? std::wstring(value) : std::wstring{};
+        std::wstring value(32768, L'\0');
+        DWORD bytes = static_cast<DWORD>(value.size() * sizeof(wchar_t));
+        if (RegGetValueW(HKEY_CURRENT_USER, path.c_str(), name, RRF_RT_REG_SZ,
+            nullptr, value.data(), &bytes) != ERROR_SUCCESS || bytes < sizeof(wchar_t) ||
+            bytes % sizeof(wchar_t) || bytes > value.size() * sizeof(wchar_t) ||
+            value[bytes / sizeof(wchar_t) - 1] != L'\0') return std::wstring{};
+        return std::wstring(value.c_str());
     };
     const auto command = [&](const wchar_t* key, const wchar_t* mode) {
         const auto actual = read(std::wstring(key) + L"\\command", nullptr);
@@ -4420,10 +4472,11 @@ int DiagnosticOwnedFixture(wchar_t** argv) {
         &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (!input.good() || !error.good()) return 23;
     SIZE_T size = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    if (InitializeProcThreadAttributeList(nullptr, 1, 0, &size) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || !size) return 24;
     std::vector<std::byte> storage(size);
     auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-    if (!InitializeProcThreadAttributeList(attributes, 1, 0, &size)) return 24;
+    if (!attributes || !InitializeProcThreadAttributeList(attributes, 1, 0, &size)) return 24;
     struct Guard { LPPROC_THREAD_ATTRIBUTE_LIST p; ~Guard() { DeleteProcThreadAttributeList(p); } } guard{attributes};
     HANDLE handles[]{output.get(), input.get(), error.get()};
     if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles,
@@ -4571,11 +4624,13 @@ int wmain(int argc, wchar_t** argv) {
             const std::wstring_view mode(fault);
             if (mode == L"hang") { Sleep(60000); return 5; }
             if (mode == L"short" || mode == L"oversized" || mode == L"wrong-identity") {
-                lockpeek::WireServiceResult wire{};
+                auto wireStorage = std::make_unique<lockpeek::WireServiceResult>();
+                auto& wire = *wireStorage;
                 wire.size = sizeof(wire);
                 wire.count = 1;
                 wire.entries[0] = {1, 0, 1};
-                std::array<std::byte, sizeof(wire) + 1> bytes{};
+                auto bytesStorage = std::make_unique<std::array<std::byte, sizeof(wire) + 1>>();
+                auto& bytes = *bytesStorage;
                 std::memcpy(bytes.data(), &wire, sizeof(wire));
                 DWORD size = static_cast<DWORD>(sizeof(wire));
                 if (mode == L"short") --size;
@@ -4594,7 +4649,8 @@ int wmain(int argc, wchar_t** argv) {
         if (length && length < std::size(fault)) {
             if (std::wstring_view(fault) == L"hang") { Sleep(60000); return 5; }
             if (std::wstring_view(fault) == L"oversized") {
-                std::array<std::byte, sizeof(lockpeek::WireDeleteProbe) + 1> bytes{};
+                auto bytesStorage = std::make_unique<std::array<std::byte, sizeof(lockpeek::WireDeleteProbe) + 1>>();
+                auto& bytes = *bytesStorage;
                 DWORD written = 0;
                 return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), bytes.data(), static_cast<DWORD>(bytes.size()),
                                  &written, nullptr) && written == bytes.size() ? 0 : 6;
@@ -4621,9 +4677,11 @@ int wmain(int argc, wchar_t** argv) {
             const std::wstring_view mode(fault);
             if (mode == L"hang") { Sleep(60000); return 5; }
             if (mode == L"valid" || mode == L"short" || mode == L"oversized") {
-                lockpeek::WireResult wire{};
+                auto wireStorage = std::make_unique<lockpeek::WireResult>();
+                auto& wire = *wireStorage;
                 wire.size = sizeof(wire);
-                std::array<std::byte, sizeof(wire) + 1> bytes{};
+                auto bytesStorage = std::make_unique<std::array<std::byte, sizeof(wire) + 1>>();
+                auto& bytes = *bytesStorage;
                 std::memcpy(bytes.data(), &wire, sizeof(wire));
                 DWORD size = static_cast<DWORD>(sizeof(wire));
                 if (mode == L"oversized") ++size;
@@ -4659,17 +4717,20 @@ int wmain(int argc, wchar_t** argv) {
             if (mode == L"abnormal") return 5;
             if (mode == L"short" || mode == L"oversized" || mode == L"malformed" ||
                 mode == L"empty" || mode == L"foreign") {
-                lockpeek::MappingSweep fake{};
+                auto fakeStorage = std::make_unique<lockpeek::MappingSweep>();
+                auto& fake = *fakeStorage;
                 if (mode == L"foreign") {
                     fake.requested = fake.visited = fake.inspected = 1;
                     fake.regions = fake.candidates = fake.nameQueries = 1;
                     fake.matchedProcesses = fake.count = 1;
                     fake.hits[0] = {1, 0xffffffffu, 0, 1};
                 }
-                lockpeek::MappingWire wire{};
+                auto wireStorage = std::make_unique<lockpeek::MappingWire>();
+                auto& wire = *wireStorage;
                 if (!lockpeek::EncodeMappingWire(fake, wire)) return 5;
                 if (mode == L"malformed") wire[0] = 0;
-                std::array<std::byte, sizeof(wire) + 1> bytes{};
+                auto bytesStorage = std::make_unique<std::array<std::byte, sizeof(wire) + 1>>();
+                auto& bytes = *bytesStorage;
                 std::memcpy(bytes.data(), wire.data(), sizeof(wire));
                 DWORD size = static_cast<DWORD>(sizeof(wire));
                 if (mode == L"short") --size;

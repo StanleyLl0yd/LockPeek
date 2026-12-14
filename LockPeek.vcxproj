@@ -46,7 +46,7 @@
       <SubSystem>Windows</SubSystem>
       <EnableCOMDATFolding>true</EnableCOMDATFolding><OptimizeReferences>true</OptimizeReferences>
       <LinkTimeCodeGeneration Condition="'$(LockPeekAssurance)'!='Analyze'">UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
-      <GenerateManifest>false</GenerateManifest>
+      <GenerateManifest>false</GenerateManifest><EnableUAC>false</EnableUAC>
       <AdditionalOptions>/MANIFEST:NO /INCREMENTAL:NO /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /guard:cf %(AdditionalOptions)</AdditionalOptions>
       <AdditionalDependencies>kernel32.lib;user32.lib;gdi32.lib;comctl32.lib;comdlg32.lib;shell32.lib;advapi32.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
@@ -59,7 +59,7 @@
       <AdditionalOptions>$(LockPeekCxxStandard) $(LockPeekAnalyze) /GS /GR- /EHsc /utf-8 %(AdditionalOptions)</AdditionalOptions>
       <PreprocessorDefinitions>UNICODE;_UNICODE;_WIN32_WINNT=0x0A00;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <Link><SubSystem>Windows</SubSystem><GenerateManifest>false</GenerateManifest><AdditionalOptions>/MANIFEST:NO %(AdditionalOptions)</AdditionalOptions>
+    <Link><SubSystem>Windows</SubSystem><GenerateManifest>false</GenerateManifest><EnableUAC>false</EnableUAC><AdditionalOptions>/MANIFEST:NO %(AdditionalOptions)</AdditionalOptions>
       <AdditionalDependencies>kernel32.lib;user32.lib;gdi32.lib;comctl32.lib;comdlg32.lib;shell32.lib;advapi32.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
