@@ -184,7 +184,7 @@ int HoldMappedFile(const wchar_t* filename, const wchar_t* ready, const wchar_t*
     const Handle readyEvent(OpenEventW(EVENT_MODIFY_STATE, FALSE, ready));
     const Handle stopEvent(OpenEventW(SYNCHRONIZE, FALSE, stop));
     if (!readyEvent.good() || !stopEvent.good() || !SetEvent(readyEvent.get())) return 6;
-    return WaitForSingleObject(stopEvent.get(), 60000) == WAIT_OBJECT_0 ? 0 : 7;
+    return WaitForSingleObject(stopEvent.get(), 120000) == WAIT_OBJECT_0 ? 0 : 7;
 }
 
 void OwnedMappedPathTests() {
@@ -583,6 +583,9 @@ void OwnedRemoteMappingTests(bool requireOrdinary) {
     bool childInHandleRows = false;
     for (const auto& hit : extended.hits) if (hit.pid == child.pid) childInHandleRows = true;
     Check(!childInHandleRows, "mapping-only child is never synthesized into handle/action rows");
+    if (requireOrdinary && foundChild)
+        Check(RunUiMappingRegression(GetModuleHandleW(nullptr), files.data, child.p, Check) == 0,
+              "ordinary actual native mapping regression completed");
     Check(WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "mapping observations leave owned child running");
     std::printf("MAPPING OWNED REMOTE data=%u image=%u control=%u uncertain=%u/%u/%u limited=%d/%d/%d timedOut=%d/%d/%d\n",
         data.dataMatches, image.imageMatches, absent.imageMatches + absent.dataMatches,
@@ -1015,6 +1018,28 @@ void DiagnosticCliTests() {
         json.find("\"pid\":42") != std::string::npos &&
         json.find("\"lock_release_guaranteed\":false") != std::string::npos,
         "diagnostic CLI JSON preserves identity precision, escapes text and reports uncertainty");
+    ScanResult mappingOnly{};
+    mappingOnly.targetIdentityAvailable = true;
+    mappingOnly.targetFileId[0] = 1;
+    mappingOnly.mappingRequested = true;
+    auto& mapped = mappingOnly.mapping;
+    mapped.requested = mapped.visited = mapped.inspected = 1;
+    mapped.regions = mapped.candidates = mapped.nameQueries = 1;
+    mapped.matchedProcesses = mapped.count = 1;
+    mapped.hits[0] = {UINT64_MAX, 77, 0, 1};
+    const auto mappedJson = DiagnosticJsonLine(0, paths[0], mappingOnly);
+    Check(ValidMappingSweep(mapped) &&
+          mappedJson.find("\"mapping_observation\":{") != std::string::npos &&
+          mappedJson.find("\"observations\":[{\"pid\":77,\"creation\":\"18446744073709551615\",\"image_regions\":0,\"data_regions\":1}]") != std::string::npos &&
+          mappedJson.find("\"holders\":[]") != std::string::npos &&
+          !D3SelectionFor(mappingOnly, 0, 1, 0) &&
+          MappingReport(mappingOnly, true).find(L"not action targets") != std::wstring::npos &&
+          MappingReport(mappingOnly, false).find(L"эвристика; без действий") != std::wstring::npos,
+          "mapping-only evidence remains separate in bilingual report, CLI and action admission");
+    mappingOnly.canceled = true;
+    Check(DiagnosticJsonLine(0, paths[0], mappingOnly).find("\"observations\":[]") != std::string::npos &&
+          MappingReport(mappingOnly, true).find(L"PID 77") == std::wstring::npos,
+          "interrupted extended result suppresses mapped rows");
     observed.inaccessible = 1;
     Check(!DiagnosticComplete(observed) && DiagnosticJsonLine(0, paths[0], observed).find(
         "\"status\":\"incomplete\"") != std::string::npos, "diagnostic CLI reports incomplete evidence");
