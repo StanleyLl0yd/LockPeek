@@ -814,6 +814,8 @@ INT_PTR CALLBACK BatchDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) 
                 if (done && !state->allComplete) report += state->Text(L" · Incomplete evidence", L" · Неполные данные");
                 report += state->Text(L"\r\nRead-only observations. Open handles do not prove a deletion lock; no matches do not guarantee release.\r\n",
                                       L"\r\nНаблюдения без изменений. Дескрипторы не доказывают блокировку удаления; отсутствие совпадений не гарантирует освобождение.\r\n");
+                report += state->Text(L"Handle-only scan: mapped EXE/DLL/data not checked. For eligible files, Inspect file starts a fresh single-file scan with mapped-path diagnostics.\r\n",
+                                      L"Только дескрипторы: отображённые EXE/DLL и данные не проверяются. Для доступных файлов кнопка «Проверить файл» запускает новую одиночную проверку с диагностикой отображённых путей.\r\n");
                 report += state->report;
             }
             if (failed) report += state->Text(L"\r\nInternal failure; remaining files not observed.", L"\r\nВнутренняя ошибка; оставшиеся файлы не проверены.");

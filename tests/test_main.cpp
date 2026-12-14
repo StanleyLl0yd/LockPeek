@@ -4188,6 +4188,11 @@ int BatchGuiFixture(wchar_t** argv) {
     const bool finished = AwaitBatchReport(child, search, report, 145000, true);
     Check(finished, "actual ordinary batch GUI completes both file observations");
     if (finished && search.window) {
+        Check((report.find(L"Handle-only scan: mapped EXE/DLL/data not checked.") != std::wstring::npos &&
+               report.find(L"Inspect file starts a fresh single-file scan") != std::wstring::npos) ||
+              (report.find(L"Только дескрипторы: отображённые EXE/DLL и данные не проверяются.") != std::wstring::npos &&
+               report.find(L"запускает новую одиночную проверку") != std::wstring::npos),
+              "actual read-only report explains mapping coverage and fresh-scan path");
         const auto marker = L"PID " + std::to_wstring(GetCurrentProcessId()) + L" [File ID]";
         const size_t a = report.find(argv[3]), b = report.find(argv[4]);
         const size_t firstHit = report.find(marker, a);
@@ -4243,6 +4248,11 @@ int FolderGuiFixture(wchar_t** argv) {
     const bool finished = AwaitBatchReport(child, search, report, 145000, true, 3);
     Check(finished, "actual ordinary folder GUI completes three direct file observations");
     if (finished) {
+        Check((report.find(L"Handle-only scan: mapped EXE/DLL/data not checked.") != std::wstring::npos &&
+               report.find(L"Inspect file starts a fresh single-file scan") != std::wstring::npos) ||
+              (report.find(L"Только дескрипторы: отображённые EXE/DLL и данные не проверяются.") != std::wstring::npos &&
+               report.find(L"запускает новую одиночную проверку") != std::wstring::npos),
+              "actual read-only report explains mapping coverage and fresh-scan path");
         const bool directScope = (report.find(L"Subdirectories excluded: 1") != std::wstring::npos ||
             report.find(L"Исключено подпапок: 1") != std::wstring::npos) &&
             report.find(L"excluded.txt") == std::wstring::npos;
