@@ -199,12 +199,18 @@ void OwnedMappedPathTests() {
     struct Cleanup {
         const wchar_t* path;
         void* view = nullptr;
+        std::wstring alias, moved;
+        bool originalOwned = true;
         ~Cleanup() {
             if (view) Check(UnmapViewOfFile(view) != FALSE, "unmap owned data view");
-            Check(DeleteFileW(path) != FALSE, "remove owned mapping fixture");
+            if (!alias.empty()) Check(DeleteFileW(alias.c_str()) != FALSE, "remove owned mapping hardlink");
+            if (!moved.empty()) Check(DeleteFileW(moved.c_str()) != FALSE, "remove renamed mapping fixture");
+            if (originalOwned) Check(DeleteFileW(path) != FALSE, "remove owned mapping fixture");
         }
     } cleanup{temporary};
     NativeMappingPaths target;
+    FILE_ID_INFO originalId{};
+    bool originalIdentityKnown = false;
     {
         const Handle file(CreateFileW(temporary, GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -215,6 +221,8 @@ void OwnedMappedPathTests() {
             Check(false, "size own mapping file"); return;
         }
         target = NativeMappingTargetPath(file.get());
+        originalIdentityKnown = GetFileInformationByHandleEx(file.get(), FileIdInfo,
+            &originalId, sizeof(originalId)) != FALSE;
         const Handle mapping(CreateFileMappingW(file.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
         if (!mapping.good()) { Check(false, "create own read-only mapping"); return; }
         cleanup.view = MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0);
@@ -282,6 +290,79 @@ void OwnedMappedPathTests() {
           "mapping matches either exact path form without case folding or prefix matches");
     Check(ObserveMappedPath(process.get(), {aliases.normalized, L"invalid"}, 1, 5000).error ==
           ERROR_INVALID_PARAMETER, "mapping rejects invalid alternate path");
+    const auto sameId = [](const FILE_ID_INFO& x, const FILE_ID_INFO& y) {
+        return x.VolumeSerialNumber == y.VolumeSerialNumber &&
+            std::memcmp(x.FileId.Identifier, y.FileId.Identifier, sizeof(x.FileId.Identifier)) == 0;
+    };
+    const auto observeCurrentName = [&]() {
+        std::wstring name(32768, L'\0');
+        const auto count = K32GetMappedFileNameW(process.get(), cleanup.view, name.data(),
+            static_cast<DWORD>(name.size()));
+        if (!count || count >= name.size()) return std::wstring{};
+        name.resize(count);
+        return name;
+    };
+    const auto checkExactPathObservation = [&](const NativeMappingPaths& paths, const char* message) {
+        const auto before = observeCurrentName();
+        const auto seen = ObserveMappedPath(process.get(), paths, 65536, 5000);
+        const auto after = observeCurrentName();
+        Check(paths.valid() && !before.empty() && before == after &&
+            !seen.error && !seen.limited && !seen.timedOut && !seen.canceled &&
+            !seen.imageMatches && ((seen.dataMatches > 0) == paths.matches(before)), message);
+        return seen.dataMatches;
+    };
+    Check(originalIdentityKnown, "owned mapping fixture has a File ID for alias comparison");
+    const auto aliasPath = std::wstring(temporary) + L"-alias";
+    if (CreateHardLinkW(aliasPath.c_str(), temporary, nullptr)) {
+        cleanup.alias = aliasPath;
+        NativeMappingPaths aliasTarget;
+        FILE_ID_INFO aliasId{};
+        bool aliasIdentityKnown = false;
+        {
+            const Handle alias(CreateFileW(aliasPath.c_str(), FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+            if (alias.good()) {
+                aliasIdentityKnown = GetFileInformationByHandleEx(alias.get(), FileIdInfo,
+                    &aliasId, sizeof(aliasId)) != FALSE;
+                aliasTarget = NativeMappingTargetPath(alias.get());
+            }
+        }
+        Check(originalIdentityKnown && aliasIdentityKnown && sameId(originalId, aliasId),
+              "actual hardlink aliases the same owned mapped file identity");
+        const auto aliasMatches = checkExactPathObservation(aliasTarget,
+            "actual hardlink mapping result follows exact observed path, not File ID equality");
+        std::printf("MAPPING OWNED HARDLINK matches=%u\n", aliasMatches);
+    } else {
+        Check(false, "create actual owned hardlink mapping control");
+    }
+    const auto movedPath = std::wstring(temporary) + L"-old";
+    if (MoveFileExW(temporary, movedPath.c_str(), 0)) {
+        cleanup.moved = movedPath;
+        cleanup.originalOwned = false;
+        NativeMappingPaths replacementTarget;
+        FILE_ID_INFO replacementId{};
+        bool replacementIdentityKnown = false;
+        {
+            const Handle replacement(CreateFileW(temporary, FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+            if (replacement.good()) {
+                cleanup.originalOwned = true;
+                replacementIdentityKnown = GetFileInformationByHandleEx(replacement.get(), FileIdInfo,
+                    &replacementId, sizeof(replacementId)) != FALSE;
+                replacementTarget = NativeMappingTargetPath(replacement.get());
+            }
+        }
+        Check(originalIdentityKnown && replacementIdentityKnown && !sameId(originalId, replacementId),
+              "actual replacement pathname refers to a different File ID while old view remains");
+        const auto replacementMatches = checkExactPathObservation(replacementTarget,
+            "replacement mapping result remains exact path evidence, not identity proof");
+        std::printf("MAPPING OWNED REPLACEMENT matches=%u\n", replacementMatches);
+    } else {
+        std::printf("MAPPING OWNED REPLACEMENT NOT RUN: retained-view rename refused error=%lu\n",
+            static_cast<unsigned long>(GetLastError()));
+    }
 }
 void OwnedRemoteMappingTests(bool requireOrdinary) {
     using namespace lockpeek;
