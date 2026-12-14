@@ -23,9 +23,18 @@ bool ScanMutations() {
         if (!ValidWire(w)) return true;
         if (w.magic != kMagic || w.size != sizeof(w) || w.count > kMaxHits ||
             w.inaccessibleDetailsCount > kMaxInaccessibleDetails ||
-            w.examinedHandles > w.eligibleHandles) return false;
+            w.examinedHandles > w.eligibleHandles ||
+            uint64_t{w.count} + w.uninspectable + w.inaccessibleHandleCandidates +
+                w.cachedNegativeHandles > w.examinedHandles ||
+            (w.count && (w.win32Error || w.ntstatus))) return false;
+        const bool known = std::any_of(w.targetFileId.begin(), w.targetFileId.end(),
+            [](uint8_t b) { return b != 0; });
+        if (known != ((w.flags & 4u) != 0) || (!known && w.targetVolume) ||
+            ((w.flags & 10u) && !(w.flags & 1u)) ||
+            (w.examinedHandles < w.eligibleHandles && !(w.flags & 8u))) return false;
         for (uint32_t i = 0; i < w.count; ++i)
-            if (!w.hits[i].pid || (w.hits[i].match != 1 && w.hits[i].match != 2)) return false;
+            if (!w.hits[i].pid || (w.hits[i].match != 1 && w.hits[i].match != 2) ||
+                (!w.hits[i].creation && !(w.flags & 1u))) return false;
         return true;
     }, 0x4c504b37u);
 }

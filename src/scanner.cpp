@@ -222,7 +222,14 @@ std::wstring FinalPath(HANDLE h) {
 }
 
 bool FileIdentity(HANDLE h, FILE_ID_INFO& info) {
-    return GetFileInformationByHandleEx(h, FileIdInfo, &info, sizeof(info)) != FALSE;
+    if (!GetFileInformationByHandleEx(h, FileIdInfo, &info, sizeof(info))) return false;
+    if (std::none_of(std::begin(info.FileId.Identifier), std::end(info.FileId.Identifier),
+                     [](BYTE b) { return b != 0; })) {
+        info = {};
+        SetLastError(ERROR_INVALID_DATA);
+        return false;
+    }
+    return true;
 }
 
 bool SameIdentity(const FILE_ID_INFO& a, const FILE_ID_INFO& b) {
@@ -316,12 +323,17 @@ bool NoMatchingHandlesObserved(const ScanResult& result) noexcept {
 
 bool ValidWire(const WireResult& w) noexcept {
     if (w.magic != kMagic || w.size != sizeof(WireResult) || w.count > kMaxHits) return false;
-    if ((w.flags & ~15u) || ((w.flags & 8u) && !(w.flags & 1u))) return false;
-    if (w.examinedHandles > w.eligibleHandles || w.cachedNegativeHandles > w.examinedHandles) return false;
+    if ((w.flags & ~15u) || ((w.flags & 10u) && !(w.flags & 1u))) return false;
+    const bool knownId = std::any_of(w.targetFileId.begin(), w.targetFileId.end(),
+        [](uint8_t b) { return b != 0; });
+    if (knownId != ((w.flags & 4u) != 0) || (!knownId && w.targetVolume)) return false;
+    if (w.examinedHandles > w.eligibleHandles || w.cachedNegativeHandles > w.examinedHandles ||
+        (w.examinedHandles < w.eligibleHandles && !(w.flags & 8u)) ||
+        (w.count && (w.win32Error || w.ntstatus))) return false;
     const uint64_t failedInspection = uint64_t{w.duplicateFailures} + w.unknownFileTypes +
         w.unavailablePaths + w.skippedPathQueries;
     if (failedInspection != w.uninspectable ||
-        failedInspection + w.inaccessibleHandleCandidates + w.cachedNegativeHandles > w.examinedHandles ||
+        failedInspection + w.inaccessibleHandleCandidates + w.cachedNegativeHandles + w.count > w.examinedHandles ||
         ((w.uninspectable || w.inaccessibleHandleCandidates) && !(w.flags & 1u)) ||
         (w.skippedPathQueries && (w.flags & 5u) != 5u) ||
         (w.unavailablePaths && (w.flags & 4u)) ||
@@ -345,7 +357,8 @@ bool ValidWire(const WireResult& w) noexcept {
     }
     for (uint32_t i = 0; i < w.count; ++i) {
         const auto& hit = w.hits[i];
-        if (!hit.pid || (hit.match != 1 && hit.match != 2)) return false;
+        if (!hit.pid || (hit.match != 1 && hit.match != 2) ||
+            (!hit.creation && !(w.flags & 1u))) return false;
         if ((hit.match == static_cast<uint32_t>(Match::FileId)) != ((w.flags & 4u) != 0)) return false;
         for (uint32_t j = 0; j < i; ++j) {
             if (w.hits[j].pid == hit.pid && w.hits[j].creation == hit.creation) return false;
@@ -907,19 +920,22 @@ std::wstring EncodeIdentity(const TargetIdentity& id) {
     return encoded;
 }
 bool ParseIdentity(std::wstring_view encoded, TargetIdentity& id) noexcept {
-    if (encoded.size() != 48) return false;
     id = {};
+    if (encoded.size() != 48) return false;
+    TargetIdentity parsed{};
     for (size_t i = 0; i < encoded.size(); ++i) {
         const wchar_t c = encoded[i];
         if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
         const auto digit = static_cast<uint8_t>(c <= L'9' ? c - L'0' : c - L'a' + 10);
-        if (i < 16) id.volume = (id.volume << 4) | digit;
+        if (i < 16) parsed.volume = (parsed.volume << 4) | digit;
         else {
-            auto& byte = id.fileId[(i - 16) / 2];
+            auto& byte = parsed.fileId[(i - 16) / 2];
             byte = static_cast<uint8_t>((byte << 4) | digit);
         }
     }
-    return UsableIdentity(id);
+    if (!UsableIdentity(parsed)) return false;
+    id = parsed;
+    return true;
 }
 bool MissingPath(DWORD error) noexcept {
     return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
@@ -3035,8 +3051,10 @@ int PrivateIpcMutationTests() {
         auto value = encoded;
         qa::Mutate(std::as_writable_bytes(std::span{value.data(), value.size()}), rng, i);
         if (i % 3 == 0) value.resize(rng.index(value.size() + 1));
-        TargetIdentity id{};
-        if (ParseIdentity(value, id) && (!UsableIdentity(id) || EncodeIdentity(id) != value)) ok = false;
+        TargetIdentity id = expected.file;
+        if (ParseIdentity(value, id)) {
+            if (!UsableIdentity(id) || EncodeIdentity(id) != value) ok = false;
+        } else if (id != TargetIdentity{}) ok = false;
         auto number = std::wstring(L"18446744073709551615");
         qa::Mutate(std::as_writable_bytes(std::span{number.data(), number.size()}), rng, i);
         if (i % 3 == 0) number.resize(rng.index(number.size() + 1));
