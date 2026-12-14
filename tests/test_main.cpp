@@ -3349,12 +3349,17 @@ bool SoakWithinBounds(const GuiSoakSample& baseline, const GuiSoakSample& sample
 }
 int MappingResourceSmoke() {
     using namespace lockpeek;
+    const auto fail = [](const char* stage, DWORD error) {
+        std::printf("MAPPING RESOURCE failure stage=%s win32=%lu\n", stage, static_cast<unsigned long>(error));
+        return false;
+    };
     const auto run = [&]() {
-        if (RequireOrdinaryToken() != ERROR_SUCCESS) return false;
+        const DWORD token = RequireOrdinaryToken();
+        if (token != ERROR_SUCCESS) return fail("ordinary-token", token);
         wchar_t directory[MAX_PATH]{}, file[MAX_PATH]{};
         const DWORD length = GetTempPathW(MAX_PATH, directory);
         if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpr", 0, file))
-            return false;
+            return fail("temp-file", GetLastError());
         struct Cleanup {
             const wchar_t* path;
             void* view = nullptr;
@@ -3363,36 +3368,48 @@ int MappingResourceSmoke() {
                 Check(DeleteFileW(path) != FALSE, "resource fixture removes owned file");
             }
         } cleanup{file};
+        wchar_t longPath[MAX_PATH]{};
+        const auto longLength = GetLongPathNameW(file, longPath, MAX_PATH);
+        const std::wstring target = longLength && longLength < MAX_PATH ? longPath : file;
         {
             const Handle data(CreateFileW(file, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ |
                 FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
             LARGE_INTEGER size{}; size.QuadPart = 4096;
             if (!data.good() || !SetFilePointerEx(data.get(), size, nullptr, FILE_BEGIN) ||
-                !SetEndOfFile(data.get())) return false;
+                !SetEndOfFile(data.get())) return fail("prepare-file", GetLastError());
             const Handle section(CreateFileMappingW(data.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
-            if (!section.good()) return false;
+            if (!section.good()) return fail("create-section", GetLastError());
             cleanup.view = MapViewOfFile(section.get(), FILE_MAP_READ, 0, 0, 0);
-            if (!cleanup.view) return false;
+            if (!cleanup.view) return fail("map-view", GetLastError());
         }
         const DWORD pid = GetCurrentProcessId();
         FILETIME created{}, exited{}, kernel{}, user{};
-        if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return false;
+        if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
+            return fail("creation", GetLastError());
         const auto creation = FileTimeTicks(created);
         const auto start = GetTickCount64();
         constexpr unsigned warmup = 4, iterations = 16;
-        const auto scan = [&]() {
-            if (GetTickCount64() - start >= 100000ULL) return false;
-            const auto result = RunExtendedDiagnosticScan(file, nullptr);
-            if (!result.targetIdentityAvailable || result.win32Error || result.ntstatus ||
-                result.timeout || result.canceled || !result.mappingRequested ||
-                result.mapping.error || !ValidMappingSweep(result.mapping)) return false;
-            for (const auto& hit : result.hits) if (hit.pid == pid) return false;
-            for (uint32_t i = 0; i < result.mapping.count; ++i) {
-                const auto& hit = result.mapping.hits[i];
+        const auto scan = [&](const char* phase, unsigned index) {
+            if (GetTickCount64() - start >= 100000ULL) return fail("total-budget", ERROR_TIMEOUT);
+            const auto result = RunExtendedDiagnosticScan(target, nullptr);
+            const auto& mapping = result.mapping;
+            const bool valid = ValidMappingSweep(mapping);
+            bool ownHolder = false, ownMapping = false;
+            for (const auto& hit : result.hits) if (hit.pid == pid) ownHolder = true;
+            if (valid) for (uint32_t i = 0; i < mapping.count; ++i) {
+                const auto& hit = mapping.hits[i];
                 if (hit.pid == pid && hit.creation == creation && hit.dataRegions && !hit.imageRegions)
-                    return true;
+                    ownMapping = true;
             }
-            return false;
+            std::printf("MAPPING RESOURCE scan phase=%s index=%u identity=%d win32=%lu nt=%u timeout=%d canceled=%d requested=%d mapping_error=%lu flags=%u valid=%d visited=%u inspected=%u unavailable=%u unstable=%u uncertain=%u mapped=%u own_mapping=%d own_holder=%d\n",
+                phase, index, result.targetIdentityAvailable, static_cast<unsigned long>(result.win32Error),
+                result.ntstatus, result.timeout, result.canceled, result.mappingRequested,
+                static_cast<unsigned long>(mapping.error), mapping.flags, valid, mapping.visited,
+                mapping.inspected, mapping.unavailable, mapping.unstable, mapping.uncertain,
+                mapping.count, ownMapping, ownHolder);
+            return result.targetIdentityAvailable && !result.win32Error && !result.ntstatus &&
+                !result.timeout && !result.canceled && result.mappingRequested &&
+                !mapping.error && valid && ownMapping && !ownHolder;
         };
         const auto sample = [&](GuiSoakSample& out) {
             const auto deadline = GetTickCount64() + 2000;
@@ -3401,49 +3418,57 @@ int MappingResourceSmoke() {
                     const Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
                     PROCESSENTRY32W entry{};
                     entry.dwSize = sizeof(entry);
-                    if (!snapshot.good() || !Process32FirstW(snapshot.get(), &entry)) return false;
+                    if (!snapshot.good() || !Process32FirstW(snapshot.get(), &entry))
+                        return fail("process-snapshot", GetLastError());
                     out.threads = out.childEntries = 0;
                     do {
                         if (entry.th32ProcessID == pid) out.threads = entry.cntThreads;
                         else if (entry.th32ParentProcessID == pid) ++out.childEntries;
                     } while (Process32NextW(snapshot.get(), &entry));
-                    if (GetLastError() != ERROR_NO_MORE_FILES || !out.threads) return false;
+                    const auto enumerationError = GetLastError();
+                    if (enumerationError != ERROR_NO_MORE_FILES || !out.threads)
+                        return fail("process-enumeration", enumerationError);
                 }
                 if (!out.childEntries) {
                     PROCESS_MEMORY_COUNTERS_EX memory{};
                     memory.cb = sizeof(memory);
                     if (!GetProcessHandleCount(GetCurrentProcess(), &out.gui.handles) ||
                         !GetProcessMemoryInfo(GetCurrentProcess(),
-                            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory))) return false;
+                            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory)))
+                        return fail("resource-counters", GetLastError());
                     out.privateBytes = memory.PrivateUsage;
-                    return out.privateBytes != 0;
+                    return out.privateBytes != 0 || fail("private-bytes-zero", ERROR_INVALID_DATA);
                 }
                 Sleep(50);
             } while (GetTickCount64() < deadline);
-            return false;
+            std::printf("MAPPING RESOURCE child entries remain=%lu threads=%lu\n",
+                static_cast<unsigned long>(out.childEntries), static_cast<unsigned long>(out.threads));
+            return fail("child-quiescence", ERROR_TIMEOUT);
         };
-        for (unsigned i = 0; i < warmup; ++i) if (!scan()) return false;
+        for (unsigned i = 1; i <= warmup; ++i)
+            if (!scan("warmup", i)) return fail("warmup-observation", ERROR_INVALID_DATA);
         GuiSoakSample baseline{};
-        if (!sample(baseline)) return false;
+        if (!sample(baseline)) return fail("baseline-sample", ERROR_INVALID_DATA);
         std::printf("MAPPING RESOURCE baseline handles=%lu threads=%lu private=%llu\n",
             static_cast<unsigned long>(baseline.gui.handles), static_cast<unsigned long>(baseline.threads),
             static_cast<unsigned long long>(baseline.privateBytes));
         for (unsigned i = 1; i <= iterations; ++i) {
-            if (!scan()) {
+            if (!scan("measured", i)) {
                 std::printf("MAPPING RESOURCE operation failed at %u\n", i);
                 return false;
             }
             GuiSoakSample observed{};
-            if (!sample(observed)) return false;
+            if (!sample(observed)) return fail("measured-sample", ERROR_INVALID_DATA);
             std::printf("MAPPING RESOURCE sample=%u handles=%lu threads=%lu children=%lu private=%llu\n",
                 i, static_cast<unsigned long>(observed.gui.handles), static_cast<unsigned long>(observed.threads),
                 static_cast<unsigned long>(observed.childEntries), static_cast<unsigned long long>(observed.privateBytes));
-            if (!SoakWithinBounds(baseline, observed)) return false;
+            if (!SoakWithinBounds(baseline, observed)) return fail("measured-bounds", ERROR_INVALID_DATA);
         }
         Sleep(1000);
         GuiSoakSample idle{};
-        if (!sample(idle) || !SoakWithinBounds(baseline, idle) ||
-            GetTickCount64() - start >= 100000ULL) return false;
+        if (!sample(idle)) return fail("idle-sample", ERROR_INVALID_DATA);
+        if (!SoakWithinBounds(baseline, idle)) return fail("idle-bounds", ERROR_INVALID_DATA);
+        if (GetTickCount64() - start >= 100000ULL) return fail("total-budget", ERROR_TIMEOUT);
         std::printf("MAPPING RESOURCE summary iterations=%u idle_handles=%lu idle_threads=%lu idle_private=%llu\n",
             iterations, static_cast<unsigned long>(idle.gui.handles), static_cast<unsigned long>(idle.threads),
             static_cast<unsigned long long>(idle.privateBytes));
