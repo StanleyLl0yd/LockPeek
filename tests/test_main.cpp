@@ -3306,6 +3306,115 @@ bool SoakWithinBounds(const GuiSoakSample& baseline, const GuiSoakSample& sample
          sample.privateBytes - baseline.privateBytes <= 8ULL * 1024 * 1024) &&
         !sample.childEntries;
 }
+int MappingResourceSmoke() {
+    using namespace lockpeek;
+    const auto run = [&]() {
+        if (RequireOrdinaryToken() != ERROR_SUCCESS) return false;
+        wchar_t directory[MAX_PATH]{}, file[MAX_PATH]{};
+        const DWORD length = GetTempPathW(MAX_PATH, directory);
+        if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpr", 0, file))
+            return false;
+        struct Cleanup {
+            const wchar_t* path;
+            void* view = nullptr;
+            ~Cleanup() {
+                if (view) Check(UnmapViewOfFile(view) != FALSE, "resource fixture unmaps owned view");
+                Check(DeleteFileW(path) != FALSE, "resource fixture removes owned file");
+            }
+        } cleanup{file};
+        {
+            const Handle data(CreateFileW(file, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ |
+                FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+            LARGE_INTEGER size{}; size.QuadPart = 4096;
+            if (!data.good() || !SetFilePointerEx(data.get(), size, nullptr, FILE_BEGIN) ||
+                !SetEndOfFile(data.get())) return false;
+            const Handle section(CreateFileMappingW(data.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+            if (!section.good()) return false;
+            cleanup.view = MapViewOfFile(section.get(), FILE_MAP_READ, 0, 0, 0);
+            if (!cleanup.view) return false;
+        }
+        const DWORD pid = GetCurrentProcessId();
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return false;
+        const auto creation = FileTimeTicks(created);
+        const auto start = GetTickCount64();
+        constexpr unsigned warmup = 4, iterations = 16;
+        const auto scan = [&]() {
+            if (GetTickCount64() - start >= 100000ULL) return false;
+            const auto result = RunExtendedDiagnosticScan(file, nullptr);
+            if (!result.targetIdentityAvailable || result.win32Error || result.ntstatus ||
+                result.timeout || result.canceled || !result.mappingRequested ||
+                result.mapping.error || !ValidMappingSweep(result.mapping)) return false;
+            for (const auto& hit : result.hits) if (hit.pid == pid) return false;
+            for (uint32_t i = 0; i < result.mapping.count; ++i) {
+                const auto& hit = result.mapping.hits[i];
+                if (hit.pid == pid && hit.creation == creation && hit.dataRegions && !hit.imageRegions)
+                    return true;
+            }
+            return false;
+        };
+        const auto sample = [&](GuiSoakSample& out) {
+            const auto deadline = GetTickCount64() + 2000;
+            do {
+                {
+                    const Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+                    PROCESSENTRY32W entry{};
+                    entry.dwSize = sizeof(entry);
+                    if (!snapshot.good() || !Process32FirstW(snapshot.get(), &entry)) return false;
+                    out.threads = out.childEntries = 0;
+                    do {
+                        if (entry.th32ProcessID == pid) out.threads = entry.cntThreads;
+                        else if (entry.th32ParentProcessID == pid) ++out.childEntries;
+                    } while (Process32NextW(snapshot.get(), &entry));
+                    if (GetLastError() != ERROR_NO_MORE_FILES || !out.threads) return false;
+                }
+                if (!out.childEntries) {
+                    PROCESS_MEMORY_COUNTERS_EX memory{};
+                    memory.cb = sizeof(memory);
+                    if (!GetProcessHandleCount(GetCurrentProcess(), &out.gui.handles) ||
+                        !GetProcessMemoryInfo(GetCurrentProcess(),
+                            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory))) return false;
+                    out.privateBytes = memory.PrivateUsage;
+                    return out.privateBytes != 0;
+                }
+                Sleep(50);
+            } while (GetTickCount64() < deadline);
+            return false;
+        };
+        for (unsigned i = 0; i < warmup; ++i) if (!scan()) return false;
+        GuiSoakSample baseline{};
+        if (!sample(baseline)) return false;
+        std::printf("MAPPING RESOURCE baseline handles=%lu threads=%lu private=%llu\n",
+            static_cast<unsigned long>(baseline.gui.handles), static_cast<unsigned long>(baseline.threads),
+            static_cast<unsigned long long>(baseline.privateBytes));
+        for (unsigned i = 1; i <= iterations; ++i) {
+            if (!scan()) {
+                std::printf("MAPPING RESOURCE operation failed at %u\n", i);
+                return false;
+            }
+            GuiSoakSample observed{};
+            if (!sample(observed)) return false;
+            std::printf("MAPPING RESOURCE sample=%u handles=%lu threads=%lu children=%lu private=%llu\n",
+                i, static_cast<unsigned long>(observed.gui.handles), static_cast<unsigned long>(observed.threads),
+                static_cast<unsigned long>(observed.childEntries), static_cast<unsigned long long>(observed.privateBytes));
+            if (!SoakWithinBounds(baseline, observed)) return false;
+        }
+        Sleep(1000);
+        GuiSoakSample idle{};
+        if (!sample(idle) || !SoakWithinBounds(baseline, idle) ||
+            GetTickCount64() - start >= 100000ULL) return false;
+        std::printf("MAPPING RESOURCE summary iterations=%u idle_handles=%lu idle_threads=%lu idle_private=%llu\n",
+            iterations, static_cast<unsigned long>(idle.gui.handles), static_cast<unsigned long>(idle.threads),
+            static_cast<unsigned long long>(idle.privateBytes));
+        return true;
+    };
+    bool ok = false;
+    try { ok = run(); } catch (...) { ok = false; }
+    Check(ok, "ordinary repeated mapped-view scan resource screening (hosted smoke, not sustained client QA)");
+    std::printf("MAPPING RESOURCE FAILURES: %d\n", failures);
+    return failures ? 10 : 0;
+}
+
 bool LastFivePrivateIncreasing(const std::array<SIZE_T, 5>& history, size_t samples) {
     if (samples < history.size()) return false;
     const size_t first = samples % history.size();
@@ -4273,6 +4382,8 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("D3 %s FAILURES: %d\n", argc == 3 ? "CONSOLIDATED CLIENT" : "BACKEND", failures);
         return failures ? 1 : 0;
     }
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--mapping-resource-smoke")
+        return MappingResourceSmoke();
     if (argc == 3 && std::wstring_view(argv[1]) == L"--resource-attribution")
         return ResourceAttribution(argv[2]);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--integration-lock-busy") {
