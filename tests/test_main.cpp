@@ -1,6 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "../src/scanner.h"
+#include "../src/mapping_scan.h"
+#include "../src/mapping_coverage.h"
 #include "../src/version.h"
 #include "../src/settings.h"
 #include "../src/placement.h"
@@ -34,6 +36,7 @@
 #include <vector>
 
 int ScanProgressContractTests();
+int MappingCoverageContractTests();
 int M4CReadOnlyEvidenceTests();
 int M4CScopedEvidenceTests(bool requireOrdinary);
 int M4CScopedChild(wchar_t** argv);
@@ -125,6 +128,302 @@ int HoldFile(const wchar_t* filename, const wchar_t* ready, const wchar_t* stop,
     // Keep an independent finite lifetime in case the test parent disappears.
     return WaitForSingleObject(stopEvent.get(), 300000) == WAIT_OBJECT_0 ? 0 : 5;
 }
+int HoldMappedFile(const wchar_t* filename, const wchar_t* ready, const wchar_t* stop) {
+    void* view = nullptr;
+    {
+        const Handle file(CreateFileW(filename, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
+            FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!file.good()) return 3;
+        const Handle mapping(CreateFileMappingW(file.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+        if (!mapping.good()) return 4;
+        view = MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0);
+        if (!view) return 5;
+    }
+    struct Unmap { void* view; ~Unmap() { UnmapViewOfFile(view); } } unmap{view};
+    // Only the project-built fixture embedded in this test executable is loaded.
+    const std::wstring dllPath = std::wstring(filename) + L"-fixture.dll";
+    struct FixtureModule {
+        const std::wstring& path;
+        HMODULE module = nullptr;
+        bool owned = false;
+        ~FixtureModule() {
+            if (module) FreeLibrary(module);
+            if (owned) DeleteFileW(path.c_str());
+        }
+    } fixture{dllPath};
+    const auto resource = FindResourceW(nullptr, MAKEINTRESOURCEW(501), RT_RCDATA);
+    const auto bytes = resource ? SizeofResource(nullptr, resource) : 0;
+    const auto loaded = resource ? LoadResource(nullptr, resource) : nullptr;
+    const auto data = loaded ? LockResource(loaded) : nullptr;
+    if (!data || !bytes || bytes > 1048576) return 8;
+    {
+        const Handle file(CreateFileW(dllPath.c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!file.good()) return 9;
+        fixture.owned = true;
+        DWORD written = 0;
+        if (!WriteFile(file.get(), data, bytes, &written, nullptr) || written != bytes) return 10;
+    }
+    {
+        const Handle pinned(CreateFileW(dllPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        if (!pinned.good()) return 11;
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        LARGE_INTEGER size{};
+        if (!GetFileInformationByHandleEx(pinned.get(), FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
+            (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            !GetFileSizeEx(pinned.get(), &size) || size.QuadPart != bytes) return 12;
+        std::vector<std::byte> actual(bytes);
+        DWORD read = 0;
+        if (!ReadFile(pinned.get(), actual.data(), bytes, &read, nullptr) ||
+            read != bytes || std::memcmp(actual.data(), data, bytes) != 0) return 13;
+        fixture.module = LoadLibraryExW(dllPath.c_str(), nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!fixture.module || !GetProcAddress(fixture.module, "LockPeekMappingFixtureMarker")) return 14;
+    }
+    const Handle readyEvent(OpenEventW(EVENT_MODIFY_STATE, FALSE, ready));
+    const Handle stopEvent(OpenEventW(SYNCHRONIZE, FALSE, stop));
+    if (!readyEvent.good() || !stopEvent.good() || !SetEvent(readyEvent.get())) return 6;
+    return WaitForSingleObject(stopEvent.get(), 60000) == WAIT_OBJECT_0 ? 0 : 7;
+}
+
+void OwnedMappedPathTests() {
+    using namespace lockpeek;
+    const Handle process(OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId()));
+    if (!process.good()) { Check(false, "open owned process for mapping metadata only"); return; }
+    wchar_t directory[MAX_PATH + 1]{}, temporary[MAX_PATH + 1]{};
+    const DWORD length = GetTempPathW(MAX_PATH, directory);
+    if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpm", 0, temporary)) {
+        Check(false, "create owned mapping fixture"); return;
+    }
+    struct Cleanup {
+        const wchar_t* path;
+        void* view = nullptr;
+        ~Cleanup() {
+            if (view) Check(UnmapViewOfFile(view) != FALSE, "unmap owned data view");
+            Check(DeleteFileW(path) != FALSE, "remove owned mapping fixture");
+        }
+    } cleanup{temporary};
+    NativeMappingPaths target;
+    {
+        const Handle file(CreateFileW(temporary, GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        LARGE_INTEGER size{}; size.QuadPart = 4096;
+        if (!file.good() || !SetFilePointerEx(file.get(), size, nullptr, FILE_BEGIN) ||
+            !SetEndOfFile(file.get())) {
+            Check(false, "size own mapping file"); return;
+        }
+        target = NativeMappingTargetPath(file.get());
+        const Handle mapping(CreateFileMappingW(file.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+        if (!mapping.good()) { Check(false, "create own read-only mapping"); return; }
+        cleanup.view = MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0);
+        if (!cleanup.view) { Check(false, "retain own read-only view"); return; }
+    }
+    // Both owned source handles are closed; only the view remains.
+    Check(!target.empty(), "capture owned file native path before closing handles");
+    MEMORY_BASIC_INFORMATION direct{};
+    const SIZE_T queryBytes = VirtualQueryEx(process.get(), cleanup.view, &direct, sizeof(direct));
+    const DWORD queryError = queryBytes == sizeof(direct) ? ERROR_SUCCESS : GetLastError();
+    std::wstring mappedName(32768, L'\0');
+    const DWORD mappedLength = K32GetMappedFileNameW(process.get(), cleanup.view, mappedName.data(),
+        static_cast<DWORD>(mappedName.size()));
+    const DWORD mappedError = mappedLength ? ERROR_SUCCESS : GetLastError();
+    if (!mappedLength || mappedLength >= mappedName.size()) mappedName.clear();
+    else mappedName.resize(mappedLength);
+    const auto sameIgnoringCase = [&](const std::wstring& candidate) {
+        return !candidate.empty() && !mappedName.empty() &&
+            CompareStringOrdinal(candidate.data(), static_cast<int>(candidate.size()),
+                mappedName.data(), static_cast<int>(mappedName.size()), TRUE) == CSTR_EQUAL;
+    };
+    std::printf("MAPPING OWNED DIRECT query=%d queryError=%lu state=0x%lX type=0x%lX mappedError=%lu normalizedLength=%zu openedLength=%zu mappedLength=%zu normalizedExact=%d normalizedIgnoreCase=%d openedExact=%d openedIgnoreCase=%d\n",
+        queryBytes == sizeof(direct), static_cast<unsigned long>(queryError),
+        static_cast<unsigned long>(direct.State), static_cast<unsigned long>(direct.Type),
+        static_cast<unsigned long>(mappedError), target.normalized.size(), target.opened.size(), mappedName.size(),
+        !mappedName.empty() && target.normalized == mappedName, sameIgnoringCase(target.normalized),
+        !mappedName.empty() && target.opened == mappedName, sameIgnoringCase(target.opened));
+    Check(queryBytes == sizeof(direct) && direct.Type == MEM_MAPPED && target.matches(mappedName),
+          "owned view reports mapped memory and a native path after handle closure");
+    const auto data = ObserveMappedPath(process.get(), target, 65536, 5000);
+    Check(data.dataMatches > 0 && !data.imageMatches && !data.error && !data.canceled,
+          "actual retained data view detected after original handles close");
+    std::printf("MAPPING OWNED data regions=%u candidates=%u image=%u data=%u uncertain=%u error=%lu limited=%d timedOut=%d\n",
+        data.regions, data.candidates, data.imageMatches, data.dataMatches, data.uncertain,
+        static_cast<unsigned long>(data.error), data.limited, data.timedOut);
+    NativeMappingPaths imagePath;
+    {
+        const Handle image(CreateFileW(Self().c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (image.good()) imagePath = NativeMappingTargetPath(image.get());
+    }
+    const auto image = ObserveMappedPath(process.get(), imagePath, 65536, 5000);
+    Check(data.nameQueries + data.reusedNames == data.candidates &&
+          image.nameQueries + image.reusedNames == image.candidates &&
+          data.uncertain <= data.nameQueries && image.uncertain <= image.nameQueries,
+          "actual mapping observations account for name queries and reused results");
+    std::printf("MAPPING NAME COST data queries=%u reused=%u image queries=%u reused=%u\n",
+        data.nameQueries, data.reusedNames, image.nameQueries, image.reusedNames);
+    Check(image.imageMatches > 0 && !image.error && !image.canceled,
+          "actual running owned executable image detected by native mapped path");
+    volatile LONG canceled = 1;
+    const auto stopped = ObserveMappedPath(process.get(), target, 65536, 5000, &canceled);
+    Check(stopped.canceled && !stopped.regions && !stopped.imageMatches && !stopped.dataMatches,
+          "mapping observation honors preexisting cancellation");
+    const auto limited = ObserveMappedPath(process.get(), target, 1, 5000);
+    Check(limited.regions == 1 && limited.limited && !limited.error,
+          "mapping observation respects region cap");
+    Check(ObserveMappedPath(process.get(), {}, 1, 5000).error == ERROR_INVALID_PARAMETER,
+          "mapping observation refuses missing native target");
+    const NativeMappingPaths aliases{L"\\Device\\Volume\\Normalized", L"\\Device\\Volume\\Opened"};
+    Check(aliases.matches(aliases.normalized) && aliases.matches(aliases.opened) &&
+          !aliases.matches(L"\\Device\\Volume\\opened") && !aliases.matches(L"") &&
+          !aliases.matches(L"\\Device\\Volume\\Opened2"),
+          "mapping matches either exact path form without case folding or prefix matches");
+    Check(ObserveMappedPath(process.get(), {aliases.normalized, L"invalid"}, 1, 5000).error ==
+          ERROR_INVALID_PARAMETER, "mapping rejects invalid alternate path");
+}
+void OwnedRemoteMappingTests(bool requireOrdinary) {
+    using namespace lockpeek;
+    if (QueryTokenMode().mode != TokenMode::Ordinary) {
+        std::puts("MAPPING OWNED REMOTE NOT RUN: ordinary context required");
+        if (requireOrdinary) Check(false, "ordinary mapping acceptance requires ordinary context");
+        return;
+    }
+    wchar_t directory[MAX_PATH + 1]{}, temporary[MAX_PATH + 1]{};
+    const DWORD length = GetTempPathW(MAX_PATH, directory);
+    if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpr", 0, temporary)) {
+        Check(false, "create owned remote mapping fixture"); return;
+    }
+    struct Cleanup {
+        std::wstring data, exe, control;
+        ~Cleanup() {
+            if (!control.empty()) Check(DeleteFileW(control.c_str()) != FALSE, "remove owned mapping control");
+            if (!exe.empty()) Check(DeleteFileW(exe.c_str()) != FALSE, "remove owned mapping executable");
+            Check(DeleteFileW(data.c_str()) != FALSE, "remove owned remote mapping data");
+        }
+    } files{temporary, {}, {}};
+    NativeMappingPaths target;
+    {
+        const Handle data(CreateFileW(files.data.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr));
+        LARGE_INTEGER size{}; size.QuadPart = 4096;
+        if (!data.good() || !SetFilePointerEx(data.get(), size, nullptr, FILE_BEGIN) ||
+            !SetEndOfFile(data.get())) {
+            Check(false, "size own remote mapping file"); return;
+        }
+        target = NativeMappingTargetPath(data.get());
+    }
+    const auto exe = files.data + L"-mapping.exe";
+    if (!CopyFileW(Self().c_str(), exe.c_str(), TRUE)) {
+        Check(false, "copy owned remote mapping executable"); return;
+    }
+    files.exe = exe;
+    const auto controlPath = files.data + L"-control";
+    NativeMappingPaths negative;
+    {
+        const Handle control(CreateFileW(controlPath.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!control.good()) { Check(false, "create own unmapped control"); return; }
+        files.control = controlPath;
+        negative = NativeMappingTargetPath(control.get());
+    }
+    NativeMappingPaths imagePath;
+    {
+        const Handle image(CreateFileW(files.exe.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (image.good()) imagePath = NativeMappingTargetPath(image.get());
+    }
+    const auto overlaps = [](const NativeMappingPaths& x, const NativeMappingPaths& y) {
+        return x.matches(y.normalized) || x.matches(y.opened);
+    };
+    if (target.empty() || negative.empty() || imagePath.empty() ||
+        overlaps(target, negative) || overlaps(target, imagePath) || overlaps(negative, imagePath)) {
+        Check(false, "capture distinct owned mapping paths"); return;
+    }
+    const auto prefix = std::wstring(L"Local\\LockPeek-Mapping-") + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64());
+    const auto readyName = prefix + L"-ready", stopName = prefix + L"-stop";
+    const Handle ready(CreateEventW(nullptr, TRUE, FALSE, readyName.c_str()));
+    const Handle stop(CreateEventW(nullptr, TRUE, FALSE, stopName.c_str()));
+    if (!ready.good() || !stop.good()) { Check(false, "create owned mapping events"); return; }
+    Child child;
+    struct Release { HANDLE event; ~Release() { SetEvent(event); } } release{stop.get()};
+    std::wstring command = QuoteArgument(files.exe) + L" --hold-mapping " +
+        QuoteArgument(files.data) + L" " + QuoteArgument(readyName) + L" " + QuoteArgument(stopName);
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(files.exe.c_str(), command.data(), nullptr, nullptr, FALSE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        Check(false, "launch owned mapping child"); return;
+    }
+    child.p = pi.hProcess; child.t = pi.hThread; child.pid = pi.dwProcessId;
+    if (WaitForSingleObject(ready.get(), 10000) != WAIT_OBJECT_0) {
+        Check(false, "owned child ready after closing file and mapping handles"); return;
+    }
+    HANDLE raw = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), child.p, GetCurrentProcess(), &raw,
+        PROCESS_QUERY_INFORMATION, FALSE, 0)) {
+        Check(false, "derive query-only reference to retained owned child"); return;
+    }
+    const Handle query(raw);
+    NativeMappingPaths dllNative;
+    {
+        const auto dllPath = files.data + L"-fixture.dll";
+        const Handle dll(CreateFileW(dllPath.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (dll.good()) dllNative = NativeMappingTargetPath(dll.get());
+    }
+    if (dllNative.empty() || overlaps(dllNative, target) || overlaps(dllNative, imagePath) ||
+        overlaps(dllNative, negative)) {
+        Check(false, "capture distinct project-built loaded DLL path"); return;
+    }
+    const auto data = ObserveMappedPath(query.get(), target, 65536, 5000);
+    const auto image = ObserveMappedPath(query.get(), imagePath, 65536, 5000);
+    const auto dll = ObserveMappedPath(query.get(), dllNative, 65536, 5000);
+    const auto absent = ObserveMappedPath(query.get(), negative, 65536, 5000);
+    const uint32_t pids[]{static_cast<uint32_t>(child.pid)};
+    const auto coverage = ObserveMappingProcessList(target, pids, 5000);
+    FILETIME created{}, exited{}, kernel{}, user{};
+    ULARGE_INTEGER identity{};
+    if (GetProcessTimes(child.p, &created, &exited, &kernel, &user)) {
+        identity.LowPart = created.dwLowDateTime;
+        identity.HighPart = created.dwHighDateTime;
+    }
+    Check(ValidMappingSweep(coverage) && coverage.count == 1 && identity.QuadPart &&
+          coverage.hits[0].pid == child.pid && coverage.hits[0].creation == identity.QuadPart &&
+          coverage.hits[0].dataRegions > 0 && !coverage.hits[0].imageRegions,
+          "bounded process-list mapping observation attributes retained owned child identity");
+    Check(data.dataMatches > 0 && !data.imageMatches && !data.error && !data.canceled,
+          "actual ordinary remote retained data view detected without source handles");
+    Check(image.imageMatches > 0 && !image.error && !image.canceled,
+          "actual ordinary remote owned executable image detected");
+    Check(dll.imageMatches > 0 && !dll.dataMatches && !dll.error && !dll.canceled,
+          "actual ordinary remote project-built loaded DLL detected");
+    Check(!absent.imageMatches && !absent.dataMatches && !absent.error && !absent.canceled &&
+          !absent.timedOut && !absent.limited,
+          "distinct unmapped control has no observed match in owned child");
+    Check(WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT, "mapping observations leave owned child running");
+    std::printf("MAPPING OWNED REMOTE data=%u image=%u control=%u uncertain=%u/%u/%u limited=%d/%d/%d timedOut=%d/%d/%d\n",
+        data.dataMatches, image.imageMatches, absent.imageMatches + absent.dataMatches,
+        data.uncertain, image.uncertain, absent.uncertain, data.limited, image.limited, absent.limited,
+        data.timedOut, image.timedOut, absent.timedOut);
+    std::printf("MAPPING OWNED DLL image=%u data=%u uncertain=%u error=%lu limited=%d timedOut=%d\n",
+        dll.imageMatches, dll.dataMatches, dll.uncertain, static_cast<unsigned long>(dll.error),
+        dll.limited, dll.timedOut);
+    SetEvent(stop.get());
+    DWORD code = 0;
+    Check(WaitForSingleObject(child.p, 10000) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(child.p, &code) && code == 0, "owned mapping child exits cooperatively");
+    const auto dllPath = files.data + L"-fixture.dll";
+    Check(GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES &&
+          GetLastError() == ERROR_FILE_NOT_FOUND, "owned loaded DLL fixture removed on child exit");
+}
+
 void CheckHolderExit(const Child& child) {
     if (!child.p) return;
     DWORD code = 0;
@@ -3703,6 +4002,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring_view(argv[1]) == L"--m4d-owned-baseline")
         return M4DOwnedClosureTests() ? 1 : 0;
     if (argc == 2 && std::wstring_view(argv[1]) == L"--m4c-ci") {
+        OwnedRemoteMappingTests(true);
         failures += M4CScopedEvidenceTests(true);
         D3OwnedExecutionTests(true);
         if (!failures) D3ClientUiFixture({}, true);
@@ -3846,6 +4146,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         return lockpeek::RunScanWorker(argv[2]);
     }
+    if (argc == 5 && std::wstring_view(argv[1]) == L"--hold-mapping")
+        return HoldMappedFile(argv[2], argv[3], argv[4]);
     if ((argc == 5 || argc == 6) && std::wstring(argv[1]) == L"--hold") {
         if (argc == 6 && std::wstring(argv[5]) != L"--allow-delete") return 2;
         return HoldFile(argv[2], argv[3], argv[4], argc == 6);
@@ -3855,6 +4157,9 @@ int wmain(int argc, wchar_t** argv) {
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SERVICE_FAULT", nullptr);
     UnitTests();
     failures += ScanProgressContractTests();
+    failures += MappingCoverageContractTests();
+    OwnedMappedPathTests();
+    OwnedRemoteMappingTests(false);
     failures += M4CReadOnlyEvidenceTests();
     failures += M4CScopedEvidenceTests(false);
     D3OwnedExecutionTests(false);
