@@ -2453,7 +2453,7 @@ private:
         SetBkMode(dc, TRANSPARENT);
         const wchar_t* title = busy_ ? Text(L"Scanning file…", L"Проверяем файл…") :
             selected_.empty() ? Text(L"Select a file to begin", L"Выберите файл для проверки") :
-            (result_.win32Error || result_.timeout || result_.canceled) ?
+            DiagnosticHoldersOmitted(result_) ?
                 Text(L"Scan did not complete", L"Проверка не завершена") :
                 Text(L"No confirmed matches", L"Подтверждённых совпадений нет");
         const wchar_t* detail = busy_ ? Text(L"Please wait for the results", L"Ожидаем результаты проверки") :
@@ -2798,7 +2798,7 @@ private:
                 empty->dwFlags = EMF_CENTERED;
                 const wchar_t* message = busy_ ? Text(L"Scanning…", L"Выполняется проверка…") :
                     selected_.empty() ? Text(L"Choose or drop a file", L"Выберите или перетащите файл") :
-                    (result_.win32Error || result_.timeout || result_.canceled) ?
+                    DiagnosticHoldersOmitted(result_) ?
                         Text(L"Scan did not complete", L"Проверка не завершена") :
                         Text(L"No confirmed matches", L"Подтверждённых совпадений нет");
                 wcscpy_s(empty->szMarkup, message);
