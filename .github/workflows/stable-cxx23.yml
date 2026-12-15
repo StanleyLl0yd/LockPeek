@@ -127,6 +127,19 @@ jobs:
           Write-Host "Windows PowerShell $($PSVersionTable.PSVersion) script parsing PASS"
           ./scripts/test-release-verification.ps1
           ./scripts/test-owned-process.ps1 -Exe (Resolve-Path './x64/Release/LockPeek.exe').Path
+      - name: Separate static analysis and AddressSanitizer mutation qualification
+        shell: pwsh
+        run: |
+          ./scripts/test-ipc-assurance.ps1 -VcVars $env:LOCKPEEK_STABLE_VCVARS -MSBuild $env:LOCKPEEK_STABLE_MSBUILD -Toolset $env:LOCKPEEK_STABLE_TOOLSET
+      - name: Upload assurance diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: LockPeek-assurance-logs
+          path: .artifacts/assurance-*.txt
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Upload stable-compiler unsigned artifact (not a release)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

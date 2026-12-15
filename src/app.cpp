@@ -187,7 +187,8 @@ class App {
     }
     static UINT WindowDpi(HWND h) {
         using Fn = UINT(WINAPI*)(HWND);
-        auto* fn = reinterpret_cast<Fn>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+        const auto user32 = GetModuleHandleW(L"user32.dll");
+        auto* fn = user32 ? reinterpret_cast<Fn>(GetProcAddress(user32, "GetDpiForWindow")) : nullptr;
         const UINT dpi = fn ? fn(h) : 0u;
         return dpi ? dpi : 96u;
     }
@@ -537,9 +538,9 @@ class App {
                 swprintf_s(number, L" (NTSTATUS 0x%08X)", result_.ntstatus);
                 summary += number;
             }
-        } else if (result_.hits.empty() && result_.mappingRequested && result_.mapping.count) {
+        } else if (result_.hits.empty() && VisibleMappingCount(result_)) {
             summary = Text(L"Mapped-file path observations: ", L"Совпадений путей отображённых файлов: ") +
-                std::to_wstring(result_.mapping.count);
+                std::to_wstring(VisibleMappingCount(result_));
         } else if (result_.hits.empty() &&
                    DiagnosticIncomplete(result_)) {
             summary = Text(L"Scan incomplete: no confirmed matches",
@@ -560,10 +561,11 @@ class App {
         }
         if (result_.mappingRequested) {
             details += Text(L" Mapped-file path observations: ", L" Совпадений путей отображённых файлов: ") +
-                std::to_wstring(result_.mapping.count) +
+                std::to_wstring(VisibleMappingCount(result_)) +
                 Text(L". See copied report; no action targets.", L". См. копируемый отчёт; без действий.");
-            if (MappingCoverageIncomplete(result_.mapping))
-                details += Text(L" Mapping coverage incomplete.", L" Охват отображений неполный.");
+            const auto reasons = MappingReasons(result_, english_);
+            if (!reasons.empty()) details += Text(L" Mapping coverage incomplete: ", L" Охват отображений неполный: ") +
+                reasons + L".";
         } else details += Text(L" Mapped files not checked.", L" Отображённые файлы не проверялись.");
         if (result_.inaccessible) {
             details += Text(L" Inaccessible processes: ", L" Нет доступа к процессам: ") +
@@ -716,6 +718,8 @@ class App {
         if (waiting_) {
             result_.mappingRequested = false;
             result_.mapping = {};
+            result_.mappingNames.clear();
+            result_.mappingElapsedMs.reset();
         }
         RefreshList();
         const auto observation = EvaluateWaitObservation(waiting_, hadMatches_, waitIdentity_, result_);
@@ -1686,15 +1690,25 @@ class App {
 
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
     bool PumpRegressionCompletion(ULONGLONG budgetMs = 5000) {
-        const auto deadline = GetTickCount64() + budgetMs;
+        const auto started = GetTickCount64();
+        const auto deadline = started + budgetMs;
         while (busy_ && GetTickCount64() < deadline) {
             MSG message{};
             if (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-                if (message.message == WM_QUIT) return false;
+                if (message.message == WM_QUIT) {
+                    std::printf("UI REGRESSION completion interrupted: WM_QUIT code=%llu elapsed_ms=%llu generation=%llu\n",
+                        static_cast<unsigned long long>(message.wParam),
+                        static_cast<unsigned long long>(GetTickCount64() - started),
+                        static_cast<unsigned long long>(generation_));
+                    return false;
+                }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             } else Sleep(10);
         }
+        if (busy_) std::printf("UI REGRESSION completion timeout elapsed_ms=%llu budget_ms=%llu generation=%llu\n",
+            static_cast<unsigned long long>(GetTickCount64() - started),
+            static_cast<unsigned long long>(budgetMs), static_cast<unsigned long long>(generation_));
         return !busy_;
     }
     struct RegressionDialogSearch { HWND owner; HWND dialog; };
@@ -1809,7 +1823,7 @@ class App {
         wchar_t text[4096]{};
         wchar_t type[16]{};
         if (GetClassNameW(child, type, static_cast<int>(std::size(type))) &&
-            lstrcmpiW(type, L"Static") == 0 &&
+            CompareStringOrdinal(type, -1, L"Static", -1, TRUE) == CSTR_EQUAL &&
             GetWindowTextW(child, text, static_cast<int>(std::size(text)))) {
             auto& out = *reinterpret_cast<std::wstring*>(data);
             out += text;
@@ -1922,12 +1936,24 @@ class App {
         if (!PumpRegressionCompletion(30000)) {
             check(false, "mapping native scan completes"); return;
         }
-        bool mapped = false, holder = false;
+        bool mapped = false, holder = false, named = false;
+        std::wstring executable(32768, L'\0');
+        DWORD length = static_cast<DWORD>(executable.size());
+        const bool imageKnown = QueryFullProcessImageNameW(regressionMappingOwned_, 0,
+            executable.data(), &length) && length && length < executable.size();
+        if (imageKnown) executable.resize(length);
+        else executable.clear();
+        const auto slash = executable.find_last_of(L"\\/");
+        const auto expectedName = executable.substr(slash == std::wstring::npos ? 0 : slash + 1);
         for (uint32_t i = 0; i < result_.mapping.count; ++i) {
             const auto& row = result_.mapping.hits[i];
-            if (row.pid == pid && row.creation == stamp.QuadPart && row.dataRegions && !row.imageRegions)
+            if (row.pid == pid && row.creation == stamp.QuadPart && row.dataRegions && !row.imageRegions) {
                 mapped = true;
+                named = imageKnown && !expectedName.empty() && MappingProcessName(result_, i) == expectedName;
+            }
         }
+        check(named && Report().find(expectedName) != std::wstring::npos,
+              "ordinary native mapping report names the exact owned executable");
         for (const auto& hit : result_.hits) if (hit.pid == pid) holder = true;
         wchar_t details[1024]{};
         GetWindowTextW(statusDetails_, details, static_cast<int>(std::size(details)));
@@ -2244,7 +2270,8 @@ public:
         wc.hbrBackground = nullptr;
         if (!RegisterClassExW(&wc)) return 1;
         using DpiFn = UINT(WINAPI*)();
-        const auto systemDpi = reinterpret_cast<DpiFn>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForSystem"));
+        const auto user32 = GetModuleHandleW(L"user32.dll");
+        const auto systemDpi = user32 ? reinterpret_cast<DpiFn>(GetProcAddress(user32, "GetDpiForSystem")) : nullptr;
         const int dpi = systemDpi ? static_cast<int>(systemDpi()) : 96;
         RECT work{};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
@@ -2265,11 +2292,11 @@ public:
             if (regressionD3Owned_) RunD3RegressionChecks(initialFile);
             else if (regressionMappingOwned_) RunMappingRegressionChecks(initialFile);
             else RunRegressionChecks();
-            DestroyWindow(window_);
+            const BOOL destroyed = DestroyWindow(window_);
             MSG quit{};
             PeekMessageW(&quit, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE);
-            UnregisterClassW(wc.lpszClassName, instance_);
-            return 0;
+            const BOOL unregistered = UnregisterClassW(wc.lpszClassName, instance_);
+            return destroyed && unregistered ? 0 : 4;
         }
 #endif
         normalPlacement_ = LoadWindowPlacement();
@@ -2763,7 +2790,7 @@ private:
                     const auto item = static_cast<int>(draw->nmcd.dwItemSpec);
                     if (!(ListView_GetItemState(list_, item, LVIS_SELECTED) & LVIS_SELECTED)) {
                         draw->clrText = ink_;
-                        draw->clrTextBk = item % 2 ? alternate_ : surface_;
+                        draw->clrTextBk = (item % 2 != 0) ? alternate_ : surface_;
                     } else if (dark_) {
                         draw->clrText = GetSysColor(COLOR_HIGHLIGHTTEXT);
                         draw->clrTextBk = GetSysColor(COLOR_HIGHLIGHT);
@@ -2836,17 +2863,39 @@ int RunApplication(HINSTANCE instance, const std::wstring& initialFile, int show
     return app.Run(initialFile, show, resident);
 }
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
+namespace {
+// Each sequential native fixture owns a fresh GUI message queue. Never let a
+// previous fixture's thread messages affect the next fixture's completion.
+template<class Scenario>
+int RunRegressionThread(Scenario scenario) {
+    int result = 5;
+    try {
+        std::thread gui([&] {
+            try { result = scenario(); }
+            catch (...) { result = 5; }
+        });
+        gui.join();
+    } catch (...) { return 5; }
+    return result;
+}
+}
 int RunUiCompletionRegression(HINSTANCE instance, void (*check)(bool, const char*)) {
-    App app(instance);
-    return app.RunRegression(check);
+    return RunRegressionThread([&] {
+        App app(instance);
+        return app.RunRegression(check);
+    });
 }
 int RunUiMappingRegression(HINSTANCE instance, const std::wstring& path, HANDLE owned, void (*check)(bool, const char*)) {
-    App app(instance);
-    return app.RunMappingRegression(path, owned, check);
+    return RunRegressionThread([&] {
+        App app(instance);
+        return app.RunMappingRegression(path, owned, check);
+    });
 }
 int RunUiD3Regression(HINSTANCE instance, const std::wstring& path, HANDLE owned, void (*check)(bool, const char*)) {
-    App app(instance);
-    return app.RunD3Regression(path, owned, check);
+    return RunRegressionThread([&] {
+        App app(instance);
+        return app.RunD3Regression(path, owned, check);
+    });
 }
 #endif
 } // namespace lockpeek

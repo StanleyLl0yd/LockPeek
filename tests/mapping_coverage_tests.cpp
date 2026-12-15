@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include "../src/mapping_wire.h"
 #include <cstdio>
+#include <memory>
 
 int MappingCoverageContractTests() {
     using namespace lockpeek;
@@ -10,7 +11,8 @@ int MappingCoverageContractTests() {
         std::printf("%s: %s\n", ok ? "PASS" : "FAIL", name);
         if (!ok) ++failures;
     };
-    MappingSweep valid{};
+    auto validStorage = std::make_unique<MappingSweep>();
+    auto& valid = *validStorage;
     valid.requested = valid.visited = 4;
     valid.excluded = valid.unavailable = valid.unstable = valid.inspected = 1;
     valid.regions = 10; valid.candidates = 5; valid.uncertain = 1;
@@ -20,7 +22,8 @@ int MappingCoverageContractTests() {
     valid.hits[0] = {123, 42, 1, 2};
     check(ValidMappingSweep(valid) && MappingCoverageIncomplete(valid),
           "mapping coverage accounts for inaccessible and uncertain observations");
-    auto bad = valid; bad.unstable = 0xffffffffu;
+    auto badStorage = std::make_unique<MappingSweep>(valid);
+    auto& bad = *badStorage; bad.unstable = 0xffffffffu;
     check(!ValidMappingSweep(bad), "mapping coverage rejects overflowing process accounting");
     bad = valid; bad.hits[0].creation = 0;
     check(!ValidMappingSweep(bad), "mapping coverage rejects unverified process identity");
@@ -34,18 +37,22 @@ int MappingCoverageContractTests() {
     check(!ValidMappingSweep(bad), "mapping coverage never treats cached results as query failures");
     bad = valid; bad.uncertain = bad.nameQueries;
     check(!ValidMappingSweep(bad), "mapping coverage refuses cache reuse without a known query");
-    MappingSweep noProcess{};
+    auto noProcessStorage = std::make_unique<MappingSweep>();
+    auto& noProcess = *noProcessStorage;
     noProcess.regions = 1;
     check(!ValidMappingSweep(noProcess), "mapping coverage refuses regions without an inspected or unstable process");
-    MappingWire wire{};
-    MappingSweep decoded{};
+    auto wireStorage = std::make_unique<MappingWire>();
+    auto& wire = *wireStorage;
+    auto decodedStorage = std::make_unique<MappingSweep>();
+    auto& decoded = *decodedStorage;
     valid.hits[0].creation = 0x123456789abcdef0ull;
     check(EncodeMappingWire(valid, wire) &&
           DecodeMappingWire(std::as_bytes(std::span{wire}), decoded) &&
           decoded.hits[0] == valid.hits[0] && decoded.nameQueries == valid.nameQueries &&
           decoded.reusedNames == valid.reusedNames && decoded.uncertain == valid.uncertain,
           "mapping IPC round trip preserves counters and full process creation identity");
-    const auto encoded = wire;
+    const auto encodedStorage = std::make_unique<MappingWire>(wire);
+    const auto& encoded = *encodedStorage;
     const auto bytes = std::as_bytes(std::span{wire});
     bool prefixesRejected = true;
     for (size_t length = 0; length < bytes.size(); ++length) {
@@ -54,7 +61,8 @@ int MappingCoverageContractTests() {
             decoded.hits[0] != MappingProcessHit{}) prefixesRejected = false;
     }
     check(prefixesRejected, "mapping IPC rejects every truncated prefix and clears old observations");
-    std::array<std::byte, sizeof(MappingWire) + 1> trailing{};
+    auto trailingStorage = std::make_unique<std::array<std::byte, sizeof(MappingWire) + 1>>();
+    auto& trailing = *trailingStorage;
     std::memcpy(trailing.data(), bytes.data(), bytes.size());
     check(!DecodeMappingWire(trailing, decoded), "mapping IPC rejects trailing bytes");
     const auto rejects = [&](size_t index, uint32_t value) {
@@ -103,7 +111,8 @@ int MappingCoverageContractTests() {
           "mapping coverage retains bounded observations with explicit timeout");
     bad = valid; bad.flags = MappingTruncated;
     check(!ValidMappingSweep(bad), "mapping coverage rejects inconsistent truncation");
-    MappingSweep duplicates{};
+    auto duplicatesStorage = std::make_unique<MappingSweep>();
+    auto& duplicates = *duplicatesStorage;
     duplicates.requested = duplicates.visited = duplicates.inspected = 2;
     duplicates.regions = duplicates.candidates = duplicates.nameQueries = 2;
     duplicates.matchedProcesses = duplicates.count = 2;
@@ -114,14 +123,17 @@ int MappingCoverageContractTests() {
           "empty bounded process list is incomplete, not evidence of absence");
     const NativeMappingPaths example{L"\\Device\\Volume\\Test", {}};
     const uint32_t repeated[]{42, 42};
-    const auto invalid = ObserveMappingProcessList({example.normalized, L"invalid"}, repeated, 1000);
+    const std::unique_ptr<MappingSweep> invalidStorage(new MappingSweep(ObserveMappingProcessList({example.normalized, L"invalid"}, repeated, 1000)));
+    const auto& invalid = *invalidStorage;
     check(invalid.error == ERROR_INVALID_PARAMETER && !invalid.visited && ValidMappingSweep(invalid),
           "mapping coverage refuses invalid alternate path before opening processes");
-    const auto refused = ObserveMappingProcessList(example, repeated, 1000);
+    const std::unique_ptr<MappingSweep> refusedStorage(new MappingSweep(ObserveMappingProcessList(example, repeated, 1000)));
+    const auto& refused = *refusedStorage;
     check(refused.error == ERROR_INVALID_DATA && !refused.visited &&
           ValidMappingSweep(refused), "mapping process list rejects duplicates before opening processes");
     volatile LONG canceled = 1;
-    const auto stopped = ObserveMappingSnapshot(example, 1000, &canceled);
+    const std::unique_ptr<MappingSweep> stoppedStorage(new MappingSweep(ObserveMappingSnapshot(example, 1000, &canceled)));
+    const auto& stopped = *stoppedStorage;
     check((stopped.flags & MappingCanceled) && (stopped.flags & MappingSnapshotIncomplete) &&
           !stopped.visited && ValidMappingSweep(stopped), "mapping snapshot honors cancellation before enumeration");
     return failures;

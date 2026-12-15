@@ -10,10 +10,11 @@
 #include <string>
 #pragma comment(lib, "shell32.lib")
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ int show) {
     using SetDpiContext = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
-    auto* setDpi = reinterpret_cast<SetDpiContext>(
-        GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext"));
+    const auto user32 = GetModuleHandleW(L"user32.dll");
+    auto* setDpi = user32 ? reinterpret_cast<SetDpiContext>(
+        GetProcAddress(user32, "SetProcessDpiAwarenessContext")) : nullptr;
     if (!setDpi || !setDpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
         SetProcessDPIAware();
     int argc = 0;
@@ -116,6 +117,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         const std::wstring filename = argv[2], identity = argv[3];
         LocalFree(argv);
         return lockpeek::RunD3FinalFileWorker(filename, identity);
+    }
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--mapping-names-worker") {
+        std::wstring encoded;
+        try { encoded = argv[2]; }
+        catch (...) { LocalFree(argv); return 5; }
+        LocalFree(argv);
+        return lockpeek::RunMappingNamesWorker(encoded);
     }
     if (argc == 5 && std::wstring_view(argv[1]) == L"--mapping-worker") {
         const std::wstring filename = argv[2], identity = argv[3], deadline = argv[4];

@@ -16,7 +16,7 @@ A free, portable native Windows utility for finding open handles and mapped-file
 ## Features
 
 - Native C++23/Win32, portable, Russian and English, light/dark appearance and Explorer integration.
-- File ID matches or explicitly heuristic path matches, process metadata and service information where obtainable. Ordinary single-file scans also report exact native-path mapped EXE/DLL/data observations separately from handles.
+- File ID matches or explicitly heuristic path matches, process metadata and service information where obtainable. Ordinary single-file scans also report exact native-path mapped EXE/DLL/data observations separately from handles, with optional identity-checked process basenames.
 - Bounded single-file, multi-file and direct-folder diagnostics, copied reports and read-only JSON Lines CLI. Single-file scans retain bounded unconfirmed initial observations when interrupted.
 - Optional waiting and notifications, explicit non-mutating DELETE-access check, default-off confirmed termination of one eligible ordinary application.
 - No installer, background service, driver, application telemetry or dedicated network client.

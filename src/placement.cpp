@@ -32,7 +32,8 @@ BOOL CALLBACK FindMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
 
 UINT CurrentDpi(HWND window) {
     using Fn = UINT(WINAPI*)(HWND);
-    const auto fn = reinterpret_cast<Fn>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    const auto user32 = GetModuleHandleW(L"user32.dll");
+    const auto fn = user32 ? reinterpret_cast<Fn>(GetProcAddress(user32, "GetDpiForWindow")) : nullptr;
     const UINT dpi = fn ? fn(window) : 0;
     return ValidPlacementDpi(dpi) ? dpi : 96u;
 }
