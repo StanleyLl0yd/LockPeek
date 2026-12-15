@@ -168,6 +168,12 @@ class App {
         result.targetVolume = path == L"fixture:B" ? 2 : 1;
         result.targetFileId[0] = path == L"fixture:B" ? 2 : 1;
         result.hits.push_back({GetCurrentProcessId(), 1, Match::FileId, L"fixture", {}});
+        if (path == L"fixture:timeout") result.timeout = result.partial = true;
+        if (path == L"fixture:ntstatus") {
+            result.hits.clear();
+            result.ntstatus = 0xc0000001u;
+            result.partial = true;
+        }
         return result;
     }
 #endif
@@ -451,9 +457,11 @@ class App {
             Text(L"Previous result · scanning…", L"Прежний результат · проверка…");
         else if (!selected_.empty()) {
             if (waiting_) metrics = Text(L"Waiting · ", L"Ожидание · ");
-            metrics += std::to_wstring(result_.hits.size()) +
+            if (DiagnosticHoldersOmitted(result_))
+                metrics += Text(L"Holder result unavailable", L"Результат недоступен");
+            else metrics += std::to_wstring(result_.hits.size()) +
                 std::wstring(Text(L" found", L" найдено"));
-            if (result_.workersUsed && !result_.win32Error && !result_.timeout && !result_.canceled)
+            if (result_.workersUsed && !DiagnosticHoldersOmitted(result_))
                 metrics += L" · " + std::to_wstring(result_.elapsedMs) + Text(L" ms", L" мс");
         }
         SetWindowTextW(metrics_, metrics.c_str());
@@ -487,7 +495,7 @@ class App {
     void RefreshListRows() {
         SendMessageW(list_, WM_SETREDRAW, FALSE, 0);
         ListView_DeleteAllItems(list_);
-        for (size_t i = 0; i < result_.hits.size(); ++i) {
+        for (size_t i = 0; !DiagnosticHoldersOmitted(result_) && i < result_.hits.size(); ++i) {
             const auto& hit = result_.hits[i];
             const auto slash = hit.image.find_last_of(L"\\/");
             std::wstring base = hit.image.empty() ? Text(L"[unavailable]", L"[недоступно]") :
@@ -522,17 +530,13 @@ class App {
             L"Open handles do not prove a deletion lock; no matches do not guarantee release.",
             L"Найденные дескрипторы не доказывают блокировку. Пустой список не гарантирует освобождение.");
         if (result_.canceled) summary = Text(L"Scan canceled", L"Проверка отменена");
-        else if (result_.timeout) {
-            summary = result_.hits.empty() ?
-                std::wstring(Text(L"Scan timed out", L"Время проверки истекло")) :
-                std::wstring(Text(L"Processes found: ", L"Найдено процессов: ")) +
-                    std::to_wstring(result_.hits.size()) +
-                    Text(L" (time limit reached)", L" (время проверки истекло)");
-        }
-        else if (result_.win32Error) {
-            summary = Text(L"Windows error: ", L"Ошибка Windows: ") + std::to_wstring(result_.win32Error);
-            const auto detail = WindowsMessage(result_.win32Error);
-            if (!detail.empty()) details = detail + L". " + details;
+        else if (result_.timeout) summary = Text(L"Scan timed out", L"Время проверки истекло");
+        else if (result_.win32Error || result_.ntstatus) {
+            if (result_.win32Error) {
+                summary = Text(L"Windows error: ", L"Ошибка Windows: ") + std::to_wstring(result_.win32Error);
+                const auto detail = WindowsMessage(result_.win32Error);
+                if (!detail.empty()) details = detail + L". " + details;
+            } else summary = Text(L"Scan error", L"Ошибка проверки");
             if (result_.ntstatus) {
                 wchar_t number[24]{};
                 swprintf_s(number, L" (NTSTATUS 0x%08X)", result_.ntstatus);
@@ -591,7 +595,7 @@ class App {
                        std::to_wstring(result_.eligibleHandles) + L".";
         }
         const bool incomplete = DiagnosticIncomplete(result_);
-        ShowStatus(summary, details, result_.win32Error ? Tone::Error :
+        ShowStatus(summary, details, (result_.win32Error || result_.ntstatus) ? Tone::Error :
                    (result_.timeout || incomplete) ? Tone::Caution : Tone::Neutral);
     }
     void NotifyWait(const wchar_t* summary, const wchar_t* details, WaitObservation observation) {
@@ -1222,9 +1226,11 @@ class App {
         }
         report += Text(L"Explicit DELETE-access check: ", L"Явная проверка DELETE-доступа: ");
         report += DeleteProbeDescription(deleteProbe_, english_) + L"\r\n";
-        report += Text(L"Matching processes: ", L"Совпадающих процессов: ") +
+        if (DiagnosticHoldersOmitted(result_))
+            report += BatchHolderSummary(result_, false, english_);
+        else report += Text(L"Matching processes: ", L"Совпадающих процессов: ") +
                   std::to_wstring(result_.hits.size()) + L"\r\n";
-        for (const auto& hit : result_.hits) {
+        if (!DiagnosticHoldersOmitted(result_)) for (const auto& hit : result_.hits) {
             const std::wstring image = hit.image.empty() ?
                 Text(L"[unavailable]", L"[недоступно]") : hit.image;
             report += L"PID " + std::to_wstring(hit.pid) + L" | " + image + L" | " +
@@ -2208,6 +2214,26 @@ class App {
         const bool next = PumpRegressionCompletion();
         check(next && Report().find(Text(L"Waiting observation: ", L"Результат ожидания: ")) == std::wstring::npos,
             "new file observation does not retain previous wait report status");
+        for (const auto* path : {L"fixture:timeout", L"fixture:ntstatus"}) {
+            Select(path);
+            if (!PumpRegressionCompletion()) { check(false, "native failed scan fixture completes"); return; }
+            wchar_t failedSummary[256]{}, failedMetrics[256]{};
+            GetWindowTextW(status_, failedSummary, static_cast<int>(std::size(failedSummary)));
+            GetWindowTextW(metrics_, failedMetrics, static_cast<int>(std::size(failedMetrics)));
+            const auto failedReport = Report();
+            const auto expectedSummary = result_.timeout ? Text(L"Scan timed out", L"Время проверки истекло") :
+                Text(L"Scan error (NTSTATUS 0xC0000001)", L"Ошибка проверки (NTSTATUS 0xC0000001)");
+            check(std::wstring_view(failedSummary) == expectedSummary &&
+                std::wstring_view(failedMetrics) == Text(L"Holder result unavailable", L"Результат недоступен") &&
+                ListView_GetItemCount(list_) == 0 &&
+                failedReport.find(BatchHolderSummary(result_, false, english_)) != std::wstring::npos &&
+                failedReport.find(Text(L"Matching processes: ", L"Совпадающих процессов: ")) == std::wstring::npos,
+                "native interrupted or failed scan omits holder count and rows");
+        }
+        Select(L"fixture:A");
+        check(PumpRegressionCompletion() && ListView_GetItemCount(list_) == 1 &&
+            Report().find(Text(L"Matching processes: 1", L"Совпадающих процессов: 1")) != std::wstring::npos,
+            "native fresh valid scan restores holder presentation");
     }
 #endif
 
