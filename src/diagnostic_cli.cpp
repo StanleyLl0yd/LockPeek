@@ -156,6 +156,14 @@ std::string DiagnosticJsonLine(size_t index, std::wstring_view path,
     out += ",\"canceled\":"; Bool(out, result.canceled);
     const bool interrupted = result.canceled || result.timeout;
     out += ",\"holders_omitted_due_to_interruption\":"; Bool(out, interrupted);
+    out += ",\"holders_omitted_due_to_scan_error\":"; Bool(out, result.win32Error || result.ntstatus);
+    out += ",\"provisional_target_identity\":";
+    if (!result.provisional.empty() && result.provisionalIdentity) {
+        out += "{\"volume\":"; NumberString(out, result.provisionalIdentity->volume);
+        out += ",\"file_id\":\"";
+        for (auto b : result.provisionalIdentity->fileId) { out += kHex[b >> 4]; out += kHex[b & 15]; }
+        out += "\"}";
+    } else out += "null";
     out += ",\"provisional_observations\":[";
     bool firstProvisional = true;
     for (const auto& hit : result.provisional) {
@@ -205,7 +213,7 @@ std::string DiagnosticJsonLine(size_t index, std::wstring_view path,
         out += "]}";
     }
     out += ",\"lock_release_guaranteed\":false,\"holders\":[";
-    if (interrupted) { out += "]}\n"; return out; }
+    if (DiagnosticHoldersOmitted(result)) { out += "]}\n"; return out; }
     bool first = true;
     for (const auto& hit : result.hits) {
         if (!first) out += ',';

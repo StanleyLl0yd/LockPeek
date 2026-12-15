@@ -38,11 +38,25 @@ FolderResult RunIsolatedFolder(const std::wstring& folder, const volatile LONG* 
 // existing error or cancellation, but never present holders of an unmatched
 // or unverifiable pathname as evidence about that directory entry.
 inline void ReconcileFolderObservation(ScanResult& result, const WireFolder& wire, size_t index) {
-    if (index < wire.count && result.targetIdentityAvailable &&
-        result.targetVolume == wire.volume && result.targetFileId == wire.entries[index].fileId)
+    const bool validIndex = index < wire.count && index < kFolderMaxFiles;
+    const TargetIdentity expected = validIndex ? TargetIdentity{wire.volume, wire.entries[index].fileId} :
+        TargetIdentity{};
+    const bool historicalMatches = validIndex && result.provisionalIdentity &&
+        *result.provisionalIdentity == expected;
+    if (validIndex && result.targetIdentityAvailable &&
+        result.targetVolume == expected.volume && result.targetFileId == expected.fileId) {
+        if (result.provisionalIdentity && !historicalMatches) {
+            result.provisional.clear();
+            result.provisionalIdentity.reset();
+            result.partial = true;
+        }
         return;
+    }
     result.hits.clear();
-    result.provisional.clear();
+    if (!historicalMatches) {
+        result.provisional.clear();
+        result.provisionalIdentity.reset();
+    }
     result.targetIdentityAvailable = false;
     result.targetVolume = 0;
     result.targetFileId = {};
