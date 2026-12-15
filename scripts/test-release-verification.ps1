@@ -89,8 +89,7 @@ try {
   if ([IO.File]::Exists($oldReport)) { [IO.File]::Delete($oldReport) }
   foreach ($directory in @(Get-ChildItem -LiteralPath $fixtureRoot -Directory -Force)) {
     if (($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-        $directory.Name -notmatch '^\d{8}T\d{9}Z-[a-f0-9]{32}
-) {
+        $directory.Name -notmatch '^\d{8}T\d{9}Z-[a-f0-9]{32}$') {
       throw 'Refuse unexpected fixture directory cleanup'
     }
     [IO.Directory]::Delete($directory.FullName, $false)
