@@ -55,10 +55,28 @@ try {
     $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
       '-File', ('"' + $clientScript + '"'), '-Exe', ('"' + $missing + '"'),
       '-ExpectedSha256', ('0' * 64), '-ReportDirectory', ('"' + $fixtureRoot + '"'))
-    $child = Start-Process -FilePath $shell -ArgumentList $arguments -PassThru -Wait -NoNewWindow
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $shell
+    $start.Arguments = $arguments -join ' '
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $child = [Diagnostics.Process]::new()
+    $child.StartInfo = $start
+    $started = $false
     try {
-      if ($child.ExitCode -eq 0) { throw 'Refused client preflight unexpectedly succeeded' }
-    } finally { $child.Dispose() }
+      $started = $child.Start()
+      if (!$started) { throw 'Client preflight fixture did not start' }
+      if (!$child.WaitForExit(30000)) { throw 'Client preflight fixture exceeded deadline' }
+      $code = $child.ExitCode
+      if ($null -eq $code -or $code -eq 0) { throw 'Refused client preflight lacks nonzero exit evidence' }
+    } finally {
+      try {
+        if ($started -and !$child.HasExited) {
+          $child.Kill()
+          if (!$child.WaitForExit(5000)) { throw 'Owned client preflight fixture did not exit' }
+        }
+      } finally { $child.Dispose() }
+    }
     $runs = @(Get-ChildItem -LiteralPath $fixtureRoot -Directory -Force)
     if ($runs.Count -ne $attempt -or
         @($runs | Where-Object { @(Get-ChildItem -LiteralPath $_.FullName -Force).Count -ne 0 }).Count -ne 0 -or
