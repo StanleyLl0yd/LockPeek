@@ -175,7 +175,8 @@ try {
         $routing | Set-Content -LiteralPath ($Report + '.group-routing.txt') -Encoding utf8
         if ($process.ExitCode -ne 1) { throw "Expected incomplete diagnostic CLI exit 1, got $($process.ExitCode)" }
         $holderLine = @($routing | Where-Object { $_ -match '^GROUP_SECOND_HOLDER=\d+$' })
-        if ($holderLine.Count -ne 1 -or $routing -notcontains 'GROUP_MIXED_FALLBACK=PASS') {
+        if ($holderLine.Count -ne 1 -or $routing -notcontains 'GROUP_MIXED_FALLBACK=PASS' -or
+            $routing -notcontains 'GROUP_PROGRESS_INTERRUPTION=PASS') {
             throw 'Grouped diagnostic owned-holder/fallback fixture failed'
         }
         $secondPid = [uint32]($holderLine[0].Split('=')[1])
