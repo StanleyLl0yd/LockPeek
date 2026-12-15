@@ -17,6 +17,11 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# Separate evidence from every invocation, including failed preflights.
+$null = New-Item -ItemType Directory -Force -Path $ReportDirectory
+$runId = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ') + '-' + [Guid]::NewGuid().ToString('N')
+$runDirectory = (New-Item -ItemType Directory -Path (Join-Path $ReportDirectory $runId)).FullName
+Write-Host "Client QA invocation evidence directory: $runDirectory"
 Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -80,8 +85,6 @@ $redist = @(
     Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -match '^Microsoft Visual C\+\+.*Redistributable' } |
     Select-Object -ExpandProperty DisplayName -Unique
 )
-New-Item -ItemType Directory -Force -Path $ReportDirectory | Out-Null
-
 . (Join-Path $PSScriptRoot 'owned-process.ps1')
 $owned = $null
 $proc = $null
@@ -90,6 +93,7 @@ $idleMs = $null
 $workingSet = $null
 $privateBytes = $null
 $windowFound = $false
+$usedForcedCleanup = $false
 try {
   $owned = [LockPeekOwnedProcess]::Start($exePath)
   $proc = $owned.Process
@@ -107,10 +111,14 @@ try {
   $privateBytes = $proc.PrivateMemorySize64
   $started = $true
 } finally {
-  if ($null -ne $owned) { $owned.Dispose() }
+  if ($null -ne $owned) {
+    $owned.Dispose()
+    $usedForcedCleanup = $owned.UsedForcedCleanup
+  }
 }
 $report = [ordered]@{
   result = 'AUTOMATED_PREFLIGHT_PASS_MANUAL_QA_PENDING'
+  invocationId = $runId
   timestampUtc = [DateTime]::UtcNow.ToString('o')
   operatingSystem = $os.Caption
   osVersion = $os.Version
@@ -123,12 +131,14 @@ $report = [ordered]@{
   executableBytes = (Get-Item -LiteralPath $exePath).Length
   guiStartup = $started
   mainWindowFound = $windowFound
+  forcedOwnedCleanupUsed = $usedForcedCleanup
   idleCpuMillisecondsOver2Seconds = $idleMs
   workingSetBytes = $workingSet
   privateBytes = $privateBytes
   detectedVcRedistributables = $redist
   limitation = 'Not proof of a clean OS or missing runtimes. Complete docs/TESTING.md manual QA separately.'
 }
-$reportPath = Join-Path $ReportDirectory "$($family.Replace(' ', '-'))-preflight.json"
+$reportPath = Join-Path $runDirectory "$($family.Replace(' ', '-'))-preflight.json"
 $report | ConvertTo-Json -Depth 5 | Out-File -LiteralPath $reportPath -Encoding utf8
+if ($usedForcedCleanup) { Write-Warning 'Owned GUI needed forced cleanup; record and investigate normal-close behavior during manual QA.' }
 Write-Host "Automated preflight PASS, manual QA still required. Report: $reportPath"

@@ -112,7 +112,7 @@ Copy `scripts/qa-client.ps1` and `scripts/owned-process.ps1` together into the s
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\qa-client.ps1 -Exe .\LockPeek.exe -ExpectedSha256 YOUR_64_CHARACTER_SHA256 -ReportDirectory .\qa-evidence
 ```
 
-The script rejects a hash mismatch, Windows Server and non-x64 machines, then starts the GUI, verifies a main window, samples idle CPU/memory and writes `Windows-10-preflight.json` or `Windows-11-preflight.json`. **An automated preflight PASS is never manual QA acceptance.** Record OS build numbers, screenshot/video evidence and the two JSON reports. Test the following manually on **both** machines:
+The script rejects a hash mismatch, Windows Server and non-x64 machines, then starts the GUI, verifies a main window, samples idle CPU/memory and writes `Windows-10-preflight.json` or `Windows-11-preflight.json` in a unique invocation directory beneath `-ReportDirectory`. Use only the directory printed for the current invocation; a failed invocation cannot reuse an earlier PASS report. The report records whether owned-process cleanup required force; investigate that observation during manual normal-close and worker-lifecycle QA. **An automated preflight PASS is never manual QA acceptance.** Record OS build numbers, screenshot/video evidence and the two JSON reports. Test the following manually on **both** machines:
 
 1. Cold startup and ordinary user operation without separately installed runtimes; no installation or external DLL required.
 2. File picker, Explorer drag/drop, a quoted CLI path, keyboard focus/navigation, clipboard report, manual recheck.
