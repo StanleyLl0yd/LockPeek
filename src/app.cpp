@@ -1905,6 +1905,8 @@ class App {
                     L"LockPeek - Проверка дескрипторов")) &&
                 description.find(app->regressionD3Path_) != std::wstring_view::npos &&
                 description.find(L"PID " + std::to_wstring(app->regressionD3Pid_)) != std::wstring_view::npos &&
+                description.find(app->Text(L"A matching file handle was observed in the selected process during this read-only review.",
+                    L"При проверке без изменений в выбранном процессе наблюдался совпадающий файловый дескриптор.")) != std::wstring_view::npos &&
                 description.find(app->Text(L"No handle or process was closed.",
                     L"Ни один дескриптор или процесс не закрыт.")) != std::wstring_view::npos &&
                 description.find(app->Text(L"Handle closure is not available in this build.",
@@ -1913,7 +1915,6 @@ class App {
             check(bound, "D4 native read-only dialog identifies exact owned process and file without action authority");
             if (GetDlgItem(dialog, IDNO)) click(IDNO);
             else click(IDOK);
-            if (!bound) KillTimer(window, id);
             return;
         }
         if (app->regressionD3Stage_ == 1) {
@@ -2129,7 +2130,7 @@ class App {
             WaitForSingleObject(regressionD3Owned_, 0) == WAIT_TIMEOUT,
             "D4 actual ordinary owned scan admits exact read-only selection despite global coverage gaps");
         check(!D3ForceRequested(), "D3 native action refuses without opt-in");
-        if (!d4Review) return;
+        if (!d4Review) { check(false, "D4 owned fixture requires read-only review admission"); return; }
         regressionD3Stage_ = 4;
         regressionD4Review_ = false;
         regressionModalDeadline_ = GetTickCount64() + 45000;
