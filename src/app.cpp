@@ -432,7 +432,7 @@ class App {
     }
     bool CanDeleteProbe() const noexcept {
         return !busy_ && !waiting_ && !selected_.empty() && result_.targetIdentityAvailable &&
-               !result_.win32Error && !result_.timeout && !result_.canceled &&
+               !DiagnosticHoldersOmitted(result_) &&
                RevealPathEligible(selected_) &&
                std::any_of(result_.targetFileId.begin(), result_.targetFileId.end(), [](uint8_t b) { return b != 0; });
     }
@@ -452,7 +452,7 @@ class App {
         if (d3Executing_) metrics = Text(L"Completing confirmed close…", L"Подтверждённое завершение…");
         else if (d3Busy_) metrics = Text(L"Checking close prerequisites…", L"Проверка условий завершения…");
         else if (probeBusy_) metrics = Text(L"DELETE-access check…", L"Проверка DELETE-доступа…");
-        else if (busy_) metrics = result_.hits.empty() ?
+        else if (busy_) metrics = (DiagnosticHoldersOmitted(result_) || result_.hits.empty()) ?
             Text(L"Scanning…", L"Проверка…") :
             Text(L"Previous result · scanning…", L"Прежний результат · проверка…");
         else if (!selected_.empty()) {
@@ -735,7 +735,7 @@ class App {
             UpdateButtons();
             return;
         }
-        if (waiting_) waitIdentity_.ObserveMatches(result_);
+        if (waiting_ && !DiagnosticHoldersOmitted(result_)) waitIdentity_.ObserveMatches(result_);
         if (observation != WaitObservation::None) {
             waiting_ = false;
             KillTimer(window_, kWaitTimer);
@@ -743,7 +743,7 @@ class App {
             statusKind_ = StatusKind::WaitObserved;
             RenderStatus(true);
         }
-        if (!result_.hits.empty()) hadMatches_ = true;
+        if (!DiagnosticHoldersOmitted(result_) && !result_.hits.empty()) hadMatches_ = true;
         UpdateButtons();
     }
     DWORD ArmTimer(UINT_PTR id, UINT interval) {
@@ -1204,8 +1204,9 @@ class App {
                 return;
             }
             waiting_ = true;
-            hadMatches_ = !result_.hits.empty();
-            waitIdentity_.Begin(result_);
+            hadMatches_ = !DiagnosticHoldersOmitted(result_) && !result_.hits.empty();
+            waitIdentity_ = {};
+            if (!DiagnosticHoldersOmitted(result_)) waitIdentity_.Begin(result_);
             if (!busy_) Start();
         }
         UpdateButtons();
@@ -1382,7 +1383,7 @@ class App {
     // Resolve only the row's stored snapshot index, never a PID parsed from
     // displayed text. During wait/scan or after a new generation, refuse.
     std::optional<size_t> ProcessIndex(int row) const {
-        if (busy_ || waiting_ || settingsOpen_ || row < 0 ||
+        if (busy_ || waiting_ || settingsOpen_ || DiagnosticHoldersOmitted(result_) || row < 0 ||
             row >= ListView_GetItemCount(list_)) return {};
         LVITEMW item{};
         item.mask = LVIF_PARAM;
@@ -2225,10 +2226,15 @@ class App {
                 Text(L"Scan error (NTSTATUS 0xC0000001)", L"Ошибка проверки (NTSTATUS 0xC0000001)");
             check(std::wstring_view(failedSummary) == expectedSummary &&
                 std::wstring_view(failedMetrics) == Text(L"Holder result unavailable", L"Результат недоступен") &&
-                ListView_GetItemCount(list_) == 0 &&
+                ListView_GetItemCount(list_) == 0 && !hadMatches_ && !CanDeleteProbe() && !ProcessIndex(0) &&
                 failedReport.find(BatchHolderSummary(result_, false, english_)) != std::wstring::npos &&
                 failedReport.find(Text(L"Matching processes: ", L"Совпадающих процессов: ")) == std::wstring::npos,
                 "native interrupted or failed scan omits holder count and rows");
+            ToggleWait();
+            check(waiting_ && !hadMatches_ && !waitIdentity_.pinned,
+                "native waiting cannot seed holder history from an omitted scan");
+            if (waiting_) ToggleWait();
+            if (!PumpRegressionCompletion()) { check(false, "native omitted-scan wait stops"); return; }
         }
         Select(L"fixture:A");
         check(PumpRegressionCompletion() && ListView_GetItemCount(list_) == 1 &&
