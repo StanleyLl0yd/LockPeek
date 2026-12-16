@@ -92,6 +92,11 @@ jobs:
               !([string]$source.head_commit.message).StartsWith('[m5-soak] ', [StringComparison]::OrdinalIgnoreCase)) {
             throw 'Automatic soak requires an explicit main commit subject prefix'
           }
+          $commit = Read-GitHubJson -Arguments @('api', "repos/$repo/commits/$sourceSha")
+          if ($commit.sha -cne $sourceSha -or !$commit.commit.verification.verified -or
+              $commit.commit.tree.sha -cnotmatch '^[a-f0-9]{40}$') {
+            throw 'Source commit identity, signature or tree verification failed'
+          }
           $comparison = Read-GitHubJson -Arguments @('api', "repos/$repo/compare/$sourceSha...main")
           if ($comparison.status -notin @('ahead','identical')) { throw 'Source is not an ancestor of current main' }
           $artifacts = Read-GitHubJson -Arguments @('api', "repos/$repo/actions/runs/$sourceId/artifacts?per_page=100")
@@ -99,7 +104,7 @@ jobs:
           if (Test-Path -LiteralPath $root) { throw 'Unexpected pre-existing work directory' }
           $reportDir = Join-Path $root 'report'
           New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
-          $provenance = @("Source run: $sourceId", "Source commit: $sourceSha")
+          $provenance = @("Source run: $sourceId", "Source commit: $sourceSha", "Source tree: $($commit.commit.tree.sha)", "Source signature verified: $($commit.commit.verification.verified)")
           $provenance | Set-Content -LiteralPath (Join-Path $reportDir 'provenance.txt') -Encoding utf8
           "SOAK_REPORT=$reportDir" >> $env:GITHUB_ENV
           $names = @('LockPeek-Windows-x64-unsigned','LockPeek-M5-QA-test-runner')
