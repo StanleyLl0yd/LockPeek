@@ -15,7 +15,7 @@ namespace {
 enum class Action : uint8_t { Process, FileHandle };
 enum class Evidence : uint8_t { Unknown, Satisfied, Rejected };
 // Synthetic report coverage, never derived from a wire flag alone.
-// Only positively attributed unrelated gaps may coexist with D3 review.
+// Only positively attributed unrelated gaps may coexist with synthetic action review.
 enum class ReportCoverage : uint8_t {
     Unknown, Complete, UnrelatedGaps, UnattributedGaps,
     Failed, TimedOut, Canceled, Malformed
@@ -64,7 +64,8 @@ constexpr Decision Assess(Action action, const Model& model) noexcept {
         break;
     case Action::FileHandle:
         if (model.tokenMode != TokenMode::Ordinary || !model.handleOptIn ||
-            model.reportCoverage != ReportCoverage::Complete ||
+            (model.reportCoverage != ReportCoverage::Complete &&
+             model.reportCoverage != ReportCoverage::UnrelatedGaps) ||
             model.exactHandleIdentity != Evidence::Satisfied ||
             model.reviewedSlotRisk != Evidence::Satisfied) return Decision::Refused;
         break;
@@ -137,7 +138,7 @@ constexpr bool RefusalMatrix() noexcept {
 
 // The report axis is independent of every target/context predicate.
 // A positive synthetic review is not evidence that these predicates can be
-// obtained from actual Windows APIs. D4 keeps its previous stricter boundary.
+// obtained from actual Windows APIs. Unattributed gaps still refuse action review.
 constexpr bool CoverageMatrix() noexcept {
     constexpr std::array actions{Action::Process, Action::FileHandle};
     constexpr std::array modes{TokenMode::Ordinary, TokenMode::ElevatedCaller,
@@ -158,8 +159,7 @@ constexpr bool CoverageMatrix() noexcept {
                 positive.tokenMode = mode;
                 positive.reportCoverage = report;
                 const bool admitted = (action != Action::FileHandle || mode == TokenMode::Ordinary) &&
-                    (report == ReportCoverage::Complete ||
-                     (action == Action::Process && report == ReportCoverage::UnrelatedGaps));
+                    (report == ReportCoverage::Complete || report == ReportCoverage::UnrelatedGaps);
                 if (Assess(action, positive) !=
                     (admitted ? Decision::ReviewOnly : Decision::Refused)) return false;
                 for (size_t i = 0; i < count; ++i) {

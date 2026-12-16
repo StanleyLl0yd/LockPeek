@@ -2059,9 +2059,14 @@ class App {
             ordinaryContext, incomplete, static_cast<unsigned long>(result_.inaccessible),
             static_cast<unsigned long>(result_.uninspectable), static_cast<unsigned long>(result_.skippedPathQueries),
             static_cast<unsigned>(result_.debugPrivilegeStatus), d4Review.has_value());
-        check(d4Review.has_value() == (ordinaryContext && ordinaryScan && !incomplete) &&
+        check(d4Review.has_value() == (ordinaryContext && ordinaryScan && !result_.truncated) &&
+            (!d4Review || (d4Review->process.pid == regressionD3Pid_ &&
+                d4Review->process.creation == regressionD3Creation_ &&
+                d4Review->file == TargetIdentity{result_.targetVolume, result_.targetFileId} &&
+                d4Review->generation == generation_)) &&
+            DiagnosticIncomplete(result_) == incomplete &&
             WaitForSingleObject(regressionD3Owned_, 0) == WAIT_TIMEOUT,
-            "D4 actual ordinary owned scan respects complete-evidence review gate without action");
+            "D4 actual ordinary owned scan admits exact read-only selection despite global coverage gaps");
         check(!D3ForceRequested(), "D3 native action refuses without opt-in");
         regressionD3Stage_ = 1;
         regressionModalDeadline_ = GetTickCount64() + 10000;
