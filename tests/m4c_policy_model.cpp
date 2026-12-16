@@ -1096,6 +1096,46 @@ int M4DOwnedClosureTests() {
     check(pin.good() && FixtureIdentity(independentFile.value, sameFile) && sameFile == expected &&
         compare(target.value, pin.value) && !compare(pin.value, independentFile.value),
         "retained object differs from independent open of same File ID");
+    // Owned local fixture only: compare a normal metadata reopen with the
+    // original limited-access object. A new open never supplies slot authority.
+    {
+        const OwnedReference limited(CreateFileW(targetPath.path.c_str(), FILE_WRITE_DATA,
+            shares, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        const OwnedReference retainedLimited(duplicateLocal(limited.value));
+        if (!limited.good() || !retainedLimited.good() ||
+            !compare(limited.value, retainedLimited.value)) return 1;
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        const BOOL attributeOk = GetFileInformationByHandleEx(limited.value, FileAttributeTagInfo,
+            &attributes, sizeof(attributes));
+        const DWORD attributeError = attributeOk ? ERROR_SUCCESS : GetLastError();
+        FILE_ID_INFO directId{};
+        const BOOL idOk = GetFileInformationByHandleEx(limited.value, FileIdInfo,
+            &directId, sizeof(directId));
+        const DWORD idError = idOk ? ERROR_SUCCESS : GetLastError();
+        lockpeek::TargetIdentity direct{};
+        if (idOk) {
+            direct.volume = directId.VolumeSerialNumber;
+            std::memcpy(direct.fileId.data(), directId.FileId.Identifier, direct.fileId.size());
+        }
+        const OwnedReference reopened(ReOpenFile(limited.value, FILE_READ_ATTRIBUTES, shares,
+            FILE_FLAG_OPEN_REPARSE_POINT));
+        const DWORD reopenError = reopened.good() ? ERROR_SUCCESS : GetLastError();
+        lockpeek::TargetIdentity reopenedId{};
+        const bool sameFileId = reopened.good() && FixtureIdentity(reopened.value, reopenedId) &&
+            reopenedId == expected;
+        const bool sameObject = reopened.good() && compare(limited.value, reopened.value);
+        std::printf("D4 OWNED METADATA attributes=%d attributeError=%lu directId=%d idError=%lu "
+            "directMatches=%d reopen=%d reopenError=%lu reopenMatches=%d sameObject=%d\n",
+            attributeOk != FALSE, attributeError, idOk != FALSE, idError, idOk && direct == expected,
+            reopened.good(), reopenError, sameFileId, sameObject);
+        check((!idOk || direct == expected) && (!reopened.good() || sameFileId) &&
+            compare(limited.value, retainedLimited.value),
+            "owned metadata observation preserves original object and checks File ID on success");
+        auto metadataModel = SyntheticSatisfied();
+        metadataModel.exactHandleIdentity = Evidence::Unknown;
+        check(Assess(Action::FileHandle, metadataModel) == Decision::Refused,
+            "metadata reopen cannot authorize a source slot");
+    }
     if (failures) return failures;
     std::wstring exe(32768, L'\0');
     const DWORD exeLength = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
