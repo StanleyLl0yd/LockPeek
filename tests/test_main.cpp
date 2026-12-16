@@ -1403,8 +1403,25 @@ void UnitTests() {
         Check(handleEnglish.find(L"Handle closure is not available in this build") != std::wstring::npos &&
               handleEnglish.find(L"No handle or process was closed") != std::wstring::npos &&
               handleRussian.find(L"Закрытие дескрипторов в этой сборке недоступно") != std::wstring::npos &&
-              handleEnglish.find(L"Forced termination can lose data") == std::wstring::npos,
-              "D4 read-only description distinguishes handle observation from D3 action");
+              handleEnglish.find(L"Forced termination can lose data") == std::wstring::npos &&
+              handleEnglish.find(L"Elevation does not itself change the access granted to an existing handle.") != std::wstring::npos &&
+              handleRussian.find(L"Повышение полномочий само по себе не изменяет права уже открытого дескриптора.") != std::wstring::npos,
+              "D4 read-only description distinguishes handle observation, existing access and D3 action");
+        for (const auto status : {D3ReviewStatus::Excluded, D3ReviewStatus::ContextUnsupported,
+                                 D3ReviewStatus::RoleUnavailable, D3ReviewStatus::ActionDenied}) {
+            const D3ReviewResult refused{status, ERROR_ACCESS_DENIED};
+            const auto refusedEn = D3ReviewDescription(refused, true, true);
+            const auto refusedRu = D3ReviewDescription(refused, false, true);
+            Check(refusedEn.find(L"Leave this process running.") != std::wstring::npos &&
+                  refusedRu.find(L"Оставьте этот процесс запущенным.") != std::wstring::npos &&
+                  refusedEn.find(L"close it normally") == std::wstring::npos &&
+                  refusedRu.find(L"штатно закройте") == std::wstring::npos,
+                  "D4 excluded or unsupported process review never suggests closure");
+        }
+        Check(D3ReviewDescription({D3ReviewStatus::Unavailable, ERROR_ACCESS_DENIED}, true, true)
+                  .find(L"Scan the file again before considering any action.") != std::wstring::npos &&
+              handleEnglish.find(L"If you recognize an ordinary application") != std::wstring::npos,
+              "D4 normal closure advice requires a positive observation and recognized ordinary application");
         Check(D4DiagnosticElevationOffer({D3ReviewStatus::Unavailable, ERROR_ACCESS_DENIED}) &&
               !D4DiagnosticElevationOffer({D3ReviewStatus::Excluded, ERROR_ACCESS_DENIED}) &&
               !D4DiagnosticElevationOffer({D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED}) &&
