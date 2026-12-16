@@ -1398,6 +1398,20 @@ void UnitTests() {
               attributeEnglish.find(L"identity failures") == std::wstring::npos &&
               attributeEnglish.find(L"not proof of complete coverage or safe handle closure") != std::wstring::npos,
               "localized attribute error details show actual nonzero categories and mixed-error warning");
+        const auto handleEnglish = D3ReviewDescription(attributeSample, true, true);
+        const auto handleRussian = D3ReviewDescription(attributeSample, false, true);
+        Check(handleEnglish.find(L"Handle closure is not available in this build") != std::wstring::npos &&
+              handleEnglish.find(L"No handle or process was closed") != std::wstring::npos &&
+              handleRussian.find(L"Закрытие дескрипторов в этой сборке недоступно") != std::wstring::npos &&
+              handleEnglish.find(L"Forced termination can lose data") == std::wstring::npos,
+              "D4 read-only description distinguishes handle observation from D3 action");
+        Check(D4DiagnosticElevationOffer({D3ReviewStatus::Unavailable, ERROR_ACCESS_DENIED}) &&
+              !D4DiagnosticElevationOffer({D3ReviewStatus::Excluded, ERROR_ACCESS_DENIED}) &&
+              !D4DiagnosticElevationOffer({D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED}) &&
+              !D4DiagnosticElevationOffer({D3ReviewStatus::FileChanged, ERROR_ACCESS_DENIED}) &&
+              !D4DiagnosticElevationOffer({D3ReviewStatus::Unavailable, ERROR_GEN_FAILURE}) &&
+              !D4DiagnosticElevationOffer(attributeSample),
+              "D4 elevation offer only for explicit read-only access denial, not exclusions or scope gaps");
         auto singleError = attributeSample;
         singleError.scope.mixedAttributeErrors = 0;
         singleError.scope.attributeDeniedSnapshotRead = 1;

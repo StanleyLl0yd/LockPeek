@@ -46,7 +46,7 @@ constexpr wchar_t kTrayMutex[] = L"Local\\StanleyLl0yd.LockPeek.Tray.1";
 constexpr UINT_PTR kWaitTimer = 1;
 constexpr UINT_PTR kCopyFeedbackTimer = 2;
 constexpr UINT_PTR kCompletionTimer = 3;
-constexpr UINT kProcessDetails = 401, kProcessCopyPath = 402, kProcessReveal = 403, kD3Review = 404, kD3Force = 405;
+constexpr UINT kProcessDetails = 401, kProcessCopyPath = 402, kProcessReveal = 403, kD3Review = 404, kD3Force = 405, kD4Review = 406;
 constexpr int kChoose = 101;
 constexpr int kRetry = 102;
 constexpr int kWait = 103;
@@ -114,7 +114,7 @@ class App {
     CompletionSlot<PendingDeleteProbe> pendingDeleteProbe_;
     DeleteProbeResult deleteProbe_{};
     bool probeBusy_ = false;
-    enum class D3ReviewPurpose { Diagnostic, ForcePreflight, ConfirmedPreflight };
+    enum class D3ReviewPurpose { Diagnostic, HandleDiagnostic, ForcePreflight, ConfirmedPreflight };
     struct PendingD3Review {
         D3Selection selection{};
         D3ReviewResult observation{};
@@ -973,18 +973,44 @@ class App {
             ConfirmD3Review(row, review.selection);
             return;
         }
+        const bool handleReview = review.purpose == D3ReviewPurpose::HandleDiagnostic;
+        if (handleReview && !D4ReviewSelectionFor(result_, *index, generation_, GetCurrentProcessId(), Ordinary()))
+            return;
         std::wstring detail = ProcessDetails(result_.hits[*index], english_, false);
-        detail += L"\r\n\r\n" + D3ReviewDescription(review.observation, english_);
+        detail += L"\r\n\r\n" + D3ReviewDescription(review.observation, english_, handleReview);
         settingsOpen_ = true;
         ShowReadOnlyTextDialog(window_, english_, preferences_.theme,
-            Text(L"LockPeek - Review application close", L"LockPeek - Проверка завершения приложения"), detail);
+            handleReview ? Text(L"LockPeek - Read-only handle review", L"LockPeek - Проверка дескрипторов") :
+                Text(L"LockPeek - Review application close", L"LockPeek - Проверка завершения приложения"), detail);
         settingsOpen_ = false;
+        if (!handleReview || !D4DiagnosticElevationOffer(review.observation) || !Ordinary()) return;
+        const auto currentIndex = ProcessIndex(ListView_GetNextItem(list_, -1, LVNI_SELECTED));
+        if (!currentIndex || D3SelectionFor(result_, *currentIndex, generation_, GetCurrentProcessId()) != review.selection ||
+            InterlockedCompareExchange(&stop_, 0, 0) || !IsWindowVisible(window_)) return;
+        const auto path = selected_;
+        settingsOpen_ = true;
+        const int choice = MessageBoxW(window_,
+            Text(L"Access was denied during the read-only review. Open a new administrator diagnostic instance? "
+                 L"No handle will be closed and no operation will be replayed. Elevated handle closure is not available in this build.",
+                 L"При проверке получен отказ в доступе. Открыть новый экземпляр диагностики с правами администратора? "
+                 L"Дескрипторы не будут закрыты, операция не будет повторена. Закрытие дескрипторов с повышением в этой сборке недоступно."),
+            Text(L"LockPeek - Request diagnostic elevation", L"LockPeek - Запрос повышения для диагностики"),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
+        settingsOpen_ = false;
+        const auto finalIndex = ProcessIndex(ListView_GetNextItem(list_, -1, LVNI_SELECTED));
+        if (choice == IDYES && finalIndex && selected_ == path && IsWindowVisible(window_) &&
+            IsWindowEnabled(window_) && !InterlockedCompareExchange(&stop_, 0, 0) &&
+            D3SelectionFor(result_, *finalIndex, generation_, GetCurrentProcessId()) == review.selection)
+            Elevate();
     }
     void StartD3Review(int row, D3ReviewPurpose purpose = D3ReviewPurpose::Diagnostic,
                        ULONGLONG confirmationStarted = 0) {
-        if (purpose != D3ReviewPurpose::Diagnostic && !D3ForceRequested()) return;
+        if ((purpose == D3ReviewPurpose::ForcePreflight || purpose == D3ReviewPurpose::ConfirmedPreflight) &&
+            !D3ForceRequested()) return;
         const auto index = ProcessIndex(row);
         if (!index || !Ordinary() || !RevealPathEligible(selected_)) return;
+        if (purpose == D3ReviewPurpose::HandleDiagnostic &&
+            !D4ReviewSelectionFor(result_, *index, generation_, GetCurrentProcessId(), Ordinary())) return;
         const auto captured = D3SelectionFor(result_, *index, generation_, GetCurrentProcessId());
         if (!captured || generation_ == UINT64_MAX) return;
         if (thread_.joinable()) thread_.join();
@@ -1008,11 +1034,11 @@ class App {
                                    selection, purpose, confirmationStarted]() {
                 D3ReviewResult observation{};
                 try {
-                    if (purpose == D3ReviewPurpose::Diagnostic)
+                    if (purpose == D3ReviewPurpose::Diagnostic || purpose == D3ReviewPurpose::HandleDiagnostic)
                         observation = RunIsolatedD3Review(path, selection, &stop_);
                     else if (purpose == D3ReviewPurpose::ForcePreflight)
                         observation = RunIsolatedD3Preflight(path, selection, image, &stop_);
-                    else
+                    else if (purpose == D3ReviewPurpose::ConfirmedPreflight)
                         observation = RunConfirmedD3Close(path, selection, image, confirmationStarted, &stop_);
                 }
                 catch (const std::bad_alloc&) { observation.error = ERROR_NOT_ENOUGH_MEMORY; }
@@ -1461,6 +1487,9 @@ class App {
         AppendMenuW(menu, MF_STRING | (D3ForceRequested() && RevealPathEligible(selected_) &&
             D3SelectionFor(result_, *index, generation_, GetCurrentProcessId()) ? MF_ENABLED : MF_GRAYED),
             kD3Force, Text(L"Force close…", L"Принудительно завершить…"));
+        AppendMenuW(menu, MF_STRING | (RevealPathEligible(selected_) &&
+            D4ReviewSelectionFor(result_, *index, generation_, GetCurrentProcessId(), Ordinary()) ? MF_ENABLED : MF_GRAYED),
+            kD4Review, Text(L"Review file handles (read-only)…", L"Проверить дескрипторы файла…"));
         SetMenuDefaultItem(menu, kProcessDetails, FALSE);
         settingsOpen_ = true;
         const UINT action = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
@@ -1473,6 +1502,7 @@ class App {
         else if (action == kProcessReveal) RevealProcessLocation(row);
         else if (action == kD3Review) StartD3Review(row);
         else if (action == kD3Force) StartD3Review(row, D3ReviewPurpose::ForcePreflight);
+        else if (action == kD4Review) StartD3Review(row, D3ReviewPurpose::HandleDiagnostic);
     }
     void Elevate() {
         if (busy_ || !Ordinary() || RequireOrdinaryToken() != ERROR_SUCCESS) return;
