@@ -1,0 +1,88 @@
+name: CodeQL final repository security scan
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/codeql.yml'
+      - 'src/**'
+      - 'tests/**'
+      - '*.vcxproj'
+      - 'LockPeek.sln'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  cpp-security:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify exact source
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if ((git rev-parse HEAD).Trim() -cne $env:EXPECTED_SHA) { throw 'Source mismatch' }
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3
+        with:
+          languages: cpp
+          build-mode: manual
+          queries: security-extended
+      - name: Extract full native solution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $root = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (!$root -or $LASTEXITCODE -ne 0) { throw 'MSVC unavailable' }
+          $vcvars = Join-Path $root 'VC\Auxiliary\Build\vcvars64.bat'
+          . ./scripts/msvc-toolchain.ps1
+          $selected = Get-MsvcToolchain -VcVars $vcvars
+          if ($selected.Minor -lt 51) { throw 'MSVC 14.51+ required for extraction' }
+          $preview = if ($selected.Minor -eq 51) { 'true' } else { 'false' }
+          $msbuild = Join-Path $root 'MSBuild\Current\Bin\MSBuild.exe'
+          cmd /d /s /c "call `"$vcvars`" >nul && `"$msbuild`" LockPeek.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:UsePreviewCxx23=$preview /p:VCToolsVersion=$($selected.ToolsetVersion) /v:minimal"
+          if ($LASTEXITCODE -ne 0) { throw 'CodeQL extraction build failed' }
+      - name: Analyze and preserve original SARIF
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3
+        with:
+          upload: never
+          output: codeql-results
+          add-snippets: false
+      - name: Record scan results
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem -LiteralPath codeql-results -Filter '*.sarif' -File -Recurse)
+          if (!$files.Count) { throw 'No SARIF produced' }
+          $count = 0
+          $report = @("Source commit: $((git rev-parse HEAD).Trim())")
+          foreach ($file in $files) {
+            $sarif = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+            if ($sarif.version -ne '2.1.0' -or !$sarif.runs.Count) { throw 'Invalid SARIF' }
+            foreach ($run in $sarif.runs) {
+              if ($run.tool.driver.name -notmatch 'CodeQL') { throw 'Unexpected scanner' }
+              $results = @($run.results | Where-Object { $null -ne $_ })
+              $count += $results.Count
+              $report += "Scanner: $($run.tool.driver.name) $($run.tool.driver.version); results=$($results.Count)"
+              foreach ($result in $results) {
+                $report += "Finding: $($result.ruleId) level=$($result.level)"
+              }
+            }
+            $report += "SARIF SHA256: $((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash)"
+          }
+          $report += "CodeQL findings: $count"
+          $report | Tee-Object -FilePath codeql-results/summary.txt
+      - name: Upload original scanner evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: LockPeek-CodeQL-SARIF
+          path: codeql-results/
+          if-no-files-found: error
+          retention-days: 14
