@@ -264,7 +264,11 @@ inline bool D3ConfirmationCurrent(const D3Selection& confirmed, const D3Selectio
     return optedIn && confirmed.generation != 0 && confirmed == current &&
         now >= started && now - started <= 30000;
 }
-inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool english) {
+constexpr bool D4DiagnosticElevationOffer(const D3ReviewResult& review) noexcept {
+    return review.status == D3ReviewStatus::Unavailable && review.error == ERROR_ACCESS_DENIED &&
+        review.scope == ScopedHolderObservation{} && !review.observedAt;
+}
+inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool english, bool handleReview = false) {
     const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
     std::wstring detail;
     switch (review.status) {
@@ -338,6 +342,15 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
         }
         detail += text(L". The snapshot can change; these are observations, not proof of complete coverage or safe handle closure.",
                        L". Снимок может измениться; наблюдения не доказывают полноту проверки или безопасность закрытия.");
+    }
+    if (handleReview) {
+        detail += text(L"\r\n\r\nRead-only handle review. No handle or process was closed. "
+                       L"A matching File ID is not proof of exact handle identity or permission to close it. "
+                       L"Handle closure is not available in this build. Save your work and try normal closure first.",
+                       L"\r\n\r\nПроверка дескрипторов без изменений. Ни один дескриптор или процесс не закрыт. "
+                       L"Совпадение File ID не доказывает идентичность конкретного дескриптора и не разрешает его закрытие. "
+                       L"Закрытие дескрипторов в этой сборке недоступно. Сохраните данные и попробуйте штатное закрытие.");
+        return detail;
     }
     if (review.status == D3ReviewStatus::Excluded || review.status == D3ReviewStatus::ContextUnsupported ||
         review.status == D3ReviewStatus::RoleUnavailable || review.status == D3ReviewStatus::ActionDenied)
