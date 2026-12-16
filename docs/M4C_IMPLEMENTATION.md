@@ -2,6 +2,10 @@
 
 Historical baseline: 2026-12-07. The following prototype-era status is retained as historical evidence; current D3 is published and D4 production implementation and ordinary release after technical qualification are authorized by [the 2026-12-11 owner decision](https://github.com/StanleyLl0yd/LockPeek/issues/32#issuecomment-7628632612). See AGENTS.md and ROADMAP.md for operative scope. No further owner GO or zero-race proof is required. Owner authorized staged implementation in #32 and agreed to reconsider the per-version profile rule, categorical ordinary-token rule and residual-risk model ([direction](https://github.com/StanleyLl0yd/LockPeek/issues/32#issuecomment-7475445441)). Production D3 and D4 remain separately NO-GO. This change is a test-only executable-specification prototype, not completion of C0, C1, or C2. No production action, privilege change, Settings switch, IPC extension, approved target class or approved elevated configuration is introduced. Existing M5 qualification is independent.
 
+## Current scope clarification — 2026-12-16
+
+Global scan incompleteness is not by itself a reason to deny fresh read-only review of an exact selected row. Positively established unrelated-process gaps are not an independent D4 action-review veto. The historical complete-report requirement below is superseded to that extent. Unattributed gaps remain uncertain; independent current selected-object identity, role, context, rights, confirmation and actual owned qualification remain mandatory. Do not infer an action permit from a selected row or synthetic review. D4 production is not yet implemented.
+
 ## Owner-ratified direction and independent review response
 
 The [owner decision](https://github.com/StanleyLl0yd/LockPeek/issues/32#issuecomment-7482041338) and [separate-session review of 99fbe981](https://github.com/StanleyLl0yd/LockPeek/pull/46#pullrequestreview-6221337148) supersede earlier conflicting proposals below. The review records C0/C1 OPEN and E05 FAIL (model fidelity); this revision addresses only the synthetic specification gap, not real evidence collection or independent acceptance.

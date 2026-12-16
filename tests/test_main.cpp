@@ -1409,8 +1409,11 @@ void UnitTests() {
         Check(!D3SelectionFor(d3, 0, 7, 42) && !D3SelectionFor(d3, 1, 7, 99),
               "D3 refuses self and invalid selection");
         Check(D3SelectionFor(d3, 0, 8, 99) != selection, "D3 selection is generation bound");
-        Check(!D4ReviewSelectionFor(d3, 0, 7, 99, true),
-              "D4 refuses D3-permitted partial report even for a verified positive");
+        const auto partialReview = D4ReviewSelectionFor(d3, 0, 7, 99, true);
+        Check(partialReview && selection && partialReview->process == selection->process &&
+              partialReview->file == selection->file && partialReview->generation == selection->generation &&
+              DiagnosticIncomplete(d3),
+              "D4 partial global report admits verified read-only input without clearing uncertainty");
         auto d4Storage = std::make_unique<ScanResult>(d3);
         auto& d4 = *d4Storage;
         d4.partial = false;
@@ -1425,25 +1428,32 @@ void UnitTests() {
               D4ReviewSelectionFor(d4, 0, 8, 99, true) != d4Review,
               "D4 rejects unsupported context, own process, invalid row and missing generation");
         for (const auto counter : {&ScanResult::inaccessible, &ScanResult::uninspectable,
-                                   &ScanResult::skippedPathQueries,
-                                   &ScanResult::ntstatus, &ScanResult::debugPrivilegeError}) {
+                                   &ScanResult::skippedPathQueries}) {
             auto incompleteStorage = std::make_unique<ScanResult>(d4);
             auto& incomplete = *incompleteStorage;
             incomplete.*counter = 1;
-            Check(!D4ReviewSelectionFor(incomplete, 0, 7, 99, true),
-                  "D4 counter-only uncertainty refuses review selection");
+            Check(DiagnosticIncomplete(incomplete) &&
+                  D4ReviewSelectionFor(incomplete, 0, 7, 99, true) == d4Review,
+                  "D4 global counter-only uncertainty does not deny exact read-only selection");
+        }
+        for (const auto counter : {&ScanResult::ntstatus, &ScanResult::debugPrivilegeError}) {
+            auto failedStorage = std::make_unique<ScanResult>(d4);
+            auto& failed = *failedStorage;
+            failed.*counter = 1;
+            Check(!D4ReviewSelectionFor(failed, 0, 7, 99, true),
+                  "D4 refuses scan or debug-context error");
         }
         auto failedD4Storage = std::make_unique<ScanResult>(d4);
         auto& failedD4 = *failedD4Storage;
         failedD4.win32Error = ERROR_ACCESS_DENIED;
         Check(!D4ReviewSelectionFor(failedD4, 0, 7, 99, true), "D4 rejects scan error");
-        for (const auto flag : {&ScanResult::partial, &ScanResult::truncated, &ScanResult::timeout,
+        for (const auto flag : {&ScanResult::truncated, &ScanResult::timeout,
                                 &ScanResult::canceled}) {
             auto incompleteStorage = std::make_unique<ScanResult>(d4);
             auto& incomplete = *incompleteStorage;
             incomplete.*flag = true;
             Check(!D4ReviewSelectionFor(incomplete, 0, 7, 99, true),
-                  "D4 incomplete status refuses review selection");
+                  "D4 truncated or interrupted status refuses review selection");
         }
         for (const auto status : {DebugPrivilegeStatus::Enabled, DebugPrivilegeStatus::NotAssigned,
                                   DebugPrivilegeStatus::Failed, static_cast<DebugPrivilegeStatus>(255)}) {
@@ -1452,6 +1462,17 @@ void UnitTests() {
             nonordinary.debugPrivilegeStatus = status;
             Check(!D4ReviewSelectionFor(nonordinary, 0, 7, 99, true),
                   "D4 rejects nonordinary or unknown recorded debug context");
+        }
+        {
+            auto historicalStorage = std::make_unique<ScanResult>(d4);
+            auto& historical = *historicalStorage;
+            historical.provisional.push_back({42, 123, Match::FileId});
+            Check(!D4ReviewSelectionFor(historical, 0, 7, 99, true),
+                  "D4 refuses historical observations even with a positive row");
+            historical.provisional.clear();
+            historical.targetIdentityAvailable = false;
+            Check(!D4ReviewSelectionFor(historical, 0, 7, 99, true),
+                  "D4 refuses missing target identity");
         }
         d4.hits[0].match = Match::Path;
         Check(!D4ReviewSelectionFor(d4, 0, 7, 99, true), "D4 refuses heuristic match");

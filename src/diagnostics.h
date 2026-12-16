@@ -248,10 +248,11 @@ struct D4ReviewSelection {
     uint64_t generation = 0;
     bool operator==(const D4ReviewSelection&) const = default;
 };
-// Selection is read-only review input, not a handle identity or action authority.
+// Global coverage is not selected-object authority. Preserve report uncertainty;
+// this input permits only a fresh read-only review of a verified row.
 inline std::optional<D4ReviewSelection> D4ReviewSelectionFor(const ScanResult& result, size_t index,
         uint64_t generation, DWORD self, bool ordinaryContext) noexcept {
-    if (!ordinaryContext || DiagnosticIncomplete(result) ||
+    if (!ordinaryContext || result.truncated ||
         result.debugPrivilegeStatus != DebugPrivilegeStatus::NotElevated || result.debugPrivilegeError)
         return {};
     const auto selected = D3SelectionFor(result, index, generation, self);
