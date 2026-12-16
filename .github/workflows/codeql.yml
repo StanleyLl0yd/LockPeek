@@ -38,8 +38,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $root = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
-          if (!$root -or $LASTEXITCODE -ne 0) { throw 'MSVC unavailable' }
+          if (!(Test-Path -LiteralPath $vswhere)) { throw 'VS Installer vswhere.exe not found' }
+          $roots = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+          $exit = $LASTEXITCODE
+          if ($exit -ne 0) { throw "vswhere failed: $exit" }
+          $root = $roots | Select-Object -First 1
+          if (!$root) { throw 'C++ Build Tools not installed' }
+          Write-Host "MSVC installation: $root"
           $vcvars = Join-Path $root 'VC\Auxiliary\Build\vcvars64.bat'
           . ./scripts/msvc-toolchain.ps1
           $selected = Get-MsvcToolchain -VcVars $vcvars
@@ -54,6 +59,8 @@ jobs:
           upload: never
           output: codeql-results
           add-snippets: false
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
+          sha: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Record scan results
         shell: pwsh
         run: |
