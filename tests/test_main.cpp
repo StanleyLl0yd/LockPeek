@@ -652,6 +652,34 @@ void CheckHolderExit(const Child& child) {
         GetExitCodeProcess(child.p, &code) && code == 0,
         "owned file holder exits cooperatively with success");
 }
+// A failed restore leaves the original spelling unowned. Do not let a
+// later fixture cleanup or diagnostic use that spelling as its own file.
+bool RestoreMovedFixture(std::wstring& original, const std::wstring& saved) {
+    if (MoveFileW(saved.c_str(), original.c_str())) return true;
+    original.clear();
+    return false;
+}
+void FixtureRestorationTests() {
+    wchar_t directory[MAX_PATH]{}, first[MAX_PATH]{}, second[MAX_PATH]{};
+    const auto length = GetTempPathW(MAX_PATH, directory);
+    if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpt", 0, first)) {
+        Check(false, "create owned restoration destination control"); return;
+    }
+    const bool created = GetTempFileNameW(directory, L"lpt", 0, second) != 0;
+    if (!created) {
+        Check(false, "create owned restoration source control");
+        Check(DeleteFileW(first) != FALSE, "remove own destination control");
+        return;
+    }
+    std::wstring original = first;
+    const bool restored = RestoreMovedFixture(original, second);
+    Check(!restored && original.empty() &&
+          GetFileAttributesW(first) != INVALID_FILE_ATTRIBUTES &&
+          GetFileAttributesW(second) != INVALID_FILE_ATTRIBUTES,
+          "failed fixture restore clears cleanup authority without replacing either owned control");
+    Check(DeleteFileW(first) != FALSE, "remove own restoration destination control");
+    Check(DeleteFileW(second) != FALSE, "remove own restoration source control");
+}
 // This test has no external PID/path input. The only possible action target
 // is a new, synchronized disposable child launched from our own copied runner.
 void D3OwnedExecutionFixture(bool requireOrdinary, bool replacementCase) {
@@ -804,7 +832,7 @@ void D3OwnedExecutionFixture(bool requireOrdinary, bool replacementCase) {
             // refusal assertion. Never modify a non-fixture destination.
             SetEvent(stop.get());
             CheckHolderExit(child);
-            const bool restored = MoveFileW(change.saved.c_str(), change.path.c_str()) != FALSE;
+            const bool restored = RestoreMovedFixture(files.data, change.saved);
             Check(restored, "restore own D3 original pathname");
             if (!restored) Check(DeleteFileW(change.saved.c_str()) != FALSE, "clean up moved owned original");
         }
@@ -1221,6 +1249,7 @@ void DiagnosticCliTests() {
 }
 
 void UnitTests() {
+    FixtureRestorationTests();
     DiagnosticCliTests();
     DiagnosticGroupWireTests();
     BatchSelectionTests();
@@ -2546,7 +2575,13 @@ void IntegrationTests() {
                   "refuse real replacement of previously selected file");
             Check(DeleteFileW(path.c_str()) != FALSE, "remove own replacement");
         }
-        Check(MoveFileW(saved.c_str(), path.c_str()) != FALSE, "restore own original fixture");
+        const bool restored = RestoreMovedFixture(path, saved);
+        Check(restored, "restore own original fixture");
+        if (!restored) {
+            if (hasHardlink) Check(DeleteFileW(alias.c_str()) != FALSE, "clean up owned hard link after failed restore");
+            Check(DeleteFileW(saved.c_str()) != FALSE, "clean up moved owned original after failed restore");
+            return;
+        }
     } else Check(false, "rename original disposable fixture for replacement test");
     const auto symlink = path + L"-symlink";
     if (CreateSymbolicLinkW(symlink.c_str(), path.c_str(), 2) ||
