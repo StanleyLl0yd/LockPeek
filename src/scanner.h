@@ -258,18 +258,36 @@ struct ScopedHolderObservation {
     uint32_t invalidRecords = 0, duplicateFailures = 0, unknownTypes = 0;
     uint32_t attributeFailures = 0, unsupportedObjects = 0, identityFailures = 0;
     uint32_t firstAttributeError = 0, mixedAttributeErrors = 0;
+    uint32_t attributeDeniedSnapshotNoRead = 0, attributeDeniedSnapshotRead = 0;
     bool available() const noexcept { return (flags & 1u) != 0; }
     bool limited() const noexcept { return (flags & 2u) != 0; }
     bool operator==(const ScopedHolderObservation&) const = default;
 };
+// Snapshot access is diagnostic evidence only, not current access authority.
+constexpr void RecordScopedAttributeFailure(ScopedHolderObservation& s, DWORD error, ULONG snapshotAccess) noexcept {
+    const auto observedError = error ? error : ERROR_GEN_FAILURE;
+    if (!s.attributeFailures) s.firstAttributeError = observedError;
+    else if (s.firstAttributeError != observedError) s.mixedAttributeErrors = 1u;
+    if (observedError == ERROR_ACCESS_DENIED) {
+        if (snapshotAccess & FILE_READ_ATTRIBUTES) ++s.attributeDeniedSnapshotRead;
+        else ++s.attributeDeniedSnapshotNoRead;
+    }
+    ++s.attributeFailures;
+    ++s.uncertain;
+}
 constexpr bool ValidScopedHolderObservation(const ScopedHolderObservation& s, bool matched) noexcept {
+    const auto denied = uint64_t{s.attributeDeniedSnapshotNoRead} + s.attributeDeniedSnapshotRead;
     return (s.flags == 1u || s.flags == 3u) && s.candidates <= kScopedReviewCandidateLimit &&
         s.matches <= s.candidates && s.uncertain <= s.candidates - s.matches &&
         (s.matches != 0) == matched && (s.flags != 3u || s.candidates == kScopedReviewCandidateLimit) &&
         uint64_t{s.invalidRecords} + s.duplicateFailures + s.unknownTypes +
             s.attributeFailures + s.unsupportedObjects + s.identityFailures == s.uncertain &&
         (s.attributeFailures ? s.firstAttributeError != 0 : s.firstAttributeError == 0) &&
-        s.mixedAttributeErrors <= 1u && (!s.mixedAttributeErrors || s.attributeFailures >= 2);
+        s.mixedAttributeErrors <= 1u && (!s.mixedAttributeErrors || s.attributeFailures >= 2) &&
+        denied <= s.attributeFailures &&
+        (s.mixedAttributeErrors ? (denied < s.attributeFailures &&
+             (s.firstAttributeError != ERROR_ACCESS_DENIED || denied != 0)) :
+             denied == (s.firstAttributeError == ERROR_ACCESS_DENIED ? s.attributeFailures : 0u));
 }
 struct D3ReviewResult {
     D3ReviewStatus status = D3ReviewStatus::Unavailable;

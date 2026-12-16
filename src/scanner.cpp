@@ -1060,7 +1060,7 @@ int RunDeleteProbeWorker(const std::wstring& filename, const std::wstring& ident
 }
 
 namespace {
-constexpr uint32_t kD3ReviewMagic = 0x3552444C; // LDR5
+constexpr uint32_t kD3ReviewMagic = 0x3652444C; // LDR6
 constexpr DWORD kD3ReviewDeadlineMs = 8000;
 struct WireD3Review {
     uint32_t magic = kD3ReviewMagic, size = 0, status = 0, error = ERROR_GEN_FAILURE;
@@ -1070,7 +1070,7 @@ struct WireD3Review {
     ULONGLONG observedAt = 0;
     ScopedHolderObservation scope{};
 };
-static_assert(sizeof(WireD3Review) == 112);
+static_assert(sizeof(WireD3Review) == 120);
 WireD3Review D3Reply(D3ReviewStatus status, DWORD error, const D3Selection* verified = nullptr) noexcept {
     WireD3Review out{};
     out.size = sizeof(out);
@@ -1463,12 +1463,7 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
         FILE_ID_INFO actual{};
         if (!GetFileInformationByHandleEx(copy.get(), FileAttributeTagInfo, &attributes, sizeof(attributes))) {
             const DWORD error = GetLastError();
-            if (scope) {
-                const auto observedError = error ? error : ERROR_GEN_FAILURE;
-                if (!scope->attributeFailures) scope->firstAttributeError = observedError;
-                else if (scope->firstAttributeError != observedError) scope->mixedAttributeErrors = 1u;
-            }
-            uncertain(&ScopedHolderObservation::attributeFailures);
+            if (scope) RecordScopedAttributeFailure(*scope, error, item.access);
             continue;
         }
         if (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
@@ -3187,7 +3182,10 @@ int PrivateIpcMutationTests() {
     WireD3Review review = D3Reply(D3ReviewStatus::HolderObserved, ERROR_SUCCESS, &expected);
     review.observedAt = 1;
     review.scope.flags = 1;
-    review.scope.candidates = review.scope.matches = 1;
+    review.scope.candidates = 3;
+    review.scope.matches = 1;
+    RecordScopedAttributeFailure(review.scope, ERROR_ACCESS_DENIED, 0);
+    RecordScopedAttributeFailure(review.scope, ERROR_ACCESS_DENIED, FILE_READ_ATTRIBUTES);
     bool ok = ValidD3Review(review, expected, false) &&
         qa::Mutations(review, [&](const WireD3Review& w) {
             if (!ValidD3Review(w, expected, false)) return true;
@@ -3196,7 +3194,7 @@ int PrivateIpcMutationTests() {
                 w.creation == expected.process.creation && w.observedAt &&
                 ValidScopedHolderObservation(w.scope,
                     w.status == static_cast<uint32_t>(D3ReviewStatus::HolderObserved));
-        }, 0x4c445235u);
+        }, 0x4c445236u);
     auto force = D3Reply(D3ReviewStatus::ForceReady, ERROR_SUCCESS, &expected);
     force.observedAt = 1;
     ok = ok && ValidD3Review(force, expected, true) &&

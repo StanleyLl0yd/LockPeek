@@ -754,11 +754,12 @@ void D3OwnedExecutionFixture(bool requireOrdinary, bool replacementCase) {
               WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
               "actual ordinary selected-process read-only review counts owned matching records");
     }
-    std::printf("SCOPED REVIEW candidates=%u matches=%u uncertain=%u flags=%u invalid=%u duplicate=%u type=%u attributes=%u unsupported=%u identity=%u attributeError=%u mixedAttributeErrors=%u\n",
+    std::printf("SCOPED REVIEW candidates=%u matches=%u uncertain=%u flags=%u invalid=%u duplicate=%u type=%u attributes=%u unsupported=%u identity=%u attributeError=%u mixedAttributeErrors=%u deniedSnapshotNoRead=%u deniedSnapshotRead=%u\n",
         scoped.scope.candidates, scoped.scope.matches, scoped.scope.uncertain, scoped.scope.flags,
         scoped.scope.invalidRecords, scoped.scope.duplicateFailures, scoped.scope.unknownTypes,
         scoped.scope.attributeFailures, scoped.scope.unsupportedObjects, scoped.scope.identityFailures,
-        scoped.scope.firstAttributeError, scoped.scope.mixedAttributeErrors);
+        scoped.scope.firstAttributeError, scoped.scope.mixedAttributeErrors,
+        scoped.scope.attributeDeniedSnapshotNoRead, scoped.scope.attributeDeniedSnapshotRead);
     if (!replacementCase && scoped.status == D3ReviewStatus::HolderObserved) {
         const auto controlPath = files.data + L"-review-control";
         struct ReviewControlCleanup {
@@ -1343,8 +1344,8 @@ void UnitTests() {
         Check(ValidScopedHolderObservation({3, 1, 1, 1, 1}, true) &&
               ValidScopedHolderObservation({0, 0, 0, 1}, false) &&
               ValidScopedHolderObservation({kScopedReviewCandidateLimit, 1, 1, 3, 0, 1}, true) &&
-              ValidScopedHolderObservation({8, 1, 6, 1, 1, 1, 1, 1, 1, 1, ERROR_ACCESS_DENIED}, true) &&
-              ValidScopedHolderObservation({3, 1, 2, 1, 0, 0, 0, 2, 0, 0, ERROR_ACCESS_DENIED, 1}, true) &&
+              ValidScopedHolderObservation({8, 1, 6, 1, 1, 1, 1, 1, 1, 1, ERROR_ACCESS_DENIED, 0, 1, 0}, true) &&
+              ValidScopedHolderObservation({3, 1, 2, 1, 0, 0, 0, 2, 0, 0, ERROR_ACCESS_DENIED, 1, 1, 0}, true) &&
               !ValidScopedHolderObservation({3, 1, 1, 1, 0, 0, 0, 1}, true) &&
               !ValidScopedHolderObservation({3, 1, 0, 1, 0, 0, 0, 0, 0, 0, ERROR_ACCESS_DENIED}, true) &&
               !ValidScopedHolderObservation({3, 1, 1, 1, 0, 0, 0, 1, 0, 0, ERROR_ACCESS_DENIED, 1}, true) &&
@@ -1364,12 +1365,34 @@ void UnitTests() {
               D3ReviewDescription(sampled, false).find(L"ошибки дублирования 1") != std::wstring::npos &&
               D3ReviewDescription(sampled, true).find(L"not proof of complete coverage or safe handle closure") != std::wstring::npos,
               "localized read-only details preserve scoped uncertainty and disclaim action authority");
+        ScopedHolderObservation accessSample{};
+        accessSample.flags = 1;
+        accessSample.candidates = 4;
+        accessSample.matches = 1;
+        RecordScopedAttributeFailure(accessSample, ERROR_ACCESS_DENIED, FILE_WRITE_DATA);
+        RecordScopedAttributeFailure(accessSample, ERROR_ACCESS_DENIED, FILE_READ_ATTRIBUTES);
+        RecordScopedAttributeFailure(accessSample, ERROR_INVALID_HANDLE, 0);
+        Check(ValidScopedHolderObservation(accessSample, true) &&
+              accessSample.uncertain == 3 && accessSample.attributeFailures == 3 &&
+              accessSample.attributeDeniedSnapshotNoRead == 1 &&
+              accessSample.attributeDeniedSnapshotRead == 1,
+              "attribute denial distinguishes snapshot access without removing uncertainty");
+        auto invalidAccess = accessSample;
+        invalidAccess.attributeDeniedSnapshotNoRead = 0xffffffffu;
+        Check(!ValidScopedHolderObservation(invalidAccess, true),
+              "attribute denial refuses overflowing subset");
+        invalidAccess = accessSample;
+        ++invalidAccess.attributeDeniedSnapshotRead;
+        Check(!ValidScopedHolderObservation(invalidAccess, true),
+              "mixed errors cannot all be access denials");
         const D3ReviewResult attributeSample{D3ReviewStatus::HolderObserved, ERROR_SUCCESS, 1,
-            {8, 1, 2, 1, 0, 0, 0, 2, 0, 0, ERROR_ACCESS_DENIED, 1}};
+            {8, 1, 2, 1, 0, 0, 0, 2, 0, 0, ERROR_ACCESS_DENIED, 1, 1, 0}};
         const auto attributeEnglish = D3ReviewDescription(attributeSample, true);
         const auto attributeRussian = D3ReviewDescription(attributeSample, false);
         Check(attributeEnglish.find(L"attribute failures 2 (first Win32 error: 5; multiple error codes)") != std::wstring::npos &&
               attributeRussian.find(L"ошибки атрибутов 2 (первая ошибка Win32: 5; разные коды ошибок)") != std::wstring::npos &&
+              attributeEnglish.find(L"without/with read-attributes right in snapshot 1/0 (snapshot only)") != std::wstring::npos &&
+              attributeRussian.find(L"в снимке 1/0 (только снимок)") != std::wstring::npos &&
               attributeEnglish.find(L"invalid records") == std::wstring::npos &&
               attributeEnglish.find(L"duplication failures") == std::wstring::npos &&
               attributeEnglish.find(L"identity failures") == std::wstring::npos &&
@@ -1377,6 +1400,7 @@ void UnitTests() {
               "localized attribute error details show actual nonzero categories and mixed-error warning");
         auto singleError = attributeSample;
         singleError.scope.mixedAttributeErrors = 0;
+        singleError.scope.attributeDeniedSnapshotRead = 1;
         Check(D3ReviewDescription(singleError, true).find(L"multiple error codes") == std::wstring::npos,
               "single recorded attribute error code does not imply mixed errors");
         const auto selection = D3SelectionFor(d3, 0, 7, 99);
