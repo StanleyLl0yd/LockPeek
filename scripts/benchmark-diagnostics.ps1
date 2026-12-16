@@ -227,6 +227,7 @@ try {
             individual_median_ms = $baseline
             grouped_median_ms = $batch
             ratio_individual_over_grouped = if ($batch -gt 0) { $baseline / $batch } else { $null }
+            comparison_scope = 'End-to-end workflows; single-file mapping coverage may differ from handle-only grouped/folder coverage'
             reported_shared_snapshots = $group[0].reported_shared_snapshots
         }
     })
@@ -243,7 +244,7 @@ try {
         host_kind = if ($os.ProductType -eq 1) { 'client' } else { 'server' }
         rounds = $Rounds
         file_counts = $FileCounts
-        caveat = 'Owned fully shared files; observations, not proof of release. Wall time includes startup and I/O. Shared snapshot counts exclude individual remainder.'
+        caveat = 'Owned fully shared files; observations, not proof of release. Wall time includes startup and I/O. Shared snapshot counts exclude individual remainder. Since v0.5.13, individual single-file diagnosis also requests mapped-path observations; grouped/folder diagnosis is handle-only. Ratios compare end-to-end workflows with different coverage, not isolated scanner speedup.'
         summary = $summary
         samples = @($records.ToArray())
     }
@@ -253,6 +254,7 @@ try {
         $bytes = [Text.UTF8Encoding]::new($false).GetBytes($json)
         $file.Write($bytes,0,$bytes.Length)
     } finally { $file.Dispose() }
+    Write-Host 'End-to-end workflow comparison; single-file and grouped/folder coverage can differ. Ratio is not isolated scanner speedup.'
     $summary | Format-Table -AutoSize
     Write-Host "Report: $reportFull"
 } finally {

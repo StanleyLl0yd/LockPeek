@@ -414,6 +414,7 @@ try {
         if ($benchmark.exe_sha256 -ine $appHash -or $benchmark.host_kind -ne 'server' -or
             $benchmark.rounds -ne 1 -or @($benchmark.summary).Count -ne 1 -or
             $benchmark.summary[0].file_count -ne 3 -or $benchmark.summary[0].reported_shared_snapshots -ne 2 -or
+            $benchmark.summary[0].comparison_scope -cne 'End-to-end workflows; single-file mapping coverage may differ from handle-only grouped/folder coverage' -or
             @($benchmark.samples).Count -ne 2) {
             throw 'Ordinary benchmark smoke report provenance or scope mismatch'
         }

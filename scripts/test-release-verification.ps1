@@ -39,3 +39,61 @@ foreach ($bad in @(
   if (!$rejected) { throw 'Invalid compiler provenance fixture accepted' }
 }
 Write-Host 'Compiler provenance fixtures: 9/9 PASS'
+
+# A refused client preflight must not inherit evidence from an earlier run.
+# No executable is present or started; this is not client OS acceptance.
+$fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('LockPeek-client-evidence-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $fixtureRoot
+$oldReport = Join-Path $fixtureRoot 'Windows-10-preflight.json'
+$oldEvidence = 'historical report fixture'
+try {
+  [IO.File]::WriteAllText($oldReport, $oldEvidence)
+  $clientScript = Join-Path $PSScriptRoot 'qa-client.ps1'
+  $missing = Join-Path $fixtureRoot 'not-present.exe'
+  $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  for ($attempt = 1; $attempt -le 2; ++$attempt) {
+    $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', ('"' + $clientScript + '"'), '-Exe', ('"' + $missing + '"'),
+      '-ExpectedSha256', ('0' * 64), '-ReportDirectory', ('"' + $fixtureRoot + '"'))
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $shell
+    $start.Arguments = $arguments -join ' '
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $child = [Diagnostics.Process]::new()
+    $child.StartInfo = $start
+    $started = $false
+    try {
+      $started = $child.Start()
+      if (!$started) { throw 'Client preflight fixture did not start' }
+      if (!$child.WaitForExit(30000)) { throw 'Client preflight fixture exceeded deadline' }
+      $code = $child.ExitCode
+      if ($null -eq $code -or $code -eq 0) { throw 'Refused client preflight lacks nonzero exit evidence' }
+    } finally {
+      try {
+        if ($started -and !$child.HasExited) {
+          $child.Kill()
+          if (!$child.WaitForExit(5000)) { throw 'Owned client preflight fixture did not exit' }
+        }
+      } finally { $child.Dispose() }
+    }
+    $runs = @(Get-ChildItem -LiteralPath $fixtureRoot -Directory -Force)
+    if ($runs.Count -ne $attempt -or
+        @($runs | Where-Object { @(Get-ChildItem -LiteralPath $_.FullName -Force).Count -ne 0 }).Count -ne 0 -or
+        [IO.File]::ReadAllText($oldReport) -cne $oldEvidence) {
+      throw 'Failed client invocation reused or changed prior evidence'
+    }
+  }
+  Write-Host 'Client QA refused-invocation evidence isolation: 2/2 PASS (not client acceptance)'
+} finally {
+  if ([IO.File]::Exists($oldReport)) { [IO.File]::Delete($oldReport) }
+  foreach ($directory in @(Get-ChildItem -LiteralPath $fixtureRoot -Directory -Force)) {
+    if (($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $directory.Name -notmatch '^\d{8}T\d{9}Z-[a-f0-9]{32}$') {
+      throw 'Refuse unexpected fixture directory cleanup'
+    }
+    [IO.Directory]::Delete($directory.FullName, $false)
+  }
+  [IO.Directory]::Delete($fixtureRoot, $false)
+}
+
