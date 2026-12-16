@@ -324,6 +324,13 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
                 if (review.scope.mixedAttributeErrors)
                     detail += text(L"; multiple error codes", L"; разные коды ошибок");
                 detail += L")";
+                if (review.scope.attributeDeniedSnapshotNoRead || review.scope.attributeDeniedSnapshotRead) {
+                    detail += text(L"; access-denied records without/with read-attributes right in snapshot ",
+                                   L"; отказы в доступе без/с правом чтения атрибутов в снимке ");
+                    detail += std::to_wstring(review.scope.attributeDeniedSnapshotNoRead) + L"/" +
+                        std::to_wstring(review.scope.attributeDeniedSnapshotRead);
+                    detail += text(L" (snapshot only)", L" (только снимок)");
+                }
             }
             reason(review.scope.unsupportedObjects, L"unsupported objects ", L"неподдерживаемые объекты ");
             reason(review.scope.identityFailures, L"identity failures ", L"ошибки идентификации ");
