@@ -75,7 +75,7 @@ class App {
     HIMAGELIST rowHeightImages_ = nullptr;
     enum class Tone { Neutral, Active, Caution, Error };
     Tone tone_ = Tone::Neutral;
-    enum class StatusKind { Empty, Scan, Scanning, Probe, Probing, WaitReplaced, WaitObserved, WaitStopped, WaitFailed, ElevationFailed, ReviewingClose };
+    enum class StatusKind { Empty, Scan, Scanning, Probe, Probing, WaitReplaced, WaitObserved, WaitStopped, WaitFailed, ElevationFailed, ReviewingClose, ReviewingHandles };
     StatusKind statusKind_ = StatusKind::Empty;
     WaitObservation statusObservation_ = WaitObservation::None;
     DWORD statusError_ = 0;
@@ -144,8 +144,8 @@ class App {
     std::wstring regressionD3Path_;
     DWORD regressionD3Pid_ = 0;
     uint64_t regressionD3Creation_ = 0;
-    int regressionD3Stage_ = 0; // 1 Settings, 2 No, 3 Yes and result
-    bool regressionD3Warning_ = false, regressionD3Result_ = false;
+    int regressionD3Stage_ = 0; // 1 Settings, 2 No, 3 Yes and result, 4 handle review
+    bool regressionD3Warning_ = false, regressionD3Result_ = false, regressionD4Review_ = false;
     static constexpr UINT_PTR kRegressionModalTimer = 4;
     unsigned regressionWaitSamples_ = 0;
     ScanResult RegressionScan(const std::wstring& path) {
@@ -680,6 +680,11 @@ class App {
                        DeleteProbeDescription(deleteProbe_, english_),
                        deleteProbe_.status == DeleteProbeStatus::Opened ? Tone::Neutral : Tone::Caution);
             break;
+        case StatusKind::ReviewingHandles:
+            ShowStatus(Text(L"Checking selected file handles…", L"Проверка дескрипторов выбранного файла…"),
+                       Text(L"Read-only review. No handles or processes will be closed.",
+                            L"Проверка без изменений. Дескрипторы и процессы не закрываются."), Tone::Active);
+            break;
         case StatusKind::ReviewingClose:
             if (d3Executing_)
                 ShowStatus(Text(L"Completing confirmed close…", L"Подтверждённое завершение…"),
@@ -977,6 +982,8 @@ class App {
         if (handleReview && !D4ReviewSelectionFor(result_, *index, generation_, GetCurrentProcessId(), Ordinary()))
             return;
         std::wstring detail = ProcessDetails(result_.hits[*index], english_, false);
+        if (handleReview)
+            detail += L"\r\n\r\n" + std::wstring(Text(L"Selected file: ", L"Выбранный файл: ")) + selected_;
         detail += L"\r\n\r\n" + D3ReviewDescription(review.observation, english_, handleReview);
         settingsOpen_ = true;
         ShowReadOnlyTextDialog(window_, english_, preferences_.theme,
@@ -1020,7 +1027,8 @@ class App {
         busy_ = d3Busy_ = true;
         d3Executing_ = purpose == D3ReviewPurpose::ConfirmedPreflight;
         d3PreviousStatus_ = statusKind_;
-        statusKind_ = StatusKind::ReviewingClose;
+        statusKind_ = purpose == D3ReviewPurpose::HandleDiagnostic ?
+            StatusKind::ReviewingHandles : StatusKind::ReviewingClose;
         RenderStatus();
         UpdateButtons();
         const DWORD timerError = ArmTimer(kCompletionTimer, 200);
@@ -1885,6 +1893,29 @@ class App {
                 PostMessageW(dialog, WM_COMMAND, MAKEWPARAM(control, BN_CLICKED), reinterpret_cast<LPARAM>(button));
             else PostMessageW(dialog, WM_CLOSE, 0, 0);
         };
+        if (app->regressionD3Stage_ == 4) {
+            const auto edit = GetDlgItem(dialog, 324);
+            wchar_t body[8192]{};
+            const bool readOnly = edit && (GetWindowLongPtrW(edit, GWL_STYLE) & ES_READONLY) &&
+                GetWindowTextW(edit, body, static_cast<int>(std::size(body)));
+            const std::wstring_view description(body);
+            const bool bound = readOnly && app->RegressionD3TargetCurrent() &&
+                !app->d3Executing_ && !app->d3Confirming_ && !app->D3ForceRequested() &&
+                RegressionTextIs(dialog, app->Text(L"LockPeek - Read-only handle review",
+                    L"LockPeek - Проверка дескрипторов")) &&
+                description.find(app->regressionD3Path_) != std::wstring_view::npos &&
+                description.find(L"PID " + std::to_wstring(app->regressionD3Pid_)) != std::wstring_view::npos &&
+                description.find(app->Text(L"No handle or process was closed.",
+                    L"Ни один дескриптор или процесс не закрыт.")) != std::wstring_view::npos &&
+                description.find(app->Text(L"Handle closure is not available in this build.",
+                    L"Закрытие дескрипторов в этой сборке недоступно.")) != std::wstring_view::npos;
+            app->regressionD4Review_ = bound;
+            check(bound, "D4 native read-only dialog identifies exact owned process and file without action authority");
+            if (GetDlgItem(dialog, IDNO)) click(IDNO);
+            else click(IDOK);
+            if (!bound) KillTimer(window, id);
+            return;
+        }
         if (app->regressionD3Stage_ == 1) {
             const auto force = GetDlgItem(dialog, 325);
             const bool off = force && IsWindowEnabled(force) && IsDlgButtonChecked(dialog, 325) == BST_UNCHECKED;
@@ -2098,6 +2129,22 @@ class App {
             WaitForSingleObject(regressionD3Owned_, 0) == WAIT_TIMEOUT,
             "D4 actual ordinary owned scan admits exact read-only selection despite global coverage gaps");
         check(!D3ForceRequested(), "D3 native action refuses without opt-in");
+        if (!d4Review) return;
+        regressionD3Stage_ = 4;
+        regressionD4Review_ = false;
+        regressionModalDeadline_ = GetTickCount64() + 45000;
+        if (!SetTimer(window_, kRegressionModalTimer, 50, RegressionD3ModalTimer)) {
+            check(false, "D4 read-only modal timer"); return;
+        }
+        StartD3Review(0, D3ReviewPurpose::HandleDiagnostic);
+        check(busy_ && statusKind_ == StatusKind::ReviewingHandles && !d3Executing_,
+            "D4 native review uses distinct read-only status");
+        const bool reviewed = PumpRegressionCompletion(45000);
+        KillTimer(window_, kRegressionModalTimer);
+        const bool stillOwned = reviewed && regressionD4Review_ && RegressionD3TargetCurrent() &&
+            !settingsOpen_ && !D3ForceRequested();
+        check(stillOwned, "D4 native read-only completion leaves the exact owned holder and selection unchanged");
+        if (!stillOwned) return;
         regressionD3Stage_ = 1;
         regressionModalDeadline_ = GetTickCount64() + 10000;
         if (!SetTimer(window_, kRegressionModalTimer, 50, RegressionD3ModalTimer)) {
