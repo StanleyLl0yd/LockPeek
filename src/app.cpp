@@ -1895,10 +1895,10 @@ class App {
         };
         if (app->regressionD3Stage_ == 4) {
             const auto edit = GetDlgItem(dialog, 324);
-            wchar_t body[8192]{};
+            std::wstring body(8192, L'\0');
             const bool readOnly = edit && (GetWindowLongPtrW(edit, GWL_STYLE) & ES_READONLY) &&
-                GetWindowTextW(edit, body, static_cast<int>(std::size(body)));
-            const std::wstring_view description(body);
+                GetWindowTextW(edit, body.data(), static_cast<int>(body.size()));
+            const std::wstring_view description(body.c_str());
             const bool bound = readOnly && app->RegressionD3TargetCurrent() &&
                 !app->d3Executing_ && !app->d3Confirming_ && !app->D3ForceRequested() &&
                 RegressionTextIs(dialog, app->Text(L"LockPeek - Read-only handle review",
