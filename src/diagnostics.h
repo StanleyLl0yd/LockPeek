@@ -346,11 +346,13 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
     if (handleReview) {
         detail += text(L"\r\n\r\nRead-only handle review. No handle or process was closed. "
                        L"A matching File ID is not proof of exact handle identity or permission to close it. "
-                       L"Handle closure is not available in this build. Save your work and try normal closure first.",
+                       L"Handle closure is not available in this build.",
                        L"\r\n\r\nПроверка дескрипторов без изменений. Ни один дескриптор или процесс не закрыт. "
                        L"Совпадение File ID не доказывает идентичность конкретного дескриптора и не разрешает его закрытие. "
-                       L"Закрытие дескрипторов в этой сборке недоступно. Сохраните данные и попробуйте штатное закрытие.");
-        return detail;
+                       L"Закрытие дескрипторов в этой сборке недоступно.");
+        if (review.scope.attributeDeniedSnapshotNoRead)
+            detail += text(L" Elevation does not itself change the access granted to an existing handle.",
+                           L" Повышение полномочий само по себе не изменяет права уже открытого дескриптора.");
     }
     if (review.status == D3ReviewStatus::Excluded || review.status == D3ReviewStatus::ContextUnsupported ||
         review.status == D3ReviewStatus::RoleUnavailable || review.status == D3ReviewStatus::ActionDenied)
@@ -362,6 +364,7 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
                        L"Если не уверены, оставьте его запущенным.");
     else
         detail += text(L"\r\n\r\nScan the file again before considering any action.", L"\r\n\r\nПовторите проверку файла перед любыми действиями.");
+    if (handleReview) return detail;
     detail += text(L"\r\nForced termination can lose data, corrupt files or destabilize an application. "
                    L"Application-role eligibility, complete coverage and continuing file ownership are not established. "
                    L"No process was closed by this request. This observation is not permission to terminate a process.",
