@@ -4856,6 +4856,8 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("GUI LAYOUT SMOKE FAILURES: %d\n", failures);
         return failures ? 9 : 0;
     }
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--d4-retained-file-worker")
+        return lockpeek::RunD4RetainedFileWorker(argv[2]);
     if (argc == 4 && std::wstring_view(argv[1]) == L"--d3-final-file-worker")
         return lockpeek::RunD3FinalFileWorker(argv[2], argv[3]);
     if (argc == 6 && std::wstring_view(argv[1]) == L"--d3-preflight-worker" && argv[5][0])

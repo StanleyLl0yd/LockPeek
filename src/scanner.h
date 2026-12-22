@@ -301,6 +301,10 @@ int RunD3ReviewWorker(const std::wstring& filename, std::wstring_view identity, 
                       const std::wstring& expectedImage = {});
 // Internal read-only attribute worker; never takes process-operation rights.
 int RunD3FinalFileWorker(const std::wstring& filename, std::wstring_view identity);
+// Read-only worker inspecting only an inherited local reference.
+int RunD4RetainedFileWorker(std::wstring_view identity);
+D3ReviewResult RunIsolatedD4RetainedFileReview(HANDLE retained, const TargetIdentity& expected,
+    const volatile LONG* cancellation);
 D3ReviewResult RunIsolatedD3Preflight(const std::wstring& filename, const D3Selection& selection,
                                      const std::wstring& expectedImage, const volatile LONG* cancellation);
 D3ReviewResult RunConfirmedD3Close(const std::wstring& filename, const D3Selection& selection,
