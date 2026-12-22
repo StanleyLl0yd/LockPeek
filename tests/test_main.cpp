@@ -751,9 +751,12 @@ void D3OwnedExecutionFixture(bool requireOrdinary, bool replacementCase) {
     } else {
         Check(scoped.status == D3ReviewStatus::HolderObserved && !scoped.error &&
               ValidScopedHolderObservation(scoped.scope, true) && scoped.scope.matches >= 1 &&
+              scoped.scope.sameObjectMatches >= 1 &&
               WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
               "actual ordinary selected-process read-only review counts owned matching records");
     }
+    std::printf("SCOPED OBJECT RECHECK verified=%u unconfirmed=%u\n",
+        scoped.scope.sameObjectMatches, scoped.scope.objectRecheckFailed);
     std::printf("SCOPED REVIEW candidates=%u matches=%u uncertain=%u flags=%u invalid=%u duplicate=%u type=%u attributes=%u unsupported=%u identity=%u attributeError=%u mixedAttributeErrors=%u deniedSnapshotNoRead=%u deniedSnapshotRead=%u\n",
         scoped.scope.candidates, scoped.scope.matches, scoped.scope.uncertain, scoped.scope.flags,
         scoped.scope.invalidRecords, scoped.scope.duplicateFailures, scoped.scope.unknownTypes,
@@ -1341,24 +1344,24 @@ void UnitTests() {
         d3.targetFileId[0] = 2;
         d3.partial = true;
         d3.hits.push_back({42, 123, Match::FileId, L"C:\\test\\application.exe", {}});
-        Check(ValidScopedHolderObservation({3, 1, 1, 1, 1}, true) &&
+        Check(ValidScopedHolderObservation({3, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0}, true) &&
               ValidScopedHolderObservation({0, 0, 0, 1}, false) &&
-              ValidScopedHolderObservation({kScopedReviewCandidateLimit, 1, 1, 3, 0, 1}, true) &&
-              ValidScopedHolderObservation({8, 1, 6, 1, 1, 1, 1, 1, 1, 1, ERROR_ACCESS_DENIED, 0, 1, 0}, true) &&
-              ValidScopedHolderObservation({3, 1, 2, 1, 0, 0, 0, 2, 0, 0, ERROR_ACCESS_DENIED, 1, 1, 0}, true) &&
-              !ValidScopedHolderObservation({3, 1, 1, 1, 0, 0, 0, 1}, true) &&
-              !ValidScopedHolderObservation({3, 1, 0, 1, 0, 0, 0, 0, 0, 0, ERROR_ACCESS_DENIED}, true) &&
-              !ValidScopedHolderObservation({3, 1, 1, 1, 0, 0, 0, 1, 0, 0, ERROR_ACCESS_DENIED, 1}, true) &&
-              !ValidScopedHolderObservation({3, 1, 1, 1}, true) &&
-              !ValidScopedHolderObservation({3, 1, 1, 1, 1, 1}, true) &&
-              !ValidScopedHolderObservation({3, 1, 1, 1, 0xffffffffu, 2}, true) &&
-              !ValidScopedHolderObservation({3, 2, 2, 1, 0, 2}, true) &&
-              !ValidScopedHolderObservation({3, 1, 0, 3}, true) &&
-              !ValidScopedHolderObservation({3, 1, 0, 5}, true) &&
+              ValidScopedHolderObservation({kScopedReviewCandidateLimit, 1, 1, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, true) &&
+              ValidScopedHolderObservation({8, 1, 6, 1, 1, 1, 1, 1, 1, 1, ERROR_ACCESS_DENIED, 0, 1, 0, 1, 0}, true) &&
+              ValidScopedHolderObservation({3, 1, 2, 1, 0, 0, 0, 2, 0, 0, ERROR_ACCESS_DENIED, 1, 1, 0, 0, 1}, true) &&
+              !ValidScopedHolderObservation({3, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0}, true) &&
+              !ValidScopedHolderObservation({3, 1, 0, 1, 0, 0, 0, 0, 0, 0, ERROR_ACCESS_DENIED, 0, 0, 0, 1, 0}, true) &&
+              !ValidScopedHolderObservation({3, 1, 1, 1, 0, 0, 0, 1, 0, 0, ERROR_ACCESS_DENIED, 1, 0, 0, 1, 0}, true) &&
+              !ValidScopedHolderObservation({3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0}, true) &&
+              !ValidScopedHolderObservation({3, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0}, true) &&
+              !ValidScopedHolderObservation({3, 1, 1, 1, 0xffffffffu, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0}, true) &&
+              !ValidScopedHolderObservation({3, 2, 2, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0}, true) &&
+              !ValidScopedHolderObservation({3, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0}, true) &&
+              !ValidScopedHolderObservation({3, 1, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0}, true) &&
               !ValidScopedHolderObservation({3, 0, 0, 1}, true) &&
-              !ValidScopedHolderObservation({3, 1, 0, 1}, false),
+              !ValidScopedHolderObservation({3, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0}, false),
               "scoped observation validates counts, matching status, flags and bounds");
-        const D3ReviewResult sampled{D3ReviewStatus::HolderObserved, ERROR_SUCCESS, 1, {3, 1, 1, 1, 0, 1}};
+        const D3ReviewResult sampled{D3ReviewStatus::HolderObserved, ERROR_SUCCESS, 1, {3, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0}};
         Check(D3ReviewDescription(sampled, true).find(L"matching File ID: 1; uncertain: 1") != std::wstring::npos &&
               D3ReviewDescription(sampled, false).find(L"совпадения File ID: 1; непроверенные: 1") != std::wstring::npos &&
               D3ReviewDescription(sampled, true).find(L"duplication failures 1") != std::wstring::npos &&
@@ -1369,6 +1372,7 @@ void UnitTests() {
         accessSample.flags = 1;
         accessSample.candidates = 4;
         accessSample.matches = 1;
+        accessSample.sameObjectMatches = 1;
         RecordScopedAttributeFailure(accessSample, ERROR_ACCESS_DENIED, FILE_WRITE_DATA);
         RecordScopedAttributeFailure(accessSample, ERROR_ACCESS_DENIED, FILE_READ_ATTRIBUTES);
         RecordScopedAttributeFailure(accessSample, ERROR_INVALID_HANDLE, 0);
@@ -1377,6 +1381,12 @@ void UnitTests() {
               accessSample.attributeDeniedSnapshotNoRead == 1 &&
               accessSample.attributeDeniedSnapshotRead == 1,
               "attribute denial distinguishes snapshot access without removing uncertainty");
+        auto invalidObject = accessSample;
+        invalidObject.sameObjectMatches = 0;
+        Check(!ValidScopedHolderObservation(invalidObject, true), "object recheck counts must cover every match");
+        invalidObject.sameObjectMatches = 0xffffffffu;
+        invalidObject.objectRecheckFailed = 2;
+        Check(!ValidScopedHolderObservation(invalidObject, true), "object recheck count overflow refuses");
         auto invalidAccess = accessSample;
         invalidAccess.attributeDeniedSnapshotNoRead = 0xffffffffu;
         Check(!ValidScopedHolderObservation(invalidAccess, true),
@@ -1386,7 +1396,7 @@ void UnitTests() {
         Check(!ValidScopedHolderObservation(invalidAccess, true),
               "mixed errors cannot all be access denials");
         const D3ReviewResult attributeSample{D3ReviewStatus::HolderObserved, ERROR_SUCCESS, 1,
-            {8, 1, 2, 1, 0, 0, 0, 2, 0, 0, ERROR_ACCESS_DENIED, 1, 1, 0}};
+            {8, 1, 2, 1, 0, 0, 0, 2, 0, 0, ERROR_ACCESS_DENIED, 1, 1, 0, 1, 0}};
         const auto attributeEnglish = D3ReviewDescription(attributeSample, true);
         const auto attributeRussian = D3ReviewDescription(attributeSample, false);
         Check(attributeEnglish.find(L"attribute failures 2 (first Win32 error: 5; multiple error codes)") != std::wstring::npos &&
@@ -1403,6 +1413,8 @@ void UnitTests() {
         Check(handleEnglish.find(L"Handle closure is not available in this build") != std::wstring::npos &&
               handleEnglish.find(L"No handle or process was closed") != std::wstring::npos &&
               handleRussian.find(L"Закрытие дескрипторов в этой сборке недоступно") != std::wstring::npos &&
+              handleEnglish.find(L"Same kernel object on repeat slot observation: 1; not confirmed on repeat: 0") != std::wstring::npos &&
+              handleRussian.find(L"Тот же объект ядра при повторной проверке дескриптора: 1; повторно не подтверждено: 0") != std::wstring::npos &&
               handleEnglish.find(L"Forced termination can lose data") == std::wstring::npos &&
               handleEnglish.find(L"Elevation does not itself change the access granted to an existing handle.") != std::wstring::npos &&
               handleRussian.find(L"Повышение полномочий само по себе не изменяет права уже открытого дескриптора.") != std::wstring::npos,

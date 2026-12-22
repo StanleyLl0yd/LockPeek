@@ -259,6 +259,7 @@ struct ScopedHolderObservation {
     uint32_t attributeFailures = 0, unsupportedObjects = 0, identityFailures = 0;
     uint32_t firstAttributeError = 0, mixedAttributeErrors = 0;
     uint32_t attributeDeniedSnapshotNoRead = 0, attributeDeniedSnapshotRead = 0;
+    uint32_t sameObjectMatches = 0, objectRecheckFailed = 0;
     bool available() const noexcept { return (flags & 1u) != 0; }
     bool limited() const noexcept { return (flags & 2u) != 0; }
     bool operator==(const ScopedHolderObservation&) const = default;
@@ -280,6 +281,7 @@ constexpr bool ValidScopedHolderObservation(const ScopedHolderObservation& s, bo
     return (s.flags == 1u || s.flags == 3u) && s.candidates <= kScopedReviewCandidateLimit &&
         s.matches <= s.candidates && s.uncertain <= s.candidates - s.matches &&
         (s.matches != 0) == matched && (s.flags != 3u || s.candidates == kScopedReviewCandidateLimit) &&
+        uint64_t{s.sameObjectMatches} + s.objectRecheckFailed == s.matches &&
         uint64_t{s.invalidRecords} + s.duplicateFailures + s.unknownTypes +
             s.attributeFailures + s.unsupportedObjects + s.identityFailures == s.uncertain &&
         (s.attributeFailures ? s.firstAttributeError != 0 : s.firstAttributeError == 0) &&

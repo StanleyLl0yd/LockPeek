@@ -1167,6 +1167,18 @@ int M4DOwnedClosureTests() {
         PROCESS_DUP_HANDLE, FALSE, pi.dwProcessId));
     if (!process.good() || !compare(retained.value, process.value) ||
         CurrentContext(token.value) != Context::Ordinary) return 1;
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(retained.value, &creation, &exit, &kernel, &user)) return 1;
+    ULARGE_INTEGER created{};
+    created.LowPart = creation.dwLowDateTime;
+    created.HighPart = creation.dwHighDateTime;
+    const lockpeek::D3Selection selected{{pi.dwProcessId, created.QuadPart}, expected, 1};
+    const auto discovered = lockpeek::RunIsolatedD3Review(targetPath.path, selected, nullptr);
+    check(discovered.status == lockpeek::D3ReviewStatus::HolderObserved && !discovered.error &&
+        lockpeek::ValidScopedHolderObservation(discovered.scope, true) &&
+        discovered.scope.matches == 2 && discovered.scope.sameObjectMatches == 2 &&
+        !discovered.scope.objectRecheckFailed && WaitForSingleObject(retained.value, 0) == WAIT_TIMEOUT,
+        "production scoped review discovers both independent same-file slots without supplied handle values");
     // A read-only second observation must distinguish the exact kernel
     // object from another independently opened object of the same file.
     raw = nullptr;
@@ -1237,6 +1249,12 @@ int M4DOwnedClosureTests() {
     check(sameFileAfter.good() && compare(sameFileAfter.value, independentFile.value) &&
         FixtureIdentity(sameFileAfter.value, sameFileAfterId) && sameFileAfterId == expected,
         "alternate owned child object of same file remains intact");
+    const auto remaining = lockpeek::RunIsolatedD3Review(targetPath.path, selected, nullptr);
+    check(remaining.status == lockpeek::D3ReviewStatus::HolderObserved && !remaining.error &&
+        lockpeek::ValidScopedHolderObservation(remaining.scope, true) &&
+        remaining.scope.matches == 1 && remaining.scope.sameObjectMatches == 1 &&
+        !remaining.scope.objectRecheckFailed && WaitForSingleObject(retained.value, 0) == WAIT_TIMEOUT,
+        "production scoped review observes only the surviving same-file object after owned closure");
     model.tokenMode = TokenMode::Ordinary;
     model.exactHandleIdentity = after == SlotObservation::InvalidSlot ? Evidence::Rejected : Evidence::Unknown;
     check(Assess(Action::FileHandle, model) == Decision::Refused,
