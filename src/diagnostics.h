@@ -340,6 +340,15 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
             reason(review.scope.unsupportedObjects, L"unsupported objects ", L"неподдерживаемые объекты ");
             reason(review.scope.identityFailures, L"identity failures ", L"ошибки идентификации ");
         }
+        if (handleReview) {
+            detail += text(L". Same kernel object on repeat slot observation: ",
+                           L". Тот же объект ядра при повторной проверке дескриптора: ");
+            detail += std::to_wstring(review.scope.sameObjectMatches);
+            detail += text(L"; not confirmed on repeat: ", L"; повторно не подтверждено: ");
+            detail += std::to_wstring(review.scope.objectRecheckFailed);
+            detail += text(L". References are released after review; slot identity can change",
+                           L". После проверки ссылки освобождаются; идентичность дескриптора может измениться");
+        }
         detail += text(L". The snapshot can change; these are observations, not proof of complete coverage or safe handle closure.",
                        L". Снимок может измениться; наблюдения не доказывают полноту проверки или безопасность закрытия.");
     }

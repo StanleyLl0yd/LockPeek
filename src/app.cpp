@@ -450,6 +450,8 @@ class App {
                                        Text(L"Wait for handles", L"Ждать закрытия"));
         std::wstring metrics;
         if (d3Executing_) metrics = Text(L"Completing confirmed close…", L"Подтверждённое завершение…");
+        else if (d3Busy_ && statusKind_ == StatusKind::ReviewingHandles)
+            metrics = Text(L"Checking file handles…", L"Проверка дескрипторов файла…");
         else if (d3Busy_) metrics = Text(L"Checking close prerequisites…", L"Проверка условий завершения…");
         else if (probeBusy_) metrics = Text(L"DELETE-access check…", L"Проверка DELETE-доступа…");
         else if (busy_) metrics = (DiagnosticHoldersOmitted(result_) || result_.hits.empty()) ?
@@ -1907,6 +1909,8 @@ class App {
                 description.find(L"PID " + std::to_wstring(app->regressionD3Pid_)) != std::wstring_view::npos &&
                 description.find(app->Text(L"A matching file handle was observed in the selected process during this read-only review.",
                     L"При проверке без изменений в выбранном процессе наблюдался совпадающий файловый дескриптор.")) != std::wstring_view::npos &&
+                description.find(app->Text(L"Same kernel object on repeat slot observation: ",
+                    L"Тот же объект ядра при повторной проверке дескриптора: ")) != std::wstring_view::npos &&
                 description.find(app->Text(L"No handle or process was closed.",
                     L"Ни один дескриптор или процесс не закрыт.")) != std::wstring_view::npos &&
                 description.find(app->Text(L"Handle closure is not available in this build.",
@@ -2138,7 +2142,8 @@ class App {
             check(false, "D4 read-only modal timer"); return;
         }
         StartD3Review(0, D3ReviewPurpose::HandleDiagnostic);
-        check(busy_ && statusKind_ == StatusKind::ReviewingHandles && !d3Executing_,
+        check(busy_ && statusKind_ == StatusKind::ReviewingHandles && !d3Executing_ &&
+            RegressionTextIs(metrics_, Text(L"Checking file handles…", L"Проверка дескрипторов файла…")),
             "D4 native review uses distinct read-only status");
         const bool reviewed = PumpRegressionCompletion(45000);
         KillTimer(window_, kRegressionModalTimer);

@@ -1060,7 +1060,7 @@ int RunDeleteProbeWorker(const std::wstring& filename, const std::wstring& ident
 }
 
 namespace {
-constexpr uint32_t kD3ReviewMagic = 0x3652444C; // LDR6
+constexpr uint32_t kD3ReviewMagic = 0x3752444C; // LDR7
 constexpr DWORD kD3ReviewDeadlineMs = 8000;
 struct WireD3Review {
     uint32_t magic = kD3ReviewMagic, size = 0, status = 0, error = ERROR_GEN_FAILURE;
@@ -1070,7 +1070,7 @@ struct WireD3Review {
     ULONGLONG observedAt = 0;
     ScopedHolderObservation scope{};
 };
-static_assert(sizeof(WireD3Review) == 120);
+static_assert(sizeof(WireD3Review) == 128);
 WireD3Review D3Reply(D3ReviewStatus status, DWORD error, const D3Selection* verified = nullptr) noexcept {
     WireD3Review out{};
     out.size = sizeof(out);
@@ -1395,7 +1395,7 @@ WireDeleteProbe ObserveD3FinalFile(const std::wstring& filename, const TargetIde
         return PreflightError(ERROR_ACCESS_DENIED);
     return verified;
 }
-bool D3SameProcessObject(HANDLE first, HANDLE second) noexcept {
+bool D3SameObject(HANDLE first, HANDLE second) noexcept {
     const auto system = GetModuleHandleW(L"KernelBase.dll");
     const auto compare = system ?
         std::bit_cast<decltype(&CompareObjectHandles)>(GetProcAddress(system, "CompareObjectHandles")) : nullptr;
@@ -1410,7 +1410,7 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
     if (!duplicateAccess.valid()) return {D3ReviewStatus::Unavailable, GetLastError()};
     const auto identity = D3ProcessIdentity(duplicateAccess.get(), selection.process);
     if (identity.status != D3ReviewStatus::IdentityOnly) return identity;
-    if (!D3SameProcessObject(process, duplicateAccess.get()))
+    if (!D3SameObject(process, duplicateAccess.get()))
         return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
 
     Snapshot snapshot;
@@ -1483,6 +1483,17 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
         // Positive observations are point-in-time, not retained objects or authority.
         if (!scope) return {D3ReviewStatus::HolderObserved, ERROR_SUCCESS};
         ++scope->matches;
+        // Retain the first reference while observing the same slot again.
+        HANDLE repeatedRaw = nullptr;
+        if (DuplicateHandle(duplicateAccess.get(), reinterpret_cast<HANDLE>(item.handle),
+                            GetCurrentProcess(), &repeatedRaw, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            const Handle repeated(repeatedRaw);
+            if (repeated.valid() && D3SameObject(copy.get(), repeated.get())) {
+                ++scope->sameObjectMatches;
+                continue;
+            }
+        }
+        ++scope->objectRecheckFailed;
     }
     // Skipped/unknown candidates and changing handles forbid an absence claim.
     return {scope && scope->matches ? D3ReviewStatus::HolderObserved : D3ReviewStatus::HolderNotObserved,
@@ -1584,7 +1595,7 @@ WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& 
     const Handle action(OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
         FALSE, selection.process.pid));
     if (!action.valid()) return fail(D3ReviewStatus::ActionDenied, GetLastError());
-    if (!D3SameProcessObject(process.get(), action.get()))
+    if (!D3SameObject(process.get(), action.get()))
         return fail(D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA);
     const auto finalIdentity = D3ProcessIdentity(action.get(), selection.process);
     if (finalIdentity.status != D3ReviewStatus::IdentityOnly) return fail(finalIdentity.status, finalIdentity.error);
@@ -2557,7 +2568,7 @@ D3ReviewResult D3ExecuteConfirmed(const std::wstring& filename, const D3Selectio
     if (!D3CurrentActionContext(query.get(), selection, initial))
         return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
     if (D3Image(query.get()) != image ||
-        (ownedFixture && !D3SameProcessObject(ownedFixture, query.get())))
+        (ownedFixture && !D3SameObject(ownedFixture, query.get())))
         return {D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA};
     const auto ready = RunD3ReviewTransport(filename, selection, image, cancel);
     if (ready.status != D3ReviewStatus::ForceReady) return ready;
@@ -2574,8 +2585,8 @@ D3ReviewResult D3ExecuteConfirmed(const std::wstring& filename, const D3Selectio
     const Handle action(OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
                                     FALSE, selection.process.pid));
     if (!action.valid()) return {D3ReviewStatus::ActionDenied, GetLastError()};
-    if (!D3SameProcessObject(query.get(), action.get()) ||
-        (ownedFixture && !D3SameProcessObject(ownedFixture, action.get())))
+    if (!D3SameObject(query.get(), action.get()) ||
+        (ownedFixture && !D3SameObject(ownedFixture, action.get())))
         return {D3ReviewStatus::ProcessChanged, ERROR_INVALID_DATA};
     identity = D3ProcessIdentity(action.get(), selection.process);
     if (identity.status != D3ReviewStatus::IdentityOnly) return identity;
@@ -3184,6 +3195,7 @@ int PrivateIpcMutationTests() {
     review.scope.flags = 1;
     review.scope.candidates = 3;
     review.scope.matches = 1;
+    review.scope.sameObjectMatches = 1;
     RecordScopedAttributeFailure(review.scope, ERROR_ACCESS_DENIED, 0);
     RecordScopedAttributeFailure(review.scope, ERROR_ACCESS_DENIED, FILE_READ_ATTRIBUTES);
     bool ok = ValidD3Review(review, expected, false) &&
