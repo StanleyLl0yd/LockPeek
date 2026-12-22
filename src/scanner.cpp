@@ -1354,6 +1354,7 @@ D3ReviewResult D3MachineRole(HANDLE process, const D3Selection& selection, const
 // A distinct reply magic prevents treating a DELETE-access probe as final
 // action-path evidence. This worker performs attribute reads only.
 constexpr uint32_t kD3FinalFileMagic = 0x3146444C; // LDF1
+constexpr uint32_t kD4RetainedFileMagic = 0x314F444C; // LDO1
 WireDeleteProbe ObserveD3FinalFile(const std::wstring& filename, const TargetIdentity& expected) {
     if (!D3NoThreadToken()) return PreflightError(ERROR_ACCESS_DENIED);
     HANDLE raw = nullptr;
@@ -1624,6 +1625,37 @@ int RunD3FinalFileWorker(const std::wstring& filename, std::wstring_view identit
         const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
         if (!output || output == INVALID_HANDLE_VALUE) return 3;
         return WriteAll(output, &out, sizeof(out)) ? 0 : 4;
+    } catch (...) { return 5; }
+}
+int RunD4RetainedFileWorker(std::wstring_view identity) {
+    try {
+        TargetIdentity expected{};
+        if (!ParseIdentity(identity, expected)) return 2;
+        auto reply = PreflightError(ERROR_ACCESS_DENIED);
+        HANDLE raw = nullptr;
+        if (D3NoThreadToken() && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) {
+            const Handle caller(raw);
+            D3TokenFacts facts{};
+            DWORD session = 0;
+            if (ObserveD3Token(caller.get(), facts) && D3InteractiveToken(caller.get(), facts) &&
+                ProcessIdToSessionId(GetCurrentProcessId(), &session) && session == facts.session) {
+                const auto input = GetStdHandle(STD_INPUT_HANDLE);
+                if (input && input != INVALID_HANDLE_VALUE)
+                    reply = CheckProbeHandle(input, expected);
+                raw = nullptr;
+                if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) {
+                    reply = PreflightError(ERROR_ACCESS_DENIED);
+                } else {
+                    const Handle currentCaller(raw);
+                    if (!D3NoThreadToken() || !D3TokenUnchanged(currentCaller.get(), facts))
+                        reply = PreflightError(ERROR_ACCESS_DENIED);
+                }
+            }
+        }
+        reply.magic = kD4RetainedFileMagic;
+        const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!output || output == INVALID_HANDLE_VALUE) return 3;
+        return WriteAll(output, &reply, sizeof(reply)) ? 0 : 4;
     } catch (...) { return 5; }
 }
 int RunD3ReviewWorker(const std::wstring& filename, std::wstring_view identity, std::wstring_view process,
@@ -2129,7 +2161,7 @@ bool DrainScanProgress(HANDLE pipe, Progress& reader) noexcept {
 }
 template<class Wire, class Progress = ScanProgressReader>
 ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG* cancel, Wire& wire,
-                              DWORD deadlineMs, Progress* progress = nullptr) {
+                              DWORD deadlineMs, Progress* progress = nullptr, HANDLE inputReference = nullptr) {
     ScanResult result{};
     if (cancel && InterlockedCompareExchange(const_cast<volatile LONG*>(cancel), 0, 0)) {
         result.canceled = true;
@@ -2146,16 +2178,30 @@ ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG
         result.win32Error = GetLastError(); return result;
     }
     // Standard input/error must also be valid inherited handles when
-    // STARTF_USESTDHANDLES is set. Route both to the system NUL device;
-    // only stdout carries the bounded binary reply.
-    Handle nullInput(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                 &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    // STARTF_USESTDHANDLES is set. Use NUL unless a retained reference was
+    // explicitly provided for stdin. Only stdout carries the bounded reply.
+    Handle nullInput;
+    if (inputReference) {
+        HANDLE raw = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), inputReference, GetCurrentProcess(), &raw,
+                             0, TRUE, DUPLICATE_SAME_ACCESS)) {
+            result.win32Error = GetLastError(); return result;
+        }
+        nullInput.reset(raw);
+        if (!nullInput.valid() || !D3SameObject(inputReference, nullInput.get())) {
+            result.win32Error = ERROR_INVALID_DATA; return result;
+        }
+    } else {
+        nullInput.reset(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                     &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    }
     Handle nullError(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                  &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (!nullInput.valid() || !nullError.valid()) {
         result.win32Error = GetLastError(); return result;
     }
-    // Only these three standard stream handles can reach the worker.
+    // Only these three standard handles can reach the worker. D4 may use stdin
+    // for an existing object reference, never for a target process handle.
     SIZE_T attrsSize = 0;
     if (InitializeProcThreadAttributeList(nullptr, 1, 0, &attrsSize) ||
         GetLastError() != ERROR_INSUFFICIENT_BUFFER || !attrsSize) {
@@ -2188,6 +2234,7 @@ ScanResult RunWorkerTransport(const std::wstring& arguments, const volatile LONG
     }
     Handle process(pi.hProcess), thread(pi.hThread);
     write.reset(); // End-of-file when child closes its one output handle.
+    if (inputReference) nullInput.reset();
     Handle job(CreateJobObjectW(nullptr, nullptr));
     if (job.valid()) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
@@ -2631,6 +2678,44 @@ D3ReviewResult D3ExecuteConfirmed(const std::wstring& filename, const D3Selectio
 }
 } // namespace
 
+D3ReviewResult RunIsolatedD4RetainedFileReview(HANDLE retained, const TargetIdentity& expected,
+                                             const volatile LONG* cancel) {
+    if (!retained || retained == INVALID_HANDLE_VALUE || !UsableIdentity(expected))
+        return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+    if (!D3NoThreadToken()) return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+    HANDLE raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw))
+        return {D3ReviewStatus::ContextUnsupported, GetLastError()};
+    const Handle caller(raw);
+    D3TokenFacts facts{};
+    DWORD session = 0;
+    if (!ObserveD3Token(caller.get(), facts) || !D3InteractiveToken(caller.get(), facts) ||
+        !ProcessIdToSessionId(GetCurrentProcessId(), &session) || session != facts.session)
+        return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+    WireDeleteProbe wire{};
+    const auto transport = RunWorkerTransport(L" --d4-retained-file-worker " + EncodeIdentity(expected),
+        cancel, wire, kD3ReviewDeadlineMs, static_cast<ScanProgressReader*>(nullptr), retained);
+    if (transport.canceled) return {D3ReviewStatus::Canceled, ERROR_CANCELLED};
+    if (transport.timeout) return {D3ReviewStatus::TimedOut, ERROR_TIMEOUT};
+    if (transport.win32Error) return {D3ReviewStatus::Unavailable, transport.win32Error};
+    raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw))
+        return {D3ReviewStatus::ContextUnsupported, GetLastError()};
+    const Handle currentCaller(raw);
+    if (!D3NoThreadToken() || !D3TokenUnchanged(currentCaller.get(), facts))
+        return {D3ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+    if (wire.magic != kD4RetainedFileMagic) return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+    wire.magic = kDeleteProbeMagic;
+    if (!ValidDeleteProbeWire(wire, expected)) return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+    switch (static_cast<DeleteProbeStatus>(wire.status)) {
+    case DeleteProbeStatus::Opened: return {D3ReviewStatus::IdentityOnly, ERROR_SUCCESS};
+    case DeleteProbeStatus::Changed: return {D3ReviewStatus::FileChanged, wire.error};
+    case DeleteProbeStatus::Missing:
+    case DeleteProbeStatus::Unsupported:
+    case DeleteProbeStatus::PreflightFailed: return {D3ReviewStatus::Unavailable, wire.error};
+    default: return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+    }
+}
 D3ReviewResult RunIsolatedD3Review(const std::wstring& filename, const D3Selection& selection,
                                   const volatile LONG* cancel) {
     return RunD3ReviewTransport(filename, selection, {}, cancel);

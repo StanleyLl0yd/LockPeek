@@ -1189,6 +1189,21 @@ int M4DOwnedClosureTests() {
     check(fresh.good() && FixtureIdentity(fresh.value, observed) && observed == expected &&
         compare(pin.value, fresh.value) && !compare(independentFile.value, fresh.value),
         "fresh known owned slot matches retained object, not just File ID");
+    const auto retainedReview = lockpeek::RunIsolatedD4RetainedFileReview(fresh.value, expected, nullptr);
+    check(retainedReview.status == lockpeek::D3ReviewStatus::IdentityOnly && !retainedReview.error &&
+        compare(pin.value, fresh.value) && WaitForSingleObject(retained.value, 0) == WAIT_TIMEOUT,
+        "isolated retained-file worker verifies exact local copy without reopening its path");
+    const auto rejectedReview = lockpeek::RunIsolatedD4RetainedFileReview(fresh.value, unrelated, nullptr);
+    check(rejectedReview.status == lockpeek::D3ReviewStatus::FileChanged && rejectedReview.error &&
+        compare(pin.value, fresh.value), "retained-file worker refuses wrong expected File ID");
+    const auto unsupportedReview = lockpeek::RunIsolatedD4RetainedFileReview(ready.value, expected, nullptr);
+    check(unsupportedReview.status == lockpeek::D3ReviewStatus::Unavailable && unsupportedReview.error &&
+        WaitForSingleObject(retained.value, 0) == WAIT_TIMEOUT,
+        "retained-file worker refuses an owned non-file object");
+    volatile LONG canceled = 1;
+    check(lockpeek::RunIsolatedD4RetainedFileReview(fresh.value, expected, &canceled).status ==
+        lockpeek::D3ReviewStatus::Canceled && compare(pin.value, fresh.value),
+        "retained-file worker cancellation leaves reference intact");
     check(ObserveFixtureSlot(process.value, controlSlot, expected) == SlotObservation::DifferentFile,
         "distinct owned control slot cannot satisfy selected File ID");
     auto model = SyntheticSatisfied();
