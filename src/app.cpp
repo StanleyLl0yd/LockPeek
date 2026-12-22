@@ -75,7 +75,7 @@ class App {
     HIMAGELIST rowHeightImages_ = nullptr;
     enum class Tone { Neutral, Active, Caution, Error };
     Tone tone_ = Tone::Neutral;
-    enum class StatusKind { Empty, Scan, Scanning, Probe, Probing, WaitReplaced, WaitObserved, WaitStopped, WaitFailed, ElevationFailed, ReviewingClose, ReviewingHandles };
+    enum class StatusKind { Empty, Scan, Scanning, Probe, Probing, WaitReplaced, WaitObserved, WaitStopped, WaitFailed, ElevationFailed, ElevationDeclined, ElevationRequested, ReviewingClose, ReviewingHandles };
     StatusKind statusKind_ = StatusKind::Empty;
     WaitObservation statusObservation_ = WaitObservation::None;
     DWORD statusError_ = 0;
@@ -711,6 +711,15 @@ class App {
         case StatusKind::ElevationFailed:
             ShowStatus(Text(L"Elevation failed: ", L"Не удалось повысить права: ") + std::to_wstring(statusError_));
             break;
+        case StatusKind::ElevationDeclined:
+            ShowStatus(Text(L"Diagnostic elevation declined.", L"Повышение для диагностики отменено."),
+                       Text(L"No handle was closed.", L"Дескрипторы не закрывались."));
+            break;
+        case StatusKind::ElevationRequested:
+            ShowStatus(Text(L"Administrator diagnostic requested.", L"Запрошена диагностика с повышением."),
+                       Text(L"Use the new instance for a fresh scan. No operation was replayed.",
+                            L"В новом экземпляре выполните новую проверку. Операция не повторялась."));
+            break;
         }
     }
     void Finish() {
@@ -994,8 +1003,10 @@ class App {
         settingsOpen_ = false;
         if (!handleReview || !D4DiagnosticElevationOffer(review.observation) || !Ordinary()) return;
         const auto currentIndex = ProcessIndex(ListView_GetNextItem(list_, -1, LVNI_SELECTED));
-        if (!currentIndex || D3SelectionFor(result_, *currentIndex, generation_, GetCurrentProcessId()) != review.selection ||
-            InterlockedCompareExchange(&stop_, 0, 0) || !IsWindowVisible(window_)) return;
+        if (!currentIndex || busy_ || waiting_ || !D4DiagnosticElevationCurrent(review.selection,
+                D4ReviewSelectionFor(result_, *currentIndex, generation_, GetCurrentProcessId(),
+                    Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS)) ||
+            InterlockedCompareExchange(&stop_, 0, 0) || !IsWindowVisible(window_) || !IsWindowEnabled(window_)) return;
         const auto path = selected_;
         settingsOpen_ = true;
         const int choice = MessageBoxW(window_,
@@ -1007,10 +1018,16 @@ class App {
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
         settingsOpen_ = false;
         const auto finalIndex = ProcessIndex(ListView_GetNextItem(list_, -1, LVNI_SELECTED));
-        if (choice == IDYES && finalIndex && selected_ == path && IsWindowVisible(window_) &&
-            IsWindowEnabled(window_) && !InterlockedCompareExchange(&stop_, 0, 0) &&
-            D3SelectionFor(result_, *finalIndex, generation_, GetCurrentProcessId()) == review.selection)
-            Elevate();
+        if (!finalIndex || busy_ || waiting_ || selected_ != path || !IsWindowVisible(window_) ||
+            !IsWindowEnabled(window_) || InterlockedCompareExchange(&stop_, 0, 0) ||
+            !D4DiagnosticElevationCurrent(review.selection,
+                D4ReviewSelectionFor(result_, *finalIndex, generation_, GetCurrentProcessId(),
+                    Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS))) return;
+        if (choice == IDYES) Elevate(true);
+        else if (choice == IDNO) {
+            statusKind_ = StatusKind::ElevationDeclined;
+            RenderStatus();
+        }
     }
     void StartD3Review(int row, D3ReviewPurpose purpose = D3ReviewPurpose::Diagnostic,
                        ULONGLONG confirmationStarted = 0) {
@@ -1514,11 +1531,20 @@ class App {
         else if (action == kD3Force) StartD3Review(row, D3ReviewPurpose::ForcePreflight);
         else if (action == kD4Review) StartD3Review(row, D3ReviewPurpose::HandleDiagnostic);
     }
-    void Elevate() {
-        if (busy_ || !Ordinary() || RequireOrdinaryToken() != ERROR_SUCCESS) return;
+    void Elevate(bool diagnosticReview = false) {
+        if (busy_ || settingsOpen_ || (diagnosticReview && waiting_) ||
+            !Ordinary() || RequireOrdinaryToken() != ERROR_SUCCESS) return;
         std::wstring exe(32768, L'\0');
         DWORD n = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-        if (!n || n >= exe.size()) return;
+        if (!n || n >= exe.size()) {
+            if (diagnosticReview) {
+                statusKind_ = StatusKind::ElevationFailed;
+                statusError_ = n ? ERROR_INSUFFICIENT_BUFFER : GetLastError();
+                if (!statusError_) statusError_ = ERROR_GEN_FAILURE;
+                RenderStatus();
+            }
+            return;
+        }
         exe.resize(n);
         const auto quoted = selected_.empty() ? std::wstring(L"--show") : L"--file " + QuoteArgument(selected_);
         SHELLEXECUTEINFOW info{};
@@ -1529,15 +1555,20 @@ class App {
         info.lpFile = exe.c_str();
         info.lpParameters = quoted.c_str();
         info.nShow = SW_SHOWNORMAL;
-        if (ShellExecuteExW(&info)) {
-            if (info.hProcess) CloseHandle(info.hProcess);
-        } else {
-            const DWORD err = GetLastError();
-            if (err != ERROR_CANCELLED) {
-                statusKind_ = StatusKind::ElevationFailed;
-                statusError_ = err;
-                RenderStatus();
-            }
+        const auto launchGeneration = generation_;
+        settingsOpen_ = true;
+        const BOOL launched = ShellExecuteExW(&info);
+        const DWORD error = launched ? ERROR_SUCCESS : GetLastError();
+        if (launched && info.hProcess) CloseHandle(info.hProcess);
+        settingsOpen_ = false;
+        if (busy_ || generation_ != launchGeneration) return;
+        if (diagnosticReview && (launched || error == ERROR_CANCELLED)) {
+            statusKind_ = launched ? StatusKind::ElevationRequested : StatusKind::ElevationDeclined;
+            RenderStatus();
+        } else if (!launched && error != ERROR_CANCELLED) {
+            statusKind_ = StatusKind::ElevationFailed;
+            statusError_ = error ? error : ERROR_GEN_FAILURE;
+            RenderStatus();
         }
     }
 
