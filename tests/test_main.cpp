@@ -1464,6 +1464,16 @@ void UnitTests() {
         Check(d4Review && selection && d4Review->process == selection->process &&
               d4Review->file == selection->file && d4Review->generation == 7,
               "D4 complete ordinary selection supplies read-only review input only");
+        auto wrongProcess = d4Review, wrongFile = d4Review;
+        if (wrongProcess) ++wrongProcess->process.creation;
+        if (wrongFile) ++wrongFile->file.volume;
+        Check(selection && D4DiagnosticElevationCurrent(*selection, d4Review) &&
+              !D4DiagnosticElevationCurrent(*selection, wrongProcess) &&
+              !D4DiagnosticElevationCurrent(*selection, wrongFile) &&
+              !D4DiagnosticElevationCurrent(*selection, D4ReviewSelectionFor(d4, 0, 8, 99, true)) &&
+              !D4DiagnosticElevationCurrent(*selection, D4ReviewSelectionFor(d4, 0, 7, 99, false)) &&
+              !D4DiagnosticElevationCurrent(*selection, std::nullopt),
+              "D4 diagnostic elevation requires the same current eligible selection");
         Check(!D4ReviewSelectionFor(d4, 0, 7, 99, false) &&
               !D4ReviewSelectionFor(d4, 0, 7, 42, true) &&
               !D4ReviewSelectionFor(d4, 1, 7, 99, true) &&

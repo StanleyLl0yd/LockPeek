@@ -259,6 +259,11 @@ inline std::optional<D4ReviewSelection> D4ReviewSelectionFor(const ScanResult& r
     if (!selected) return {};
     return D4ReviewSelection{selected->process, selected->file, selected->generation};
 }
+inline bool D4DiagnosticElevationCurrent(const D3Selection& reviewed,
+        const std::optional<D4ReviewSelection>& current) noexcept {
+    return current && reviewed.generation != 0 &&
+        *current == D4ReviewSelection{reviewed.process, reviewed.file, reviewed.generation};
+}
 inline bool D3ConfirmationCurrent(const D3Selection& confirmed, const D3Selection& current,
                                   ULONGLONG started, ULONGLONG now, bool optedIn) noexcept {
     return optedIn && confirmed.generation != 0 && confirmed == current &&
