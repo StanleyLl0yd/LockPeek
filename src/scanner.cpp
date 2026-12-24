@@ -1762,15 +1762,15 @@ WireD4Review ObserveD4Candidate(const std::wstring& filename, const D4Selection&
             D4ReviewStatus::ProcessChanged : D4ReviewStatus::Unavailable, holder.error);
     }
     if (!ValidScopedHolderObservation(scope, holder.status == D3ReviewStatus::HolderObserved))
-        return fail(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA);
+        return D4Reply(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA, &selection, slot, &scope);
     if (holder.status == D3ReviewStatus::HolderNotObserved)
         return fail(D4ReviewStatus::NoHandle, ERROR_NOT_FOUND);
     if (scope.matches > 1) return fail(D4ReviewStatus::AmbiguousHandles, ERROR_MORE_DATA);
     if (scope.matches != 1 || scope.sameObjectMatches != 1 || scope.objectRecheckFailed ||
         scope.uncertain || scope.limited() || !slot)
-        return fail(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA);
+        return D4Reply(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA, &selection, slot, &scope);
     if (expectedObject && (slot != selection.slot || !expectedObjectObserved))
-        return fail(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA);
+        return D4Reply(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA, &selection, slot, &scope);
     error = CheckProbePath(filename);
     if (error) return fail(MissingPath(error) ? D4ReviewStatus::FileChanged : D4ReviewStatus::Unavailable, error);
     const Handle fresh(CreateFileW(filename.c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
