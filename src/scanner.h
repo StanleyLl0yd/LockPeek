@@ -270,7 +270,6 @@ struct ScopedHolderObservation {
     uint32_t firstAttributeError = 0, mixedAttributeErrors = 0;
     uint32_t attributeDeniedSnapshotNoRead = 0, attributeDeniedSnapshotRead = 0;
     uint32_t sameObjectMatches = 0, objectRecheckFailed = 0;
-    uint32_t fileType = 0;
     bool available() const noexcept { return (flags & 1u) != 0; }
     bool limited() const noexcept { return (flags & 2u) != 0; }
     bool operator==(const ScopedHolderObservation&) const = default;
