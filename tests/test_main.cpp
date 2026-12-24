@@ -5432,8 +5432,8 @@ int wmain(int argc, wchar_t** argv) {
         return D4HoldSameTwo(argv[2], argv[3], argv[4]);
     if (argc == 4 && std::wstring_view(argv[1]) == L"--d4-hold-none")
         return D4HoldNonFile(argv[2], argv[3]);
-    if (argc == 8 && std::wstring_view(argv[1]) == L"--d4-hold-switch")
-        return D4HoldSwitch(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
+    if (argc == 9 && std::wstring_view(argv[1]) == L"--d4-hold-switch")
+        return D4HoldSwitch(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8]);
     if (argc == 6 && std::wstring_view(argv[1]) == L"--d4-preflight-worker")
         return lockpeek::RunD4PreflightWorker(argv[2], argv[3], argv[4], argv[5], {}, false);
     if (argc == 7 && std::wstring_view(argv[1]) == L"--d4-pinned-preflight-worker")
