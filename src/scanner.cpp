@@ -1416,10 +1416,6 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
                               ScopedHolderObservation* scope, uintptr_t* matchedSlot = nullptr,
                               HANDLE expectedObject = nullptr, uintptr_t expectedSlot = 0,
                               bool* expectedObjectObserved = nullptr) {
-    // Enumerate the target's handles system-wide; SeDebugPrivilege is needed
-    // for the isolated preflight worker to see another process' handles.
-    // Mirrors the ScopedDebugPrivilege taken in ScanHandles.
-    const ScopedDebugPrivilege privilege;
     const Handle duplicateAccess(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
         PROCESS_DUP_HANDLE, FALSE, selection.process.pid));
     if (!duplicateAccess.valid()) return {D3ReviewStatus::Unavailable, GetLastError()};
