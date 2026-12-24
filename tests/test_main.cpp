@@ -1984,9 +1984,9 @@ void UnitTests() {
               "localized attribute error details show actual nonzero categories and mixed-error warning");
         const auto handleEnglish = D3ReviewDescription(attributeSample, true, true);
         const auto handleRussian = D3ReviewDescription(attributeSample, false, true);
-        Check(handleEnglish.find(L"Handle closure is not available in this build") != std::wstring::npos &&
+        Check(handleEnglish.find(L"Closing a foreign handle is a separate expert action with slot-reuse risk and is never performed by this review.") != std::wstring::npos &&
               handleEnglish.find(L"No handle or process was closed") != std::wstring::npos &&
-              handleRussian.find(L"Закрытие дескрипторов в этой сборке недоступно") != std::wstring::npos &&
+              handleRussian.find(L"Закрытие чужого дескриптора — отдельное экспертное действие с риском повторного использования слота; эта проверка его не выполняет") != std::wstring::npos &&
               handleEnglish.find(L"Same kernel object on repeat slot observation: 1; not confirmed on repeat: 0") != std::wstring::npos &&
               handleRussian.find(L"Тот же объект ядра при повторной проверке дескриптора: 1; повторно не подтверждено: 0") != std::wstring::npos &&
               handleEnglish.find(L"Forced termination can lose data") == std::wstring::npos &&
