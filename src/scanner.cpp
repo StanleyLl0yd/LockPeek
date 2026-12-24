@@ -38,7 +38,7 @@ class Handle {
     HANDLE h_ = nullptr;
 public:
     Handle() noexcept : h_(nullptr) {}
-    explicit Handle(HANDLE h = nullptr) noexcept : h_(h) {}
+    explicit Handle(HANDLE h) noexcept : h_(h) {}
     ~Handle() { reset(); }
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
