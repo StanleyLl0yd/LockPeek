@@ -65,7 +65,8 @@ void DescribeScan(const char* stage, const lockpeek::ScanResult& r) {
 class Handle {
     HANDLE h_ = nullptr;
 public:
-    explicit Handle(HANDLE h = nullptr) : h_(h) {}
+    Handle() noexcept : h_(nullptr) {}
+    explicit Handle(HANDLE h) : h_(h) {}
     ~Handle() { if (h_ && h_ != INVALID_HANDLE_VALUE) CloseHandle(h_); }
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
