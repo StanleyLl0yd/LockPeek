@@ -1435,15 +1435,15 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
             break;
         }
     }
-    if (!fileType) { if (scope) scope->fileType = 0; return {D3ReviewStatus::Unavailable, ERROR_NOT_SUPPORTED}; }
     if (scope) { scope->flags = 1u; scope->fileType = fileType; }
+    const auto typeFiltered = fileType != 0;
     const auto uncertain = [&](uint32_t ScopedHolderObservation::* reason) {
         if (scope) { ++scope->uncertain; ++(scope->*reason); }
     };
     for (size_t i = 0; i < snapshot.count; ++i) {
         const auto& item = snapshot.handles[i];
         if (item.pid != selection.process.pid ||
-            (item.typeIndex != fileType && (!scope || item.typeIndex != 0))) continue;
+            (typeFiltered && item.typeIndex != fileType && (!scope || item.typeIndex != 0))) continue;
         if (scope) {
             if (scope->candidates == kScopedReviewCandidateLimit) {
                 scope->flags |= 2u;
@@ -1451,7 +1451,7 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
             }
             ++scope->candidates;
         }
-        if (item.typeIndex != fileType || !item.handle ||
+        if ((typeFiltered && item.typeIndex != fileType) || !item.handle ||
             reinterpret_cast<intptr_t>(reinterpret_cast<HANDLE>(item.handle)) <= 0) {
             uncertain(&ScopedHolderObservation::invalidRecords);
             continue;
