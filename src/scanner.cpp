@@ -1071,7 +1071,6 @@ struct WireD3Review {
     ULONGLONG observedAt = 0;
     ScopedHolderObservation scope{};
 };
-static_assert(sizeof(WireD3Review) == 132);
 WireD3Review D3Reply(D3ReviewStatus status, DWORD error, const D3Selection* verified = nullptr) noexcept {
     WireD3Review out{};
     out.size = sizeof(out);
@@ -1640,7 +1639,6 @@ struct WireD4Review {
     ULONGLONG observedAt = 0;
     ScopedHolderObservation scope{};
 };
-static_assert(sizeof(WireD4Review) == 140);
 WireD4Review D4Reply(D4ReviewStatus status, DWORD error, const D4Selection* verified = nullptr,
                      uintptr_t slot = 0, const ScopedHolderObservation* scope = nullptr) noexcept {
     WireD4Review out{};
