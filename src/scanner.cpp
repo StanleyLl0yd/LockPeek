@@ -37,6 +37,7 @@ namespace {
 class Handle {
     HANDLE h_ = nullptr;
 public:
+    Handle() noexcept : h_(nullptr) {}
     explicit Handle(HANDLE h = nullptr) noexcept : h_(h) {}
     ~Handle() { reset(); }
     Handle(const Handle&) = delete;
@@ -3064,10 +3065,10 @@ D4CloseResult D4ExecuteConfirmed(const std::wstring& filename, const D4Selection
     if (identity.status != D3ReviewStatus::IdentityOnly) return refused(identity.error);
     protection = D3ProcessProtection(duplicateAccess.get());
     if (protection.status != D3ReviewStatus::IdentityOnly) return refused(protection.error);
-    D3ActionContext beforeClose{};
-    if (!D3CurrentActionContext(duplicateAccess.get(), d3sel, beforeClose) ||
-        !D3SameTokenObservation(beforePin.caller, beforeClose.caller) ||
-        !D3SameTokenObservation(beforePin.target, beforeClose.target))
+    D3ActionContext beforeCloseCtx{};
+    if (!D3CurrentActionContext(duplicateAccess.get(), d3sel, beforeCloseCtx) ||
+        !D3SameTokenObservation(beforePin.caller, beforeCloseCtx.caller) ||
+        !D3SameTokenObservation(beforePin.target, beforeCloseCtx.target))
         return refused(ERROR_ACCESS_DENIED);
     if (D3Image(duplicateAccess.get()) != image)
         return refused(ERROR_INVALID_DATA);
