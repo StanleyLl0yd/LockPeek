@@ -1436,8 +1436,14 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
             break;
         }
     }
-    if (!fileType) return {D3ReviewStatus::Unavailable, ERROR_NOT_SUPPORTED};
-    if (scope) scope->flags = 1u;
+    if (!fileType) {
+        if (scope) scope->fileType = 0;
+        return {D3ReviewStatus::Unavailable, ERROR_NOT_SUPPORTED};
+    }
+    if (scope) {
+        scope->flags = 1u;
+        scope->fileType = fileType;
+    }
     const auto uncertain = [&](uint32_t ScopedHolderObservation::* reason) {
         if (scope) { ++scope->uncertain; ++(scope->*reason); }
     };
@@ -1640,7 +1646,7 @@ struct WireD4Review {
     ULONGLONG observedAt = 0;
     ScopedHolderObservation scope{};
 };
-static_assert(sizeof(WireD4Review) == 136);
+static_assert(sizeof(WireD4Review) == 140);
 WireD4Review D4Reply(D4ReviewStatus status, DWORD error, const D4Selection* verified = nullptr,
                      uintptr_t slot = 0, const ScopedHolderObservation* scope = nullptr) noexcept {
     WireD4Review out{};
@@ -1653,8 +1659,8 @@ WireD4Review D4Reply(D4ReviewStatus status, DWORD error, const D4Selection* veri
         out.creation = verified->process.creation;
         out.observedAt = GetTickCount64();
         out.slot = slot;
-        if (scope) out.scope = *scope;
     }
+    if (scope) out.scope = *scope;
     return out;
 }
 bool ValidD4Review(const WireD4Review& w, const D4Selection& expected) noexcept {
