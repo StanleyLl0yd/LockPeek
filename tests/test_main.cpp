@@ -1105,9 +1105,9 @@ void D4OwnedExecutionTests(bool requireOrdinary) {
                   ValidScopedHolderObservation(preflight.scope, true) && preflight.scope.matches == 1 &&
                   preflight.scope.sameObjectMatches == 1 && !preflight.scope.objectRecheckFailed,
                   "D4 owned preflight identifies one exact regular-file handle");
-            std::printf("D4 OWNED preflight status=%u slot=%llX matches=%u uncertain=%u\n",
+            std::printf("D4 OWNED preflight status=%u slot=%llX matches=%u uncertain=%u error=%lu\n",
                 static_cast<unsigned>(preflight.status), static_cast<unsigned long long>(preflight.slot),
-                preflight.scope.matches, preflight.scope.uncertain);
+                preflight.scope.matches, preflight.scope.uncertain, static_cast<unsigned long>(preflight.error));
             if (preflight.status == D4ReviewStatus::Eligible) {
                 auto selected = base;
                 selected.slot = preflight.slot;
