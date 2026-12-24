@@ -46,7 +46,7 @@ constexpr wchar_t kTrayMutex[] = L"Local\\StanleyLl0yd.LockPeek.Tray.1";
 constexpr UINT_PTR kWaitTimer = 1;
 constexpr UINT_PTR kCopyFeedbackTimer = 2;
 constexpr UINT_PTR kCompletionTimer = 3;
-constexpr UINT kProcessDetails = 401, kProcessCopyPath = 402, kProcessReveal = 403, kD3Review = 404, kD3Force = 405, kD4Review = 406;
+constexpr UINT kProcessDetails = 401, kProcessCopyPath = 402, kProcessReveal = 403, kD3Review = 404, kD3Force = 405, kD4Review = 406, kD4Close = 407;
 constexpr int kChoose = 101;
 constexpr int kRetry = 102;
 constexpr int kWait = 103;
@@ -75,7 +75,7 @@ class App {
     HIMAGELIST rowHeightImages_ = nullptr;
     enum class Tone { Neutral, Active, Caution, Error };
     Tone tone_ = Tone::Neutral;
-    enum class StatusKind { Empty, Scan, Scanning, Probe, Probing, WaitReplaced, WaitObserved, WaitStopped, WaitFailed, ElevationFailed, ElevationDeclined, ElevationRequested, ReviewingClose, ReviewingHandles };
+    enum class StatusKind { Empty, Scan, Scanning, Probe, Probing, WaitReplaced, WaitObserved, WaitStopped, WaitFailed, ElevationFailed, ElevationDeclined, ElevationRequested, ReviewingClose, ReviewingHandles, ReviewingHandleClose, D4RescanSame, D4RescanChanged, D4RescanUnknown };
     StatusKind statusKind_ = StatusKind::Empty;
     WaitObservation statusObservation_ = WaitObservation::None;
     DWORD statusError_ = 0;
@@ -102,6 +102,8 @@ class App {
     HFONT font_ = nullptr, headingFont_ = nullptr, emphasisFont_ = nullptr;
     std::wstring selected_;
     ScanResult result_{};
+    std::wstring d4PostActionPath_;
+    std::optional<TargetIdentity> d4PostActionIdentity_;
     std::thread thread_;
     // Cross-thread results stay in process-owned memory; no pointer travels in
     // a WM_APP message that another process could forge.
@@ -114,16 +116,21 @@ class App {
     CompletionSlot<PendingDeleteProbe> pendingDeleteProbe_;
     DeleteProbeResult deleteProbe_{};
     bool probeBusy_ = false;
-    enum class D3ReviewPurpose { Diagnostic, HandleDiagnostic, ForcePreflight, ConfirmedPreflight };
+    enum class D3ReviewPurpose { Diagnostic, HandleDiagnostic, ForcePreflight, ConfirmedPreflight, D4Preflight, D4Confirmed };
     struct PendingD3Review {
         D3Selection selection{};
         D3ReviewResult observation{};
         D3ReviewPurpose purpose = D3ReviewPurpose::Diagnostic;
         ULONGLONG confirmationStarted = 0;
+        D4Selection d4Selection{};
+        D4ReviewResult d4Review{};
+        D4CloseResult d4Close{};
     };
     CompletionSlot<PendingD3Review> pendingD3Review_;
-    bool d3Busy_ = false, d3Executing_ = false;
+    bool d3Busy_ = false, d3Executing_ = false, d4Executing_ = false;
     bool d3Confirming_ = false, d3ConfirmationChanged_ = false;
+    // D4 opt-in is process-session only; restart always resets it to off.
+    bool sessionHandleClose_ = false;
     StatusKind d3PreviousStatus_ = StatusKind::Scan;
     volatile LONG stop_ = 0;
     bool busy_ = false;
@@ -449,7 +456,10 @@ class App {
         SetWindowTextW(wait_, waiting_ ? Text(L"Stop waiting", L"Остановить ожидание") :
                                        Text(L"Wait for handles", L"Ждать закрытия"));
         std::wstring metrics;
-        if (d3Executing_) metrics = Text(L"Completing confirmed close…", L"Подтверждённое завершение…");
+        if (d4Executing_) metrics = Text(L"Closing selected handle…", L"Закрытие выбранного дескриптора…");
+        else if (d3Executing_) metrics = Text(L"Completing confirmed close…", L"Подтверждённое завершение…");
+        else if (d3Busy_ && statusKind_ == StatusKind::ReviewingHandleClose)
+            metrics = Text(L"Checking selected handle…", L"Проверка выбранного дескриптора…");
         else if (d3Busy_ && statusKind_ == StatusKind::ReviewingHandles)
             metrics = Text(L"Checking file handles…", L"Проверка дескрипторов файла…");
         else if (d3Busy_) metrics = Text(L"Checking close prerequisites…", L"Проверка условий завершения…");
@@ -687,8 +697,17 @@ class App {
                        Text(L"Read-only review. No handles or processes will be closed.",
                             L"Проверка без изменений. Дескрипторы и процессы не закрываются."), Tone::Active);
             break;
+        case StatusKind::ReviewingHandleClose:
+            ShowStatus(Text(L"Checking selected handle…", L"Проверка выбранного дескриптора…"),
+                       Text(L"Read-only preflight. No handle will be closed until explicit confirmation.",
+                            L"Проверка без изменений. Дескриптор не будет закрыт без явного подтверждения."), Tone::Active);
+            break;
         case StatusKind::ReviewingClose:
-            if (d3Executing_)
+            if (d4Executing_)
+                ShowStatus(Text(L"Closing selected handle…", L"Закрытие выбранного дескриптора…"),
+                           Text(L"Rechecking the selected process, file, slot and rights before one confirmed call.",
+                                L"Повторная проверка выбранного процесса, файла, слота и прав перед одним подтверждённым вызовом."), Tone::Active);
+            else if (d3Executing_)
                 ShowStatus(Text(L"Completing confirmed close…", L"Подтверждённое завершение…"),
                            Text(L"Rechecking the selected process and file before the one confirmed operation.",
                                 L"Повторная проверка выбранного процесса и файла перед одной подтверждённой операцией."), Tone::Active);
@@ -720,7 +739,36 @@ class App {
                        Text(L"Use the new instance for a fresh scan. No operation was replayed.",
                             L"В новом экземпляре выполните новую проверку. Операция не повторялась."));
             break;
+        case StatusKind::D4RescanSame:
+            ShowStatus(Text(L"Post-action scan: same file identity", L"Проверка после действия: идентичность файла совпала"),
+                       Text(L"The path still identifies the originally selected File ID. This does not prove that the file is released or safe to delete.",
+                            L"Путь по-прежнему указывает на исходный File ID. Это не доказывает освобождение файла или безопасность удаления."));
+            break;
+        case StatusKind::D4RescanChanged:
+            ShowStatus(Text(L"Post-action scan: file identity changed", L"Проверка после действия: идентичность файла изменилась"),
+                       Text(L"The selected path now identifies a different File ID. The original file's release was not established.",
+                            L"Теперь выбранный путь указывает на другой File ID. Освобождение исходного файла не подтверждено."), Tone::Caution);
+            break;
+        case StatusKind::D4RescanUnknown:
+            ShowStatus(Text(L"Post-action scan: file identity unknown", L"Проверка после действия: идентичность файла неизвестна"),
+                       Text(L"The scan could not verify the selected path's File ID. No release conclusion is available.",
+                            L"Проверка не смогла подтвердить File ID по выбранному пути. Вывод об освобождении сделать нельзя."), Tone::Caution);
+            break;
         }
+    }
+    void CompleteD4PostActionIdentity() {
+        if (d4PostActionPath_.empty()) return;
+        const auto expected = d4PostActionIdentity_;
+        const bool samePath = selected_ == d4PostActionPath_;
+        d4PostActionPath_.clear();
+        d4PostActionIdentity_.reset();
+        if (!samePath || !expected || !result_.targetIdentityAvailable) {
+            statusKind_ = StatusKind::D4RescanUnknown;
+        } else {
+            const TargetIdentity observed{result_.targetVolume, result_.targetFileId};
+            statusKind_ = observed == *expected ? StatusKind::D4RescanSame : StatusKind::D4RescanChanged;
+        }
+        RenderStatus();
     }
     void Finish() {
         KillTimer(window_, kCompletionTimer);
@@ -760,6 +808,7 @@ class App {
             RenderStatus(true);
         }
         if (!DiagnosticHoldersOmitted(result_) && !result_.hits.empty()) hadMatches_ = true;
+        CompleteD4PostActionIdentity();
         UpdateButtons();
     }
     DWORD ArmTimer(UINT_PTR id, UINT interval) {
@@ -779,6 +828,7 @@ class App {
         result_.win32Error = error;
         result_.partial = true;
         RefreshList();
+        CompleteD4PostActionIdentity();
         UpdateButtons();
     }
     void Start() {
@@ -946,14 +996,74 @@ class App {
         if (!current || !D3ConfirmationCurrent(selection, *current, started, GetTickCount64(), D3ForceRequested())) return;
         StartD3Review(selectedRow, D3ReviewPurpose::ConfirmedPreflight, started);
     }
+    bool D4HandleActionRequested() const {
+        return kD4HandleCloseUiAvailable && Ordinary() && sessionHandleClose_ &&
+            RequireOrdinaryToken() == ERROR_SUCCESS;
+    }
+    bool D4PreflightAccepted(const D4ReviewResult& review, ULONGLONG now) const noexcept {
+        return kD4HandleCloseUiAvailable && review.status == D4ReviewStatus::Eligible &&
+            !review.error && review.observedAt && review.slot && review.retained &&
+            review.retained->value && review.retained->value != INVALID_HANDLE_VALUE &&
+            now >= review.observedAt && now - review.observedAt <= kD3PreflightFreshMs;
+    }
+    void ConfirmD4Close(int row, const D4Selection& observed, const D4ReviewResult& review) {
+        const auto index = ProcessIndex(row);
+        if (!index || !D4HandleActionRequested() || !observed.slot) return;
+        const auto current = D4ActionSelectionFor(result_, *index, generation_, GetCurrentProcessId(),
+            Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS, D4HandleActionRequested());
+        if (!current || current->process != observed.process || current->file != observed.file ||
+            current->generation != observed.generation) return;
+        std::wstring warning = ProcessDetails(result_.hits[*index], english_, false);
+        warning += L"\r\n\r\n" + std::wstring(Text(L"Selected file: ", L"Выбранный файл: ")) + selected_;
+        warning += L"\r\n" + std::wstring(Text(L"Observed handle: ", L"Наблюдаемый дескриптор: ")) +
+            D4HandleLabel(observed.slot);
+        warning += L"\r\n" + std::wstring(Text(L"Inspected candidate records: ", L"Обработано записей-кандидатов: ")) +
+            std::to_wstring(review.scope.candidates) + L"; " +
+            Text(L"uncertain other candidates: ", L"неопределённых других кандидатов: ") +
+            std::to_wstring(review.scope.uncertain);
+        warning += Text(L"\r\n\r\nSave unsaved work first and try closing the application normally. "
+                        L"This expert action closes only the one observed handle in the selected process. "
+                        L"The remote handle slot is not frozen: it can be reused between validation and action, so the single source-close call can close an unrelated object. "
+                        L"Handle closure is not atomic, can crash or corrupt an application, and can cause data loss. "
+                        L"Other handles may remain and deletion is not guaranteed. "
+                        L"Choose Yes only if you understand this slot-reuse risk, the target is not system, security or service software, "
+                        L"and you want this one attempt after fresh verification. If unsure, choose No.",
+                        L"\r\n\r\nСначала сохраните несохранённые данные и попробуйте штатно закрыть приложение. "
+                        L"Это экспертное действие закрывает только один наблюдаемый дескриптор в выбранном процессе. "
+                        L"Удалённый слот дескриптора не зафиксирован: он может быть повторно использован между проверкой и действием, поэтому единственный вызов закрытия источника может закрыть посторонний объект. "
+                        L"Закрытие дескриптора не атомарно, может привести к сбою или повреждению приложения и потере данных. "
+                        L"Другие дескрипторы могут остаться, удаление не гарантировано. "
+                        L"Выберите «Да» только если понимаете риск повторного использования слота, цель не является системным, защитным или служебным ПО "
+                        L"и вы хотите выполнить одну попытку после повторной проверки. Если сомневаетесь, выберите «Нет».");
+        const ULONGLONG started = GetTickCount64();
+        settingsOpen_ = d3Confirming_ = true;
+        d3ConfirmationChanged_ = false;
+        const int choice = MessageBoxW(window_, warning.c_str(),
+            Text(L"LockPeek - Confirm foreign handle close", L"LockPeek - Подтверждение закрытия чужого дескриптора"),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING);
+        settingsOpen_ = d3Confirming_ = false;
+        if (choice != IDYES || d3ConfirmationChanged_ || !IsWindow(window_) ||
+            !IsWindowVisible(window_) || !IsWindowEnabled(window_)) return;
+        const int selectedRow = ListView_GetNextItem(list_, -1, LVNI_SELECTED);
+        const auto currentIndex = ProcessIndex(selectedRow);
+        if (!currentIndex) return;
+        const auto updated = D4ActionSelectionFor(result_, *currentIndex, generation_, GetCurrentProcessId(),
+            Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS, D4HandleActionRequested());
+        if (!updated || !D4ConfirmationCurrent(observed, *updated, started, GetTickCount64(),
+                D4HandleActionRequested())) return;
+        StartD4Close(selectedRow, observed, review.retained, started);
+    }
     void FinishD3Review(const PendingD3Review& review) {
         KillTimer(window_, kCompletionTimer);
         if (thread_.joinable()) thread_.join();
         // Keep the confirmed selection and action controls locked until its
         // result is acknowledged; a reentrant file drop must not redirect
         // the mandatory rescan to another file.
-        busy_ = d3Busy_ = d3Executing_ = review.purpose == D3ReviewPurpose::ConfirmedPreflight;
-        if (pending_ && review.purpose != D3ReviewPurpose::ConfirmedPreflight) {
+        d4Executing_ = review.purpose == D3ReviewPurpose::D4Confirmed;
+        busy_ = d3Busy_ = d3Executing_ =
+            review.purpose == D3ReviewPurpose::ConfirmedPreflight || d4Executing_;
+        if (pending_ && review.purpose != D3ReviewPurpose::ConfirmedPreflight &&
+            review.purpose != D3ReviewPurpose::D4Confirmed) {
             pending_ = false;
             Start();
             return;
@@ -962,6 +1072,114 @@ class App {
         statusKind_ = d3PreviousStatus_;
         RenderStatus();
         UpdateButtons();
+        if (review.purpose == D3ReviewPurpose::D4Confirmed) {
+            // A source-close call may have changed the remote slot even when
+            // the API reported failure. Report the observation and rescan same file.
+            const auto description = D4CloseDescription(review.d4Close, english_);
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+            if (regressionD3Owned_)
+                std::printf("D4 native confirmed result status=%u error=%lu calls=%u api=%d slotAfter=%u\n",
+                    static_cast<unsigned>(review.d4Close.status), review.d4Close.error,
+                    review.d4Close.sourceCloseCalls, review.d4Close.apiSuccess ? 1 : 0,
+                    static_cast<unsigned>(review.d4Close.slotAfter));
+#endif
+            settingsOpen_ = true;
+            MessageBoxW(window_, description.c_str(), L"LockPeek", MB_OK | MB_ICONWARNING);
+            settingsOpen_ = false;
+            busy_ = d3Busy_ = d3Executing_ = d4Executing_ = false;
+            if (review.d4Close.status == D4CloseStatus::ActionAccessDeniedBeforeClose &&
+                Ordinary() && D4HandleActionRequested()) {
+                const auto stillSelected = [&]() {
+                    const int row = ListView_GetNextItem(list_, -1, LVNI_SELECTED);
+                    LVITEMW item{};
+                    item.mask = LVIF_PARAM;
+                    item.iItem = row;
+                    if (row < 0 || !ListView_GetItem(list_, &item) || item.lParam < 0 ||
+                        static_cast<size_t>(item.lParam) >= result_.hits.size()) return false;
+                    const auto current = D4ActionSelectionFor(result_, static_cast<size_t>(item.lParam),
+                        generation_, GetCurrentProcessId(), Ordinary() &&
+                        RequireOrdinaryToken() == ERROR_SUCCESS, D4HandleActionRequested());
+                    // The offer starts a fresh scan and transfers no slot, so the
+                    // confirmed selection's slot must not gate the fresh offer.
+                    return current && current->process == review.d4Selection.process &&
+                        current->file == review.d4Selection.file &&
+                        current->generation == review.d4Selection.generation;
+                };
+                const auto path = selected_;
+                if (stillSelected()) {
+                    settingsOpen_ = true;
+                    const int choice = MessageBoxW(window_,
+                        Text(L"The confirmed handle action was blocked by access denial before any source-close call. No handle was closed and the action will not be retried. Open a separate elevated diagnostic instance for a fresh scan? No file, process, slot or consent will be transferred.",
+                             L"Подтверждённое действие заблокировано отказом в доступе до вызова закрытия источника. Ни один дескриптор не закрыт, повтор действия не выполняется. Открыть отдельный диагностический экземпляр с повышением для новой проверки? Файл, процесс, слот и согласие не передаются."),
+                        Text(L"LockPeek - Fresh diagnostic only", L"LockPeek - Только новая диагностика"),
+                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
+                    settingsOpen_ = false;
+                    if (choice == IDYES && selected_ == path && stillSelected())
+                        Elevate(true, true);
+                }
+            }
+            d4PostActionPath_ = selected_;
+            d4PostActionIdentity_ = review.d4Selection.file;
+            Start();
+            return;
+        }
+        if (review.purpose == D3ReviewPurpose::D4Preflight) {
+            const int row = ListView_GetNextItem(list_, -1, LVNI_SELECTED);
+            const auto index = ProcessIndex(row);
+            if (!index || !IsWindowVisible(window_) || !IsWindowEnabled(window_) ||
+                InterlockedCompareExchange(&stop_, 0, 0)) return;
+            const auto current = D4ActionSelectionFor(result_, *index, generation_, GetCurrentProcessId(),
+                Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS, D4HandleActionRequested());
+            if (!current || current->process != review.d4Selection.process ||
+                current->file != review.d4Selection.file ||
+                current->generation != review.d4Selection.generation) return;
+            if (D4PreflightAccepted(review.d4Review, GetTickCount64()) && review.d4Review.slot) {
+                D4Selection observed{review.d4Selection.process, review.d4Selection.file,
+                    review.d4Selection.generation, review.d4Review.slot};
+                ConfirmD4Close(row, observed, review.d4Review);
+                return;
+            }
+            std::wstring detail = ProcessDetails(result_.hits[*index], english_, false);
+            detail += L"\r\n\r\n" + std::wstring(Text(L"Selected file: ", L"Выбранный файл: ")) + selected_;
+            detail += L"\r\n\r\n" + D4ReviewDescription(review.d4Review, english_);
+            settingsOpen_ = true;
+            ShowReadOnlyTextDialog(window_, english_, preferences_.theme,
+                Text(L"LockPeek - Handle closure check", L"LockPeek - Проверка закрытия дескриптора"), detail);
+            settingsOpen_ = false;
+            if (!D4ActionElevationOffer(review.d4Review) || !Ordinary()) return;
+            const auto currentIndex = ProcessIndex(ListView_GetNextItem(list_, -1, LVNI_SELECTED));
+            if (!currentIndex || busy_ || waiting_ || InterlockedCompareExchange(&stop_, 0, 0) ||
+                !IsWindowVisible(window_) || !IsWindowEnabled(window_) ||
+                !D4ActionElevationCurrent(review.d4Selection,
+                    D4ActionSelectionFor(result_, *currentIndex, generation_, GetCurrentProcessId(),
+                        Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS,
+                        D4HandleActionRequested()))) return;
+            const auto path = selected_;
+            settingsOpen_ = true;
+            const int choice = MessageBoxW(window_,
+                Text(L"Access was denied during the handle closure review. Open a new administrator diagnostic instance? "
+                     L"No handle will be closed, no confirmation or slot is transferred, and the new instance starts a fresh scan with fresh selection. "
+                     L"Elevated handle closure is not available in this build.",
+                     L"При проверке закрытия дескриптора получен отказ в доступе. Открыть новый экземпляр диагностики с правами администратора? "
+                     L"Дескрипторы не будут закрыты, подтверждение и слот не передаются, а новый экземпляр начнёт новую проверку с новым выбором. "
+                     L"Закрытие дескрипторов с повышением в этой сборке недоступно."),
+                Text(L"LockPeek - Request diagnostic elevation", L"LockPeek - Запрос повышения для диагностики"),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
+            settingsOpen_ = false;
+            const auto finalIndex = ProcessIndex(ListView_GetNextItem(list_, -1, LVNI_SELECTED));
+            if (!finalIndex || busy_ || waiting_ || selected_ != path || !IsWindowVisible(window_) ||
+                !IsWindowEnabled(window_) || InterlockedCompareExchange(&stop_, 0, 0) ||
+                !D4ActionElevationCurrent(review.d4Selection,
+                    D4ActionSelectionFor(result_, *finalIndex, generation_, GetCurrentProcessId(),
+                        Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS,
+                        D4HandleActionRequested()))) return;
+            if (choice == IDYES) Elevate(true, true);
+            else if (choice == IDNO) {
+                statusKind_ = StatusKind::ElevationDeclined;
+                RenderStatus();
+            }
+            return;
+        }
         if (review.purpose == D3ReviewPurpose::ConfirmedPreflight) {
             // An action may have occurred even when the target is no longer visible.
             // Report the actual result and rescan; never silently drop it.
@@ -1081,6 +1299,120 @@ class App {
             FinishD3Review({selection, {D3ReviewStatus::Unavailable, ERROR_GEN_FAILURE}, purpose, confirmationStarted});
         }
     }
+    void StartD4Preflight(int row) {
+        if (!D4HandleActionRequested() || !Ordinary() || !RevealPathEligible(selected_)) return;
+        const auto index = ProcessIndex(row);
+        if (!index) return;
+        const auto captured = D4ActionSelectionFor(result_, *index, generation_, GetCurrentProcessId(),
+            Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS, D4HandleActionRequested());
+        if (!captured || generation_ == UINT64_MAX) return;
+        if (thread_.joinable()) thread_.join();
+        InterlockedExchange(&stop_, 0);
+        auto selection = *captured;
+        selection.generation = ++generation_;
+        selection.slot = 0;
+        busy_ = d3Busy_ = true;
+        d3Executing_ = d4Executing_ = false;
+        d3PreviousStatus_ = statusKind_;
+        statusKind_ = StatusKind::ReviewingHandleClose;
+        RenderStatus();
+        UpdateButtons();
+        const DWORD timerError = ArmTimer(kCompletionTimer, 200);
+        if (timerError) {
+            PendingD3Review failed{};
+            failed.purpose = D3ReviewPurpose::D4Preflight;
+            failed.d4Selection = selection;
+            failed.d4Review = {D4ReviewStatus::Unavailable, timerError};
+            FinishD3Review(failed);
+            return;
+        }
+        const HWND destination = window_;
+        try {
+            thread_ = std::thread([this, destination, path = selected_, image = result_.hits[*index].image,
+                                   selection]() {
+                D4ReviewResult review{};
+                try {
+                    review = RunIsolatedD4Preflight(path, selection, image, &stop_);
+                }
+                catch (const std::bad_alloc&) { review = {D4ReviewStatus::Unavailable, ERROR_NOT_ENOUGH_MEMORY}; }
+                catch (...) {}
+                {
+                    PendingD3Review pending{};
+                    pending.purpose = D3ReviewPurpose::D4Preflight;
+                    pending.d4Selection = selection;
+                    pending.d4Review = review;
+                    std::lock_guard<std::mutex> lock(resultMutex_);
+                    pendingD3Review_.Publish(selection.generation, std::move(pending));
+                }
+                PostMessageW(destination, kResultMessage, static_cast<WPARAM>(selection.generation), 0);
+            });
+        } catch (...) {
+            PendingD3Review failed{};
+            failed.purpose = D3ReviewPurpose::D4Preflight;
+            failed.d4Selection = selection;
+            failed.d4Review = {D4ReviewStatus::Unavailable, ERROR_GEN_FAILURE};
+            FinishD3Review(failed);
+        }
+    }
+    void StartD4Close(int row, const D4Selection& observed,
+                      std::shared_ptr<D4RetainedObject> confirmedObject, ULONGLONG started) {
+        if (!D4HandleActionRequested() || !Ordinary() || !RevealPathEligible(selected_)) return;
+        const auto index = ProcessIndex(row);
+        if (!index || !observed.slot || !confirmedObject || !confirmedObject->value ||
+            confirmedObject->value == INVALID_HANDLE_VALUE || generation_ == UINT64_MAX) return;
+        const auto current = D4ActionSelectionFor(result_, *index, generation_, GetCurrentProcessId(),
+            Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS, D4HandleActionRequested());
+        if (!current || current->process != observed.process || current->file != observed.file ||
+            current->generation != observed.generation) return;
+        if (thread_.joinable()) thread_.join();
+        InterlockedExchange(&stop_, 0);
+        auto selection = observed;
+        selection.generation = ++generation_;
+        busy_ = d3Busy_ = true;
+        d3Executing_ = d4Executing_ = true;
+        d3PreviousStatus_ = statusKind_;
+        statusKind_ = StatusKind::ReviewingClose;
+        RenderStatus();
+        UpdateButtons();
+        const DWORD timerError = ArmTimer(kCompletionTimer, 200);
+        if (timerError) {
+            PendingD3Review failed{};
+            failed.purpose = D3ReviewPurpose::D4Confirmed;
+            failed.d4Selection = selection;
+            failed.d4Close = {D4CloseStatus::Refused, timerError, 0};
+            FinishD3Review(failed);
+            return;
+        }
+        const HWND destination = window_;
+        const bool sessionOptIn = sessionHandleClose_;
+        try {
+            thread_ = std::thread([this, destination, path = selected_, image = result_.hits[*index].image,
+                                   selection, confirmedObject = std::move(confirmedObject), started, sessionOptIn]() {
+                D4CloseResult outcome{};
+                try {
+                    outcome = RunConfirmedD4Close(path, selection, image, confirmedObject,
+                                                  sessionOptIn, started, &stop_);
+                }
+                catch (const std::bad_alloc&) { outcome = {D4CloseStatus::Refused, ERROR_NOT_ENOUGH_MEMORY, 0}; }
+                catch (...) {}
+                {
+                    PendingD3Review pending{};
+                    pending.purpose = D3ReviewPurpose::D4Confirmed;
+                    pending.d4Selection = selection;
+                    pending.d4Close = outcome;
+                    std::lock_guard<std::mutex> lock(resultMutex_);
+                    pendingD3Review_.Publish(selection.generation, std::move(pending));
+                }
+                PostMessageW(destination, kResultMessage, static_cast<WPARAM>(selection.generation), 0);
+            });
+        } catch (...) {
+            PendingD3Review failed{};
+            failed.purpose = D3ReviewPurpose::D4Confirmed;
+            failed.d4Selection = selection;
+            failed.d4Close = {D4CloseStatus::Refused, ERROR_GEN_FAILURE, 0};
+            FinishD3Review(failed);
+        }
+    }
     void DrainCompletion() {
         if (!busy_) return;
         uint32_t error = 0;
@@ -1119,6 +1451,8 @@ class App {
         waiting_ = false;
         KillTimer(window_, kWaitTimer);
         selected_ = path;
+        d4PostActionPath_.clear();
+        d4PostActionIdentity_.reset();
         result_ = {};
         deleteProbe_ = {};
         hadMatches_ = false;
@@ -1517,6 +1851,10 @@ class App {
         AppendMenuW(menu, MF_STRING | (RevealPathEligible(selected_) &&
             D4ReviewSelectionFor(result_, *index, generation_, GetCurrentProcessId(), Ordinary()) ? MF_ENABLED : MF_GRAYED),
             kD4Review, Text(L"Review file handles (read-only)…", L"Проверить дескрипторы файла…"));
+        AppendMenuW(menu, MF_STRING | (RevealPathEligible(selected_) && D4HandleActionRequested() &&
+            D4ActionSelectionFor(result_, *index, generation_, GetCurrentProcessId(),
+                Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS, D4HandleActionRequested()) ? MF_ENABLED : MF_GRAYED),
+            kD4Close, Text(L"Close selected file handle… (expert)", L"Закрыть выбранный дескриптор файла… (эксперт)"));
         SetMenuDefaultItem(menu, kProcessDetails, FALSE);
         settingsOpen_ = true;
         const UINT action = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
@@ -1530,8 +1868,9 @@ class App {
         else if (action == kD3Review) StartD3Review(row);
         else if (action == kD3Force) StartD3Review(row, D3ReviewPurpose::ForcePreflight);
         else if (action == kD4Review) StartD3Review(row, D3ReviewPurpose::HandleDiagnostic);
+        else if (action == kD4Close) StartD4Preflight(row);
     }
-    void Elevate(bool diagnosticReview = false) {
+    void Elevate(bool diagnosticReview = false, bool freshSelection = false) {
         if (busy_ || settingsOpen_ || (diagnosticReview && waiting_) ||
             !Ordinary() || RequireOrdinaryToken() != ERROR_SUCCESS) return;
         std::wstring exe(32768, L'\0');
@@ -1546,7 +1885,8 @@ class App {
             return;
         }
         exe.resize(n);
-        const auto quoted = selected_.empty() ? std::wstring(L"--show") : L"--file " + QuoteArgument(selected_);
+        const auto quoted = (selected_.empty() || freshSelection) ? std::wstring(L"--show") :
+            L"--file " + QuoteArgument(selected_);
         SHELLEXECUTEINFOW info{};
         info.cbSize = sizeof(info);
         info.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -1692,8 +2032,10 @@ class App {
         if (settingsOpen_ || d3Executing_) return;
         settingsOpen_ = true;
         const auto previous = LoadPreferences();
+        const bool previousSessionHandleClose = sessionHandleClose_;
         preferences_.waitNotifications = previous.waitNotifications;
         preferences_.forceClose = previous.forceClose;
+        preferences_.handleClose = sessionHandleClose_;
         ApplyAppearance(previous);
         const bool saved = ShowSettingsDialog(instance_, window_, preferences_, readOnly, PreviewAppearance, this);
         settingsOpen_ = false;
@@ -1701,6 +2043,8 @@ class App {
         const auto next = saved ? LoadPreferences() : previous;
         preferences_.waitNotifications = next.waitNotifications;
         preferences_.forceClose = next.forceClose;
+        sessionHandleClose_ = saved ? preferences_.handleClose : previousSessionHandleClose;
+        preferences_.handleClose = sessionHandleClose_;
         ApplyAppearance(next);
         // Integration actions are immediate and independent of Save/Cancel.
         bool registered = false;
@@ -2795,7 +3139,10 @@ private:
                 if (current != preferences_) {
                     preferences_.waitNotifications = current.waitNotifications;
                     preferences_.forceClose = current.forceClose;
-                    if (!current.forceClose && d3Executing_) InterlockedExchange(&stop_, 1);
+                    preferences_.handleClose = sessionHandleClose_;
+                    if ((d4Executing_ && !sessionHandleClose_) ||
+                        (!d4Executing_ && d3Executing_ && !current.forceClose))
+                        InterlockedExchange(&stop_, 1);
                     ApplyAppearance(current);
                 }
             }

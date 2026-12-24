@@ -69,6 +69,15 @@ public:
     ~Handle() { if (h_ && h_ != INVALID_HANDLE_VALUE) CloseHandle(h_); }
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
+    Handle(Handle&& other) noexcept : h_(other.h_) { other.h_ = nullptr; }
+    Handle& operator=(Handle&& other) noexcept {
+        if (this != &other) {
+            if (h_ && h_ != INVALID_HANDLE_VALUE) CloseHandle(h_);
+            h_ = other.h_;
+            other.h_ = nullptr;
+        }
+        return *this;
+    }
     HANDLE get() const { return h_; }
     bool good() const { return h_ && h_ != INVALID_HANDLE_VALUE; }
 };
@@ -188,6 +197,63 @@ int HoldMappedFile(const wchar_t* filename, const wchar_t* ready, const wchar_t*
     const Handle stopEvent(OpenEventW(SYNCHRONIZE, FALSE, stop));
     if (!readyEvent.good() || !stopEvent.good() || !SetEvent(readyEvent.get())) return 6;
     return WaitForSingleObject(stopEvent.get(), 120000) == WAIT_OBJECT_0 ? 0 : 7;
+}
+
+int D4HoldSameTwo(const wchar_t* filename, const wchar_t* ready, const wchar_t* stop) {
+    const DWORD shares = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const Handle first(CreateFileW(filename, GENERIC_READ, shares, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    const Handle second(CreateFileW(filename, GENERIC_READ, shares, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    const Handle readyEvent(OpenEventW(EVENT_MODIFY_STATE, FALSE, ready));
+    const Handle stopEvent(OpenEventW(SYNCHRONIZE, FALSE, stop));
+    if (!first.good() || !second.good() || !readyEvent.good() || !stopEvent.good() ||
+        !SetEvent(readyEvent.get())) return 3;
+    return WaitForSingleObject(stopEvent.get(), 300000) == WAIT_OBJECT_0 ? 0 : 4;
+}
+
+int D4HoldNonFile(const wchar_t* ready, const wchar_t* stop) {
+    const Handle readyEvent(OpenEventW(EVENT_MODIFY_STATE, FALSE, ready));
+    const Handle stopEvent(OpenEventW(SYNCHRONIZE, FALSE, stop));
+    if (!readyEvent.good() || !stopEvent.good() || !SetEvent(readyEvent.get())) return 3;
+    return WaitForSingleObject(stopEvent.get(), 300000) == WAIT_OBJECT_0 ? 0 : 4;
+}
+
+int D4HoldSwitch(const wchar_t* mode, const wchar_t* target, const wchar_t* other,
+                 const wchar_t* ready, const wchar_t* switchName, const wchar_t* released,
+                 const wchar_t* stop) {
+    const DWORD shares = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    struct Raw {
+        HANDLE value = nullptr;
+        ~Raw() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+    };
+    Raw targetFile{CreateFileW(target, GENERIC_READ, shares, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+    const Handle readyEvent(OpenEventW(EVENT_MODIFY_STATE, FALSE, ready));
+    const Handle switchEvent(OpenEventW(SYNCHRONIZE, FALSE, switchName));
+    const Handle releasedEvent(OpenEventW(EVENT_MODIFY_STATE, FALSE, released));
+    const Handle stopEvent(OpenEventW(SYNCHRONIZE, FALSE, stop));
+    if (!targetFile.value || targetFile.value == INVALID_HANDLE_VALUE ||
+        !readyEvent.good() || !switchEvent.good() ||
+        !releasedEvent.good() || !stopEvent.good() || !SetEvent(readyEvent.get())) return 3;
+    if (WaitForSingleObject(switchEvent.get(), 30000) != WAIT_OBJECT_0) return 4;
+    const HANDLE oldSlot = targetFile.value;
+    targetFile.value = nullptr;
+    if (!CloseHandle(oldSlot)) return 5;
+    const bool same = lstrcmpW(mode, L"same") == 0;
+    const wchar_t* reopenPath = same ? target : other;
+    Raw replacement;
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        HANDLE raw = CreateFileW(reopenPath, GENERIC_READ, shares, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (!raw || raw == INVALID_HANDLE_VALUE) return 6;
+        if (raw == oldSlot) { replacement.value = raw; break; }
+        if (!CloseHandle(raw)) return 7;
+    }
+    if (replacement.value != oldSlot) return 9;
+    if (!SetEvent(releasedEvent.get())) return 8;
+    const DWORD waited = WaitForSingleObject(stopEvent.get(), 30000);
+    return waited == WAIT_OBJECT_0 ? 0 : 9;
 }
 
 void OwnedMappedPathTests() {
@@ -909,6 +975,513 @@ void D3OwnedExecutionTests(bool requireOrdinary) {
     D3OwnedExecutionFixture(requireOrdinary, true);
     if (failures == before) D3OwnedExecutionFixture(requireOrdinary, false);
 }
+struct D4FixtureEvents {
+    Handle ready, switchEvent, released, stop;
+};
+bool D4MakeEvents(const std::wstring& prefix, D4FixtureEvents& events) {
+    const auto make = [](const std::wstring& name) {
+        return Handle(CreateEventW(nullptr, TRUE, FALSE, name.c_str()));
+    };
+    events.ready = make(prefix + L"-ready");
+    events.switchEvent = make(prefix + L"-switch");
+    events.released = make(prefix + L"-released");
+    events.stop = make(prefix + L"-stop");
+    return events.ready.good() && events.switchEvent.good() && events.released.good() && events.stop.good();
+}
+bool D4Launch(const std::wstring& exe, const std::wstring& arguments, Child& child,
+              PSECURITY_DESCRIPTOR processDescriptor = nullptr) {
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    SECURITY_ATTRIBUTES sa{sizeof(sa), processDescriptor, FALSE};
+    std::wstring command = lockpeek::QuoteArgument(exe) + L" " + arguments;
+    const BOOL launched = CreateProcessW(exe.c_str(), command.data(),
+        processDescriptor ? &sa : nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+        nullptr, nullptr, &si, &pi);
+    if (!launched) return false;
+    child.p = pi.hProcess;
+    child.t = pi.hThread;
+    child.pid = pi.dwProcessId;
+    return true;
+}
+bool D4CaptureSelection(Child& child, const std::wstring& path, lockpeek::D4Selection& selection,
+                        std::wstring& image) {
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(child.p, &creation, &exit, &kernel, &user)) return false;
+    image.assign(32768, L'\0');
+    DWORD length = static_cast<DWORD>(image.size());
+    if (!QueryFullProcessImageNameW(child.p, 0, image.data(), &length) ||
+        !length || length >= image.size()) return false;
+    image.resize(length);
+    const Handle file(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    FILE_ID_INFO native{};
+    if (!file.good() || !GetFileInformationByHandleEx(file.get(), FileIdInfo, &native, sizeof(native)))
+        return false;
+    ULARGE_INTEGER stamp{};
+    stamp.LowPart = creation.dwLowDateTime;
+    stamp.HighPart = creation.dwHighDateTime;
+    selection.process = {child.pid, stamp.QuadPart};
+    selection.file = {native.VolumeSerialNumber, {}};
+    std::memcpy(selection.file.fileId.data(), native.FileId.Identifier, selection.file.fileId.size());
+    selection.generation = 1;
+    selection.slot = 0;
+    return true;
+}
+bool D4StopChild(Child& child, const Handle& stop) {
+    if (!child.p) return true;
+    if (!SetEvent(stop.get())) return false;
+    DWORD code = 0;
+    return WaitForSingleObject(child.p, 10000) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(child.p, &code) && code == 0;
+}
+bool D4TargetIdentity(const std::wstring& path, lockpeek::TargetIdentity& identity) {
+    const Handle file(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    FILE_ID_INFO native{};
+    if (!file.good() || !GetFileInformationByHandleEx(file.get(), FileIdInfo, &native, sizeof(native)))
+        return false;
+    identity = {native.VolumeSerialNumber, {}};
+    std::memcpy(identity.fileId.data(), native.FileId.Identifier, identity.fileId.size());
+    return true;
+}
+void D4OwnedExecutionTests(bool requireOrdinary) {
+    using namespace lockpeek;
+    if (QueryTokenMode().mode != TokenMode::Ordinary) {
+        std::puts("D4 OWNED EXECUTION NOT RUN: ordinary non-elevated context required");
+        if (requireOrdinary) Check(false, "D4 ordinary acceptance requires ordinary context");
+        return;
+    }
+    wchar_t directory[MAX_PATH]{}, rawData[MAX_PATH]{}, rawControl[MAX_PATH]{};
+    const DWORD length = GetTempPathW(MAX_PATH, directory);
+    if (!length || length >= MAX_PATH || !GetTempFileNameW(directory, L"lpd", 0, rawData) ||
+        !GetTempFileNameW(directory, L"lpd", 0, rawControl)) {
+        Check(false, "create owned D4 disposable files"); return;
+    }
+    struct D4Cleanup {
+        std::wstring data, control, exe;
+        ~D4Cleanup() {
+            if (!exe.empty()) Check(DeleteFileW(exe.c_str()) != FALSE, "remove owned D4 executable copy");
+            if (!control.empty()) Check(DeleteFileW(control.c_str()) != FALSE, "remove owned D4 control file");
+            if (!data.empty()) Check(DeleteFileW(data.c_str()) != FALSE, "remove owned D4 data file");
+        }
+    } files{rawData, rawControl, {}};
+    const std::wstring exe = files.data + L"-d4.exe";
+    if (!CopyFileW(Self().c_str(), exe.c_str(), TRUE)) {
+        Check(false, "copy owned D4 fixture executable"); return;
+    }
+    files.exe = exe;
+    TargetIdentity expected{}, controlId{};
+    if (!D4TargetIdentity(files.data, expected) || !D4TargetIdentity(files.control, controlId) ||
+        expected == controlId) {
+        Check(false, "capture owned D4 file identity"); return;
+    }
+    int index = 0;
+    const auto prefix = [&] {
+        return std::wstring(L"Local\\LockPeekD4-") + std::to_wstring(GetCurrentProcessId()) +
+            L"-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(++index);
+    };
+    // Success path, default-off, cancellation, expiry, stale and wrong-file refusals.
+    {
+        const auto eventsPrefix = prefix();
+        D4FixtureEvents ev{};
+        Check(D4MakeEvents(eventsPrefix, ev), "create owned D4 success fixture events");
+        Child child;
+        const bool launched = D4Launch(exe, L"--hold " + QuoteArgument(files.data) + L" " +
+            QuoteArgument(eventsPrefix + L"-ready") + L" " + QuoteArgument(eventsPrefix + L"-stop"), child);
+        Check(launched, "launch owned D4 single-handle child");
+        const bool ready = launched && WaitForSingleObject(ev.ready.get(), 10000) == WAIT_OBJECT_0;
+        Check(ready, "owned D4 single-handle child signals ready");
+        D4Selection base{};
+        std::wstring image;
+        const bool captured = ready && D4CaptureSelection(child, files.data, base, image);
+        Check(captured, "capture owned D4 single-handle selection");
+        if (captured) {
+            const auto preflight = RunIsolatedD4Preflight(files.data, base, image, nullptr);
+            Check(preflight.status == D4ReviewStatus::Eligible && !preflight.error && preflight.slot &&
+                  ValidScopedHolderObservation(preflight.scope, true) && preflight.scope.matches == 1 &&
+                  preflight.scope.sameObjectMatches == 1 && !preflight.scope.objectRecheckFailed,
+                  "D4 owned preflight identifies one exact regular-file handle");
+            std::printf("D4 OWNED preflight status=%u slot=%llX matches=%u uncertain=%u\n",
+                static_cast<unsigned>(preflight.status), static_cast<unsigned long long>(preflight.slot),
+                preflight.scope.matches, preflight.scope.uncertain);
+            if (preflight.status == D4ReviewStatus::Eligible) {
+                auto selected = base;
+                selected.slot = preflight.slot;
+                const auto alive = [&] { return WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT; };
+                const auto off = RunConfirmedD4Close(files.data, selected, image, preflight.retained,
+                    false, GetTickCount64(), nullptr);
+                Check(off.status == D4CloseStatus::Refused && off.error == ERROR_ACCESS_DENIED &&
+                      off.sourceCloseCalls == 0 && alive(),
+                      "D4 default-off session refuses without source-close call");
+                volatile LONG canceled = 1;
+                const auto killed = RunConfirmedD4Close(files.data, selected, image, preflight.retained,
+                    true, GetTickCount64(), &canceled);
+                Check(killed.status == D4CloseStatus::Canceled && killed.sourceCloseCalls == 0 && alive(),
+                      "D4 cancellation refuses without source-close call");
+                const auto now = GetTickCount64();
+                const auto expired = now > 30001 ? now - 30001 : 0;
+                const auto staleConfirmation = RunConfirmedD4Close(files.data, selected, image,
+                    preflight.retained, true, expired, nullptr);
+                Check(staleConfirmation.status == D4CloseStatus::Canceled &&
+                      staleConfirmation.sourceCloseCalls == 0 && alive(),
+                      "D4 expired or invalid confirmation refuses without source-close call");
+                auto changedProcess = selected;
+                ++changedProcess.process.creation;
+                const auto processRefusal = RunConfirmedD4Close(files.data, changedProcess, image,
+                    preflight.retained, true, now, nullptr);
+                Check(processRefusal.status == D4CloseStatus::Refused &&
+                      processRefusal.sourceCloseCalls == 0 && alive(),
+                      "D4 stale owned process identity refuses without source-close call");
+                auto changedSlot = selected;
+                changedSlot.slot += 4;
+                const auto slotRefusal = RunConfirmedD4Close(files.data, changedSlot, image,
+                    preflight.retained, true, now, nullptr);
+                Check(slotRefusal.status == D4CloseStatus::Refused &&
+                      slotRefusal.sourceCloseCalls == 0 && alive(),
+                      "D4 mismatched or stale slot refuses without source-close call");
+                auto wrongFile = selected;
+                wrongFile.file = controlId;
+                const auto fileRefusal = RunConfirmedD4Close(files.data, wrongFile, image,
+                    preflight.retained, true, now, nullptr);
+                Check(fileRefusal.status == D4CloseStatus::Refused &&
+                      fileRefusal.sourceCloseCalls == 0 && alive(),
+                      "D4 wrong-file selection refuses without source-close call");
+                const auto result = RunConfirmedD4Close(files.data, selected, image,
+                    preflight.retained, true, now, nullptr);
+                Check(result.status == D4CloseStatus::ClosedExpected && result.error == ERROR_SUCCESS &&
+                      result.sourceCloseCalls == 1 && result.apiSuccess && result.returnedExpectedObject &&
+                      alive(), "D4 single owned source-close reports API success and expected object");
+                Check(result.slotAfter == D4SlotAfter::Absent,
+                      "D4 owned source slot observed absent after source closure");
+                const auto after = RunIsolatedD4Preflight(files.data, base, image, nullptr);
+                Check(after.status == D4ReviewStatus::NoHandle && alive(),
+                      "D4 fresh preflight observes no remaining matching owned handle");
+                Check(D4StopChild(child, ev.stop), "D4 owned child remains alive after close and exits cooperatively");
+                const auto scan = RunIsolatedScan(files.data, nullptr);
+                bool selectedObserved = false;
+                for (const auto& hit : scan.hits)
+                    if (hit.pid == selected.process.pid && hit.creation == selected.process.creation)
+                        selectedObserved = true;
+                Check(!scan.win32Error && !scan.ntstatus && !scan.timeout && !scan.canceled &&
+                      scan.targetIdentityAvailable && scan.targetVolume == expected.volume &&
+                      scan.targetFileId == expected.fileId && !selectedObserved,
+                      "D4 exact-file rescan observes no match for the closed owned handle");
+            }
+        } else {
+            Check(false, "capture owned D4 process/file selection");
+        }
+        if (child.p) { SetEvent(ev.stop.get()); WaitForSingleObject(child.p, 10000); }
+    }
+    // Non-file and ambiguous two-handle fixtures: zero calls.
+    {
+        const auto eventsPrefix = prefix();
+        D4FixtureEvents ev{};
+        D4MakeEvents(eventsPrefix, ev);
+        Child child;
+        const bool launched = D4Launch(exe, L"--d4-hold-none " +
+            QuoteArgument(eventsPrefix + L"-ready") + L" " + QuoteArgument(eventsPrefix + L"-stop"), child);
+        Check(launched, "launch owned D4 non-file fixture");
+        const bool ready = launched && WaitForSingleObject(ev.ready.get(), 10000) == WAIT_OBJECT_0;
+        Check(ready, "owned D4 non-file fixture signals ready");
+        D4Selection base{};
+        std::wstring image;
+        const bool captured = ready && D4CaptureSelection(child, files.data, base, image);
+        Check(captured, "capture owned D4 non-file selection");
+        if (captured) {
+            const auto preflight = RunIsolatedD4Preflight(files.data, base, image, nullptr);
+            Check(preflight.status == D4ReviewStatus::NoHandle && !preflight.slot,
+                  "D4 owned non-file-only process has no matching regular-file handle");
+            auto selected = base;
+            selected.slot = 4;
+            const auto refused = RunConfirmedD4Close(files.data, selected, image, nullptr, true, GetTickCount64(), nullptr);
+            Check(refused.status == D4CloseStatus::Refused && refused.sourceCloseCalls == 0,
+                  "D4 non-file target refuses without source-close call");
+        }
+        Check(D4StopChild(child, ev.stop), "D4 non-file owned child exits cooperatively");
+    }
+    {
+        const auto eventsPrefix = prefix();
+        D4FixtureEvents ev{};
+        D4MakeEvents(eventsPrefix, ev);
+        Child child;
+        const bool launched = D4Launch(exe, L"--d4-hold-two " + QuoteArgument(files.data) + L" " +
+            QuoteArgument(eventsPrefix + L"-ready") + L" " + QuoteArgument(eventsPrefix + L"-stop"), child);
+        Check(launched, "launch owned D4 ambiguous two-handle fixture");
+        const bool ready = launched && WaitForSingleObject(ev.ready.get(), 10000) == WAIT_OBJECT_0;
+        Check(ready, "owned D4 ambiguous fixture signals ready");
+        D4Selection base{};
+        std::wstring image;
+        const bool captured = ready && D4CaptureSelection(child, files.data, base, image);
+        Check(captured, "capture owned D4 ambiguous selection");
+        if (captured) {
+            const auto preflight = RunIsolatedD4Preflight(files.data, base, image, nullptr);
+            Check(preflight.status == D4ReviewStatus::AmbiguousHandles,
+                  "D4 same File ID with distinct objects is ambiguous and refused");
+            auto selected = base;
+            selected.slot = 4;
+            const auto refused = RunConfirmedD4Close(files.data, selected, image, nullptr, true, GetTickCount64(), nullptr);
+            Check(refused.status == D4CloseStatus::Refused && refused.sourceCloseCalls == 0 &&
+                  WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
+                  "D4 ambiguous selected objects refuse without source-close call");
+        }
+        Check(D4StopChild(child, ev.stop), "D4 two-handle owned child exits cooperatively");
+    }
+    // Role exclusion: child uses the same executable image as the review worker.
+    {
+        const auto eventsPrefix = prefix();
+        D4FixtureEvents ev{};
+        D4MakeEvents(eventsPrefix, ev);
+        Child child;
+        const bool launched = D4Launch(Self(), L"--hold " + QuoteArgument(files.data) + L" " +
+            QuoteArgument(eventsPrefix + L"-ready") + L" " + QuoteArgument(eventsPrefix + L"-stop"), child);
+        Check(launched, "launch owned D4 role-exclusion fixture");
+        const bool ready = launched && WaitForSingleObject(ev.ready.get(), 10000) == WAIT_OBJECT_0;
+        Check(ready, "owned D4 role-exclusion fixture signals ready");
+        D4Selection base{};
+        std::wstring image;
+        const bool captured = ready && D4CaptureSelection(child, files.data, base, image);
+        Check(captured, "capture owned D4 role-exclusion selection");
+        if (captured) {
+            const auto preflight = RunIsolatedD4Preflight(files.data, base, image, nullptr);
+            Check(preflight.status == D4ReviewStatus::Excluded,
+                  "D4 own-image role exclusion refuses the owned copied process");
+            auto selected = base;
+            selected.slot = 4;
+            const auto refused = RunConfirmedD4Close(files.data, selected, image, nullptr, true, GetTickCount64(), nullptr);
+            Check(refused.status == D4CloseStatus::Refused && refused.sourceCloseCalls == 0 &&
+                  WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
+                  "D4 role refusal issues no source-close call");
+        }
+        Check(D4StopChild(child, ev.stop), "D4 role-refused owned child exits cooperatively");
+    }
+    // Access-denied fixture offers only fresh diagnostic UAC and issues no call.
+    {
+        HANDLE tokenRaw = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tokenRaw)) {
+            const Handle token(tokenRaw);
+            alignas(TOKEN_USER) std::array<std::byte, 512> userBytes{};
+            DWORD used = 0;
+            LPWSTR sidString = nullptr;
+            if (GetTokenInformation(token.get(), TokenUser, userBytes.data(),
+                    static_cast<DWORD>(userBytes.size()), &used) && used >= sizeof(TOKEN_USER)) {
+                TOKEN_USER user{};
+                std::memcpy(&user, userBytes.data(), sizeof(user));
+                if (ConvertSidToStringSidW(user.User.Sid, &sidString)) {
+                    const std::wstring allow = std::wstring(L"(A;;GA;;;") + sidString + L")";
+                    const std::wstring denied = L"D:P(D;;0x0040;;;WD)" + allow;
+                    LocalFree(sidString);
+                    PSECURITY_DESCRIPTOR descriptor = nullptr;
+                    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(denied.c_str(),
+                            SDDL_REVISION_1, &descriptor, nullptr)) {
+                        const auto eventsPrefix = prefix();
+                        D4FixtureEvents ev{};
+                        D4MakeEvents(eventsPrefix, ev);
+                        Child child;
+                        const bool launched = D4Launch(exe, L"--hold " + QuoteArgument(files.data) + L" " +
+                            QuoteArgument(eventsPrefix + L"-ready") + L" " + QuoteArgument(eventsPrefix + L"-stop"),
+                            child, descriptor);
+                        Check(launched, "launch owned D4 access-denied fixture");
+                        LocalFree(descriptor);
+                        D4Selection base{};
+                        std::wstring image;
+                        const bool ready = launched && WaitForSingleObject(ev.ready.get(), 10000) == WAIT_OBJECT_0;
+                        Check(ready, "owned D4 access-denied fixture signals ready");
+                        const bool captured = ready && D4CaptureSelection(child, files.data, base, image);
+                        Check(captured, "capture owned D4 access-denied selection");
+                        if (captured) {
+                            const auto preflight = RunIsolatedD4Preflight(files.data, base, image, nullptr);
+                            Check(preflight.status == D4ReviewStatus::ActionAccessDenied &&
+                                  D4ActionElevationOffer(preflight) &&
+                                  WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
+                                  "D4 insufficient duplicate rights offers explicit fresh UAC without replay");
+                            auto selected = base;
+                            selected.slot = 4;
+                            const auto refused = RunConfirmedD4Close(files.data, selected, image, nullptr, true,
+                                GetTickCount64(), nullptr);
+                            Check(refused.status == D4CloseStatus::Refused && refused.sourceCloseCalls == 0,
+                                  "D4 access-denied candidate refuses without source-close call");
+                        }
+                        Check(D4StopChild(child, ev.stop), "D4 access-denied owned child exits cooperatively");
+                    }
+                }
+            }
+        }
+    }
+    // API failure with no retry; classify actual source-slot side effect.
+    {
+        const auto eventsPrefix = prefix();
+        D4FixtureEvents ev{};
+        D4MakeEvents(eventsPrefix, ev);
+        Child child;
+        const bool launched = D4Launch(exe, L"--hold " + QuoteArgument(files.data) + L" " +
+            QuoteArgument(eventsPrefix + L"-ready") + L" " + QuoteArgument(eventsPrefix + L"-stop"), child);
+        Check(launched, "launch owned D4 API-failure fixture");
+        const bool ready = launched && WaitForSingleObject(ev.ready.get(), 10000) == WAIT_OBJECT_0;
+        Check(ready, "owned D4 API-failure fixture signals ready");
+        D4Selection base{};
+        std::wstring image;
+        const bool captured = ready && D4CaptureSelection(child, files.data, base, image);
+        Check(captured, "capture owned D4 API-failure selection");
+        if (captured) {
+            const auto preflight = RunIsolatedD4Preflight(files.data, base, image, nullptr);
+            if (preflight.status == D4ReviewStatus::Eligible) {
+                auto selected = base;
+                selected.slot = preflight.slot;
+                const Handle nonProcess(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+                const auto failed = RunOwnedD4CloseFixture(child.p, files.data, selected, preflight.retained, image, nullptr,
+                    GetTickCount64(), nullptr, nullptr, nonProcess.get());
+                std::printf("D4 OWNED API FAILURE status=%u error=%lu calls=%u api=%d slotAfter=%u\n",
+                    static_cast<unsigned>(failed.status), failed.error, failed.sourceCloseCalls,
+                    failed.apiSuccess ? 1 : 0, static_cast<unsigned>(failed.slotAfter));
+                Check(failed.sourceCloseCalls == 1 && !failed.apiSuccess &&
+                      failed.status == D4CloseStatus::RequestFailedUncertain &&
+                      WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
+                      "D4 API failure is reported as uncertain with exactly one call and no retry");
+                Check(failed.slotAfter != D4SlotAfter::NotObserved,
+                      "D4 API failure observes actual source slot state instead of assuming no side effect");
+                if (failed.slotAfter == D4SlotAfter::Absent) {
+                    const auto again = RunConfirmedD4Close(files.data, selected, image, preflight.retained, true,
+                        GetTickCount64(), nullptr);
+                    Check(again.status == D4CloseStatus::Refused && again.sourceCloseCalls == 0,
+                          "D4 failure after side effect is never retried automatically");
+                }
+            } else {
+                Check(false, "D4 API failure fixture requires eligible owned handle");
+            }
+        }
+        Check(D4StopChild(child, ev.stop), "D4 API-failure owned child remains alive and exits cooperatively");
+    }
+    // Same File ID, exact reused slot, different object before the second
+    // preflight: the confirmation must remain pinned to the original object.
+    {
+        const auto eventsPrefix = prefix();
+        D4FixtureEvents ev{};
+        Check(D4MakeEvents(eventsPrefix, ev), "create same-file preconfirmation fixture events");
+        Child child;
+        const bool launched = D4Launch(exe, L"--d4-hold-switch same " + QuoteArgument(files.data) + L" " +
+            QuoteArgument(files.data) + L" " + QuoteArgument(eventsPrefix + L"-ready") + L" " +
+            QuoteArgument(eventsPrefix + L"-switch") + L" " + QuoteArgument(eventsPrefix + L"-released") + L" " +
+            QuoteArgument(eventsPrefix + L"-stop"), child);
+        Check(launched, "launch same-file preconfirmation switch fixture");
+        const bool ready = launched && WaitForSingleObject(ev.ready.get(), 10000) == WAIT_OBJECT_0;
+        Check(ready, "same-file preconfirmation fixture signals ready");
+        D4Selection base{};
+        std::wstring image;
+        const bool captured = ready && D4CaptureSelection(child, files.data, base, image);
+        Check(captured, "capture same-file preconfirmation selection");
+        if (captured) {
+            const auto original = RunIsolatedD4Preflight(files.data, base, image, nullptr);
+            Check(original.status == D4ReviewStatus::Eligible && original.retained && original.slot,
+                  "same-file preconfirmation original handle is eligible and retained");
+            if (original.status == D4ReviewStatus::Eligible && original.retained && original.slot) {
+                Check(SetEvent(ev.switchEvent.get()) &&
+                      WaitForSingleObject(ev.released.get(), 10000) == WAIT_OBJECT_0,
+                      "owned fixture closes and reopens the same File ID into the exact prior slot");
+                const auto replacement = RunIsolatedD4Preflight(files.data, base, image, nullptr);
+                Check(replacement.status == D4ReviewStatus::Eligible && replacement.retained &&
+                      replacement.slot == original.slot &&
+                      !D4SameRetainedObjectForTest(original.retained->value, replacement.retained->value),
+                      "fixture proves same File ID and reused slot now refer to a different kernel object");
+                auto selected = base;
+                selected.slot = original.slot;
+                const auto refused = RunConfirmedD4Close(files.data, selected, image, original.retained,
+                    true, GetTickCount64(), nullptr);
+                Check(refused.status == D4CloseStatus::Refused && refused.sourceCloseCalls == 0 &&
+                      WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
+                      "same-File-ID slot replacement before confirmation refuses with zero source-close calls");
+            }
+        }
+        Check(D4StopChild(child, ev.stop), "same-file preconfirmation fixture exits cooperatively");
+    }
+    // Same File ID/different object replaced at action boundary is reported, not hidden.
+    {
+        const auto eventsPrefix = prefix();
+        D4FixtureEvents ev{};
+        D4MakeEvents(eventsPrefix, ev);
+        Child child;
+        const bool launched = D4Launch(exe, L"--d4-hold-switch same " + QuoteArgument(files.data) + L" " +
+            QuoteArgument(files.data) + L" " + QuoteArgument(eventsPrefix + L"-ready") + L" " +
+            QuoteArgument(eventsPrefix + L"-switch") + L" " + QuoteArgument(eventsPrefix + L"-released") +
+            L" " + QuoteArgument(eventsPrefix + L"-stop"), child);
+        Check(launched, "launch owned D4 same-File-ID boundary fixture");
+        const bool ready = launched && WaitForSingleObject(ev.ready.get(), 10000) == WAIT_OBJECT_0;
+        Check(ready, "owned D4 same-File-ID boundary fixture signals ready");
+        D4Selection base{};
+        std::wstring image;
+        const bool captured = ready && D4CaptureSelection(child, files.data, base, image);
+        Check(captured, "capture owned D4 same-File-ID boundary selection");
+        if (captured) {
+            const auto preflight = RunIsolatedD4Preflight(files.data, base, image, nullptr);
+            if (preflight.status == D4ReviewStatus::Eligible) {
+                auto selected = base;
+                selected.slot = preflight.slot;
+                struct Boundary { HANDLE switchEvent, released; };
+                Boundary boundary{ev.switchEvent.get(), ev.released.get()};
+                const auto replaceAtBoundary = [](void* context) -> bool {
+                    auto& b = *static_cast<Boundary*>(context);
+                    return SetEvent(b.switchEvent) &&
+                        WaitForSingleObject(b.released, 10000) == WAIT_OBJECT_0;
+                };
+                const auto mismatch = RunOwnedD4CloseFixture(child.p, files.data, selected, preflight.retained, image, nullptr,
+                    GetTickCount64(), replaceAtBoundary, &boundary);
+                std::printf("D4 OWNED BOUNDARY status=%u api=%d different=%d calls=%u slotAfter=%u\n",
+                    static_cast<unsigned>(mismatch.status), mismatch.apiSuccess ? 1 : 0,
+                    mismatch.returnedDifferentObject ? 1 : 0, mismatch.sourceCloseCalls,
+                    static_cast<unsigned>(mismatch.slotAfter));
+                Check(mismatch.sourceCloseCalls == 1 && mismatch.status == D4CloseStatus::ClosedObjectMismatch &&
+                      mismatch.returnedDifferentObject && mismatch.apiSuccess &&
+                      WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
+                      "D4 boundary slot replacement with same File ID reports wrong object without retry");
+            } else {
+                Check(false, "D4 boundary fixture requires eligible owned handle");
+            }
+        }
+        Check(D4StopChild(child, ev.stop), "D4 boundary owned child exits cooperatively");
+    }
+    // Stale slot reused by a different owned file between preflight and confirmation.
+    {
+        const auto eventsPrefix = prefix();
+        D4FixtureEvents ev{};
+        D4MakeEvents(eventsPrefix, ev);
+        Child child;
+        const bool launched = D4Launch(exe, L"--d4-hold-switch different " + QuoteArgument(files.data) + L" " +
+            QuoteArgument(files.control) + L" " + QuoteArgument(eventsPrefix + L"-ready") + L" " +
+            QuoteArgument(eventsPrefix + L"-switch") + L" " + QuoteArgument(eventsPrefix + L"-released") +
+            L" " + QuoteArgument(eventsPrefix + L"-stop"), child);
+        Check(launched, "launch owned D4 different-file slot-reuse fixture");
+        const bool ready = launched && WaitForSingleObject(ev.ready.get(), 10000) == WAIT_OBJECT_0;
+        Check(ready, "owned D4 different-file fixture signals ready");
+        D4Selection base{};
+        std::wstring image;
+        const bool captured = ready && D4CaptureSelection(child, files.data, base, image);
+        Check(captured, "capture owned D4 different-file selection");
+        if (captured) {
+            const auto preflight = RunIsolatedD4Preflight(files.data, base, image, nullptr);
+            if (preflight.status == D4ReviewStatus::Eligible) {
+                Check(SetEvent(ev.switchEvent.get()) &&
+                      WaitForSingleObject(ev.released.get(), 10000) == WAIT_OBJECT_0,
+                      "D4 owned child replaces selected file slot with a different owned file");
+                const auto replacement = RunIsolatedD4Preflight(files.data, base, image, nullptr);
+                Check(replacement.status == D4ReviewStatus::NoHandle,
+                      "different-file slot switch is observed before stale confirmation is refused");
+                auto selected = base;
+                selected.slot = preflight.slot;
+                // Pass the original retained object so the backend must detect that
+                // the slot now holds a different kernel object/file, rather than
+                // refusing trivially for the absence of a reference.
+                const auto refused = RunConfirmedD4Close(files.data, selected, image, preflight.retained, true,
+                    GetTickCount64(), nullptr);
+                Check(refused.status == D4CloseStatus::Refused && refused.sourceCloseCalls == 0 &&
+                      WaitForSingleObject(child.p, 0) == WAIT_TIMEOUT,
+                      "D4 stale or reused slot for a different file refuses without source-close call");
+            } else Check(false, "D4 different-file switch fixture requires eligible handle");
+        }
+        Check(D4StopChild(child, ev.stop), "D4 reused-slot owned child exits cooperatively");
+    }
+}
 void ServiceWireTests() {
     using namespace lockpeek;
     const std::array<ServiceIdentity, 2> request{{{42, 0x123456789abcdef0ULL}, {43, 7}}};
@@ -1464,6 +2037,56 @@ void UnitTests() {
         Check(d4Review && selection && d4Review->process == selection->process &&
               d4Review->file == selection->file && d4Review->generation == 7,
               "D4 complete ordinary selection supplies read-only review input only");
+        const auto d4Action = D4ActionSelectionFor(d4, 0, 7, 99, true, true);
+        Check(d4Action && d4Review && d4Action->process == d4Review->process &&
+              d4Action->file == d4Review->file && d4Action->generation == d4Review->generation &&
+              !d4Action->slot &&
+              !D4ActionSelectionFor(d4, 0, 7, 99, true, false) &&
+              !D4ActionSelectionFor(d4, 0, 7, 99, false, true),
+              "D4 action needs a separate ordinary session opt-in and starts without a slot");
+        {
+            auto incompleteStorage = std::make_unique<ScanResult>(d4);
+            auto& incomplete = *incompleteStorage;
+            incomplete.partial = true;
+            incomplete.inaccessible = 1;
+            const auto selectedOnly = D4ActionSelectionFor(incomplete, 0, 7, 99, true, true);
+            Check(DiagnosticIncomplete(incomplete) && selectedOnly && !selectedOnly->slot,
+                  "D4 preserves global partial state while requiring fresh selected-process preflight");
+        }
+        for (const auto flag : {&ScanResult::truncated, &ScanResult::timeout, &ScanResult::canceled}) {
+            auto refusedStorage = std::make_unique<ScanResult>(d4);
+            auto& refused = *refusedStorage;
+            refused.*flag = true;
+            Check(!D4ActionSelectionFor(refused, 0, 7, 99, true, true),
+                  "D4 action refuses truncated, timed-out or canceled source selection");
+        }
+        {
+            auto provisionalStorage = std::make_unique<ScanResult>(d4);
+            auto& provisional = *provisionalStorage;
+            provisional.provisional.push_back({42, 123, Match::FileId});
+            Check(!D4ActionSelectionFor(provisional, 0, 7, 99, true, true),
+                  "D4 action refuses provisional-only evidence");
+        }
+        if (d4Action) {
+            auto observed = *d4Action;
+            observed.slot = 0x1234;
+            const std::optional<D4Selection> current = *d4Action;
+            auto wrong = *d4Action;
+            ++wrong.process.creation;
+            Check(D4ConfirmationCurrent(observed, current, 100, 30100, true) &&
+                  !D4ConfirmationCurrent(observed, std::optional<D4Selection>{wrong}, 100, 101, true) &&
+                  !D4ConfirmationCurrent(observed, current, 100, 30101, true) &&
+                  !D4ConfirmationCurrent(observed, current, 100, 99, true) &&
+                  !D4ConfirmationCurrent(observed, current, 100, 101, false),
+                  "D4 confirmation binds the observed slot, current selection, expiry and session opt-in");
+        }
+        Check(D4ActionElevationOffer({D4ReviewStatus::ActionAccessDenied, ERROR_ACCESS_DENIED}) &&
+              !D4ActionElevationOffer({D4ReviewStatus::AccessDenied, ERROR_ACCESS_DENIED}) &&
+              !D4ActionElevationOffer({D4ReviewStatus::Excluded, ERROR_ACCESS_DENIED}) &&
+              !D4ActionElevationOffer({D4ReviewStatus::ActionAccessDenied, ERROR_GEN_FAILURE}) &&
+              !D4ActionElevationOffer({D4ReviewStatus::ActionAccessDenied, ERROR_ACCESS_DENIED,
+                  GetTickCount64(), 7, {1, 1, 0, 1}}),
+              "D4 offers fresh diagnostic UAC only for an unambiguous access-denied preflight");
         auto wrongProcess = d4Review, wrongFile = d4Review;
         if (wrongProcess) ++wrongProcess->process.creation;
         if (wrongFile) ++wrongFile->file.volume;
@@ -1667,6 +2290,7 @@ void UnitTests() {
         }
     }
     Check(lockpeek::DecodePreferences(0x40000) == Preferences{} &&
+          lockpeek::DecodePreferences(0x80000) == Preferences{} &&
           lockpeek::DecodePreferences(3) == Preferences{} &&
           lockpeek::DecodePreferences(0x0300) == Preferences{}, "invalid settings fall back to Auto");
     Check(lockpeek::DecodePreferences(0x10000).waitNotifications &&
@@ -1681,6 +2305,15 @@ void UnitTests() {
           lockpeek::DecodeLegacyPreferences(0x10000, true).waitNotifications &&
           lockpeek::DecodeLegacyPreferences(0x10000, false) == Preferences{},
           "D3 opt-in defaults off and legacy reserved bits cannot enable force close");
+    Check(!Preferences{}.handleClose &&
+          lockpeek::EncodePreferences({Language::English, Theme::Dark, false, false, true}) ==
+              lockpeek::EncodePreferences({Language::English, Theme::Dark, false, false, false}) &&
+          lockpeek::DecodePreferences(lockpeek::EncodePreferences(
+              {Language::English, Theme::Dark, false, false, true})) ==
+              Preferences{Language::English, Theme::Dark, false, false, false} &&
+          lockpeek::DecodeLegacyPreferences(0x40000, true) == Preferences{} &&
+          lockpeek::DecodeLegacyPreferences(0x20000, true) == Preferences{},
+          "D4 session opt-in is never encoded and old or reserved formats cannot enable it");
     Check(lockpeek::UseEnglish(Language::English, false) &&
           !lockpeek::UseEnglish(Language::Russian, true) &&
           lockpeek::UseEnglish(Language::Auto, true) &&
@@ -4795,12 +5428,25 @@ int wmain(int argc, wchar_t** argv) {
         return FolderEnumerationFixture(argv);
     if (argc == 7 && std::wstring_view(argv[1]) == L"--m4c-owned-c1") return M4CScopedChild(argv);
     if (argc == 8 && std::wstring_view(argv[1]) == L"--m4c-owned-d4") return M4DOwnedChild(argv);
+    if (argc == 5 && std::wstring_view(argv[1]) == L"--d4-hold-two")
+        return D4HoldSameTwo(argv[2], argv[3], argv[4]);
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--d4-hold-none")
+        return D4HoldNonFile(argv[2], argv[3]);
+    if (argc == 8 && std::wstring_view(argv[1]) == L"--d4-hold-switch")
+        return D4HoldSwitch(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
+    if (argc == 6 && std::wstring_view(argv[1]) == L"--d4-preflight-worker")
+        return lockpeek::RunD4PreflightWorker(argv[2], argv[3], argv[4], argv[5], {}, false);
+    if (argc == 7 && std::wstring_view(argv[1]) == L"--d4-pinned-preflight-worker")
+        return lockpeek::RunD4PreflightWorker(argv[2], argv[3], argv[4], argv[5], argv[6], true);
     if (argc == 2 && std::wstring_view(argv[1]) == L"--m4d-owned-baseline")
         return M4DOwnedClosureTests() ? 1 : 0;
     if (argc == 2 && std::wstring_view(argv[1]) == L"--m4c-ci") {
         OwnedRemoteMappingTests(true);
         failures += M4CScopedEvidenceTests(true);
         D3OwnedExecutionTests(true);
+        const int d4FailuresBefore = failures;
+        D4OwnedExecutionTests(true);
+        std::printf("D4 HOSTED FAILURES: %d\n", failures - d4FailuresBefore);
         if (!failures) D3ClientUiFixture({}, true);
         else std::puts("D3 HOSTED UI NOT RUN: required backend evidence failed");
         std::printf("D3 HOSTED FAILURES: %d\n", failures);
@@ -4809,6 +5455,7 @@ int wmain(int argc, wchar_t** argv) {
     if ((argc == 2 || argc == 3) && std::wstring_view(argv[1]) == L"--m4c-c1") {
         failures += M4CScopedEvidenceTests(true);
         D3OwnedExecutionTests(true);
+        D4OwnedExecutionTests(true);
         if (argc == 3 && !failures) D3ClientUiFixture(argv[2]);
         else if (argc == 2) std::puts("D3 UI NOT RUN: backend-only invocation is not consolidated acceptance");
         else std::puts("D3 UI NOT RUN: required backend evidence failed");
@@ -5019,6 +5666,7 @@ int wmain(int argc, wchar_t** argv) {
     failures += M4CReadOnlyEvidenceTests();
     failures += M4CScopedEvidenceTests(false);
     D3OwnedExecutionTests(false);
+    D4OwnedExecutionTests(false);
     IntegrationLockProcessTests();
     IntegrationTests();
     std::printf("TOTAL FAILURES: %d\n", failures);

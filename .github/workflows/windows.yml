@@ -81,10 +81,10 @@ jobs:
           New-Item -Force -ItemType Directory '.artifacts' | Out-Null
           & .\x64\Release\LockPeekTests.exe 2>&1 | Tee-Object -FilePath '.artifacts/tests.txt'
           if ($LASTEXITCODE -ne 0) { throw "LockPeekTests failed: $LASTEXITCODE" }
-      - name: Ordinary local-account native D3 backend and UI (owned fixtures only)
+      - name: Ordinary local-account native D3/D4 backend and UI (owned fixtures only)
         shell: pwsh
         run: |
-          ./scripts/test-ordinary-context.ps1 -Runner './x64/Release/LockPeekTests.exe' -Report '.artifacts/ordinary-d3.txt' -App './x64/Release/LockPeek.exe'
+          ./scripts/test-ordinary-context.ps1 -Runner './x64/Release/LockPeekTests.exe' -Report '.artifacts/ordinary-d3-d4.txt' -App './x64/Release/LockPeek.exe'
       - name: Hosted runner GUI startup and idle footprint (not clean Win10/11 QA)
         shell: pwsh
         run: |

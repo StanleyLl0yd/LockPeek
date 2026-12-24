@@ -9,11 +9,16 @@ enum class Theme : uint32_t { Auto = 0, Light = 1, Dark = 2 };
 // v0.4.0 candidate: the normal CI qualification must pass real owned D3
 // backend and native UI tests in ordinary context. Availability is not authority.
 inline constexpr bool kD3ForceUiAvailable = true;
+// Ordinary-context D4 candidate. Availability is not technical qualification,
+// authority, or elevated-mode support; the default opt-in remains off.
+inline constexpr bool kD4HandleCloseUiAvailable = true;
 struct Preferences {
     Language language = Language::Auto;
     Theme theme = Theme::Auto;
     bool waitNotifications = false;
     bool forceClose = false;
+    // Runtime-only session choice; never encoded or persisted.
+    bool handleClose = false;
     bool operator==(const Preferences&) const = default;
 };
 
@@ -26,7 +31,7 @@ constexpr Preferences DecodePreferences(DWORD value) noexcept {
     if ((value & 0xFFFC0000u) || (value & 0xFFu) > 2 || ((value >> 8) & 0xFFu) > 2)
         return {};
     return {static_cast<Language>(value & 0xFFu), static_cast<Theme>((value >> 8) & 0xFFu),
-        (value & 0x10000u) != 0, (value & 0x20000u) != 0};
+        (value & 0x10000u) != 0, (value & 0x20000u) != 0, false};
 }
 constexpr Preferences DecodeLegacyPreferences(DWORD value, bool notifications) noexcept {
     if (value & (notifications ? 0xFFFE0000u : 0xFFFF0000u)) return {};
@@ -57,6 +62,6 @@ DWORD SetAutostart(bool enabled);
 using AppearancePreview = void (*)(void*, Preferences);
 void ShowReadOnlyTextDialog(HWND owner, bool english, Theme theme, const wchar_t* caption, const std::wstring& text);
 void ShowAboutDialog(HWND owner, bool english, Theme theme);
-bool ShowSettingsDialog(HINSTANCE instance, HWND owner, Preferences current, bool readOnly,
+bool ShowSettingsDialog(HINSTANCE instance, HWND owner, Preferences& current, bool readOnly,
                         AppearancePreview preview, void* context);
 }

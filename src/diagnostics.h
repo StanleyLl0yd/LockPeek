@@ -4,6 +4,7 @@
 #include <iterator>
 #include <optional>
 #include <algorithm>
+#include <cstdio>
 
 namespace lockpeek {
 // Report the same uncertainty for every presentation, including counter-only
@@ -264,14 +265,48 @@ inline bool D4DiagnosticElevationCurrent(const D3Selection& reviewed,
     return current && reviewed.generation != 0 &&
         *current == D4ReviewSelection{reviewed.process, reviewed.file, reviewed.generation};
 }
+// Global gaps remain uncertain in the report; this predicate does not classify
+// them as unrelated. Only an independently verified row may proceed to a fresh
+// selected-process preflight. Failed, interrupted, truncated, provisional or
+// ambiguous selection evidence refuses. Availability is not authority.
+inline std::optional<D4Selection> D4ActionSelectionFor(const ScanResult& result, size_t index,
+        uint64_t generation, DWORD self, bool ordinaryContext, bool optedIn) noexcept {
+    if (!optedIn || !ordinaryContext || result.truncated || result.timeout ||
+        result.canceled || result.win32Error || result.ntstatus || !result.provisional.empty() ||
+        result.debugPrivilegeStatus != DebugPrivilegeStatus::NotElevated || result.debugPrivilegeError)
+        return {};
+    const auto selected = D3SelectionFor(result, index, generation, self);
+    if (!selected) return {};
+    return D4Selection{selected->process, selected->file, selected->generation, 0};
+}
 inline bool D3ConfirmationCurrent(const D3Selection& confirmed, const D3Selection& current,
                                   ULONGLONG started, ULONGLONG now, bool optedIn) noexcept {
     return optedIn && confirmed.generation != 0 && confirmed == current &&
         now >= started && now - started <= 30000;
 }
+inline bool D4ConfirmationCurrent(const D4Selection& observed,
+        const std::optional<D4Selection>& current, ULONGLONG started, ULONGLONG now,
+        bool optedIn) noexcept {
+    return optedIn && observed.generation != 0 && observed.slot != 0 && observed.process.pid &&
+        observed.process.creation && current && current->process == observed.process &&
+        current->file == observed.file && current->generation == observed.generation &&
+        current->slot == 0 && now >= started && now - started <= 30000;
+}
 constexpr bool D4DiagnosticElevationOffer(const D3ReviewResult& review) noexcept {
     return review.status == D3ReviewStatus::Unavailable && review.error == ERROR_ACCESS_DENIED &&
         review.scope == ScopedHolderObservation{} && !review.observedAt;
+}
+// Fresh UAC on an otherwise eligible selected object: no slot, confirmation,
+// operation or privileged authority is carried to the new instance.
+constexpr bool D4ActionElevationOffer(const D4ReviewResult& review) noexcept {
+    return review.status == D4ReviewStatus::ActionAccessDenied && review.error == ERROR_ACCESS_DENIED &&
+        review.scope == ScopedHolderObservation{} && !review.observedAt && !review.slot;
+}
+inline bool D4ActionElevationCurrent(const D4Selection& reviewed,
+        const std::optional<D4Selection>& current) noexcept {
+    return current && reviewed.generation != 0 && reviewed.slot == 0 &&
+        current->process == reviewed.process && current->file == reviewed.file &&
+        current->generation == reviewed.generation && current->slot == 0;
 }
 inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool english, bool handleReview = false) {
     const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
@@ -360,10 +395,10 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
     if (handleReview) {
         detail += text(L"\r\n\r\nRead-only handle review. No handle or process was closed. "
                        L"A matching File ID is not proof of exact handle identity or permission to close it. "
-                       L"Handle closure is not available in this build.",
+                       L"Closing a foreign handle is a separate expert action with slot-reuse risk and is never performed by this review.",
                        L"\r\n\r\nПроверка дескрипторов без изменений. Ни один дескриптор или процесс не закрыт. "
                        L"Совпадение File ID не доказывает идентичность конкретного дескриптора и не разрешает его закрытие. "
-                       L"Закрытие дескрипторов в этой сборке недоступно.");
+                       L"Закрытие чужого дескриптора — отдельное экспертное действие с риском повторного использования слота; эта проверка его не выполняет.");
         if (review.scope.attributeDeniedSnapshotNoRead)
             detail += text(L" Elevation does not itself change the access granted to an existing handle.",
                            L" Повышение полномочий само по себе не изменяет права уже открытого дескриптора.");
@@ -409,6 +444,129 @@ inline std::wstring D3ExecutionDescription(const D3ReviewResult& result, bool en
     message += text(L"\r\nThe file will be scanned again. Other holders may remain; deletion is not guaranteed.",
                     L"\r\nФайл будет проверен повторно. Другие процессы могут удерживать его; удаление не гарантировано.");
     return message;
+}
+inline std::wstring D4HandleLabel(uintptr_t slot) {
+    wchar_t buffer[32]{};
+    swprintf_s(buffer, L"0x%llX", static_cast<unsigned long long>(slot));
+    return buffer;
+}
+inline std::wstring D4ReviewDescription(const D4ReviewResult& review, bool english) {
+    const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
+    std::wstring detail;
+    switch (review.status) {
+    case D4ReviewStatus::Eligible:
+        detail = text(L"One matching regular-file handle was positively observed in the selected process.",
+                      L"В выбранном процессе положительно наблюдался один совпадающий дескриптор обычного файла.");
+        detail += text(L" Observed handle: ", L" Наблюдаемый дескриптор: ") + D4HandleLabel(review.slot);
+        break;
+    case D4ReviewStatus::NoHandle:
+        detail = text(L"No matching regular-file handle was positively observed. Handle closure is refused.",
+                      L"Совпадающий дескриптор обычного файла не подтверждён. Закрытие дескриптора отклонено."); break;
+    case D4ReviewStatus::AmbiguousHandles:
+        detail = text(L"More than one matching handle was observed. The selection is ambiguous; handle closure is refused.",
+                      L"Наблюдалось несколько совпадающих дескрипторов. Выбор неоднозначен; закрытие дескриптора отклонено."); break;
+    case D4ReviewStatus::Uncertain:
+        detail = text(L"Required selected-handle evidence is partial or uncertain. Handle closure is refused.",
+                      L"Необходимые сведения о выбранном дескрипторе неполны или неопределённы. Закрытие дескриптора отклонено."); break;
+    case D4ReviewStatus::FileChanged:
+        detail = text(L"The selected file has changed.", L"Выбранный файл изменился."); break;
+    case D4ReviewStatus::ProcessChanged:
+        detail = text(L"The recorded process has exited or changed.", L"Зафиксированный процесс завершился или изменился."); break;
+    case D4ReviewStatus::Excluded:
+        detail = text(L"The process failed a mandatory exclusion check.", L"Процесс не прошёл обязательную проверку исключений."); break;
+    case D4ReviewStatus::ContextUnsupported:
+        detail = text(L"The current user, session or token context could not be admitted.",
+                      L"Текущий пользователь, сеанс или контекст токена не допущен."); break;
+    case D4ReviewStatus::RoleUnavailable:
+        detail = text(L"Required application exclusion evidence is unavailable or ambiguous.",
+                      L"Необходимые сведения об исключениях роли недоступны или неоднозначны."); break;
+    case D4ReviewStatus::AccessDenied:
+        detail = text(L"Access was denied before required process role and selected-handle checks were complete. No handle was closed.",
+                      L"При проверке выбранного дескриптора отказано в доступе. Ни один дескриптор не закрыт."); break;
+    case D4ReviewStatus::ActionAccessDenied:
+        detail = text(L"The selected ordinary-process role and handle review passed, but access needed for the read-only local reference was denied. No handle was closed; only a fresh elevated diagnostic may be offered.",
+                      L"Роль выбранного обычного процесса и проверка дескриптора пройдены, но отказано в доступе для чтения локальной ссылки. Дескриптор не закрыт; может быть предложена только новая диагностика с повышением."); break;
+    case D4ReviewStatus::Canceled:
+        detail = text(L"Review canceled.", L"Проверка отменена."); break;
+    case D4ReviewStatus::TimedOut:
+        detail = text(L"Review timed out.", L"Время проверки истекло."); break;
+    default:
+        detail = text(L"Required selected-handle identity evidence is unavailable.",
+                      L"Необходимые сведения об идентичности выбранного дескриптора недоступны."); break;
+    }
+    if (review.error) detail += text(L" (Win32: ", L" (Win32: ") + std::to_wstring(review.error) + L")";
+    if (review.status == D4ReviewStatus::Eligible) {
+        detail += text(L"\r\nInspected candidate records: ", L"\r\nОбработано записей-кандидатов: ") +
+            std::to_wstring(review.scope.candidates);
+        detail += text(L"; matching handles: ", L"; совпадающих дескрипторов: ") +
+            std::to_wstring(review.scope.matches);
+        detail += text(L"; uncertain other candidates: ", L"; неопределённых других кандидатов: ") +
+            std::to_wstring(review.scope.uncertain);
+        detail += text(L". Other candidate uncertainty is preserved and is not targeted.",
+                       L". Неопределённость других кандидатов сохраняется; они не являются целью.");
+    }
+    detail += text(L"\r\nNo handle or process was closed by this review. "
+                   L"A remote handle slot can be reused between validation and action; "
+                   L"closure is not atomic and can affect an unrelated object. "
+                   L"Finite checks do not prove absence of slot reuse.",
+                   L"\r\nЭта проверка не закрыла ни один дескриптор или процесс. "
+                   L"Удалённый слот дескриптора может быть повторно использован между проверкой и действием; "
+                   L"закрытие не атомарно и может затронуть посторонний объект. "
+                   L"Конечные проверки не доказывают отсутствие повторного использования слота.");
+    if (review.status != D4ReviewStatus::Eligible)
+        detail += text(L"\r\nScan the file again before considering any action.",
+                       L"\r\nПовторите проверку файла перед любыми действиями.");
+    return detail;
+}
+inline std::wstring D4CloseDescription(const D4CloseResult& result, bool english) {
+    const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
+    std::wstring detail;
+    switch (result.status) {
+    case D4CloseStatus::Refused:
+        detail = text(L"Handle closure was refused before any source-close request. No source-close API call was issued.",
+                      L"Закрытие дескриптора отклонено до запроса на закрытие источника. Вызов API закрытия источника не выполнялся."); break;
+    case D4CloseStatus::Canceled:
+        detail = text(L"The confirmation expired or was canceled before the request. No source-close API call was issued.",
+                      L"Подтверждение истекло или было отменено до запроса. Вызов API закрытия источника не выполнялся."); break;
+    case D4CloseStatus::ActionAccessDeniedBeforeClose:
+        detail = text(L"The confirmed operation was blocked by access denial before any source-close request. No handle was closed and no automatic retry will occur.",
+                      L"Подтверждённая операция заблокирована отказом в доступе до запроса закрытия источника. Дескриптор не закрыт; автоматического повтора не будет."); break;
+    case D4CloseStatus::RequestFailedUncertain:
+        detail = text(L"The single source-close API call reported failure. Windows may still have changed the source slot; the observed result is uncertain. The request was not retried.",
+                      L"Единственный вызов API закрытия источника сообщил об ошибке. Windows всё равно мог изменить слот источника; наблюдаемый результат неопределён. Повторный запрос не выполнялся."); break;
+    case D4CloseStatus::ClosedExpected:
+        detail = text(L"The single source-close API call succeeded and returned the retained expected file object. The source slot can still be reused and other handles may remain; this does not prove release or deletion safety.",
+                      L"Единственный вызов API закрытия источника успешен и вернул сохранённый ожидаемый файловый объект. Слот источника всё ещё может быть повторно использован, а другие дескрипторы могут остаться; это не доказывает освобождение или безопасность удаления."); break;
+    case D4CloseStatus::ClosedObjectMismatch:
+        detail = text(L"The single source-close API call succeeded but returned a different kernel object than the retained expected file object. Wrong-object closure may have occurred. No retry was attempted.",
+                      L"Единственный вызов API закрытия источника успешен, но вернул другой объект ядра вместо сохранённого ожидаемого файлового объекта. Возможно закрытие постороннего объекта. Повторная попытка не выполнялась."); break;
+    default:
+        detail = text(L"The single source-close API call reported success, but the returned object could not be verified. The observed result is uncertain. No retry was attempted.",
+                      L"Единственный вызов API закрытия источника сообщил об успехе, но вернувшийся объект не удалось проверить. Наблюдаемый результат неопределён. Повторная попытка не выполнялась."); break;
+    }
+    if (result.error) detail += text(L" (Win32: ", L" (Win32: ") + std::to_wstring(result.error) + L")";
+    detail += text(L"\r\nAPI request: ", L"\r\nЗапрос API: ");
+    if (!result.sourceCloseCalls) detail += text(L"not issued", L"не выполнялся");
+    else if (result.apiSuccess) detail += text(L"succeeded (one call)", L"успешен (один вызов)");
+    else detail += text(L"failed (one call, Win32 ", L"ошибка (один вызов, Win32 ") +
+        std::to_wstring(result.apiError) + L")";
+    detail += text(L"\r\nObserved result: ", L"\r\nНаблюдаемый результат: ");
+    if (result.returnedExpectedObject) detail += text(L"retained expected object returned", L"возвращён сохранённый ожидаемый объект");
+    else if (result.returnedDifferentObject) detail += text(L"different kernel object returned", L"возвращён другой объект ядра");
+    else if (result.sourceCloseCalls) detail += text(L"returned object not verified", L"возвращённый объект не проверен");
+    else detail += text(L"no source-close observation", L"наблюдение закрытия источника отсутствует");
+    switch (result.slotAfter) {
+    case D4SlotAfter::Absent: detail += text(L"; source slot now absent", L"; слот источника теперь отсутствует"); break;
+    case D4SlotAfter::ExpectedPresent: detail += text(L"; source slot still refers to the expected object", L"; слот источника всё ещё указывает на ожидаемый объект"); break;
+    case D4SlotAfter::DifferentObject: detail += text(L"; source slot now refers to a different object", L"; слот источника теперь указывает на другой объект"); break;
+    case D4SlotAfter::Unknown: detail += text(L"; source slot state unknown", L"; состояние слота источника неизвестно"); break;
+    default: break;
+    }
+    detail += text(L"\r\nThe file will be scanned again. Disappearance of a handle does not prove release or correct closure. "
+                   L"Remote slot reuse is non-atomic and finite owned tests do not prove absence of reuse or wrong-object closure.",
+                   L"\r\nФайл будет проверен повторно. Исчезновение дескриптора не доказывает освобождение или корректное закрытие. "
+                   L"Повторное использование удалённого слота неатомарно, и конечные тесты на собственных объектах не доказывают отсутствие повторного использования или закрытия постороннего объекта.");
+    return detail;
 }
 inline std::wstring ProcessDetails(const Hit& hit, bool english, bool advice = true) {
     const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
