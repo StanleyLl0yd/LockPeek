@@ -247,13 +247,18 @@ int D4HoldSwitch(const wchar_t* mode, const wchar_t* target, const wchar_t* othe
     {
         // Keep nonmatching allocations occupied until the original slot is reused.
         // Immediate open/close can repeatedly recycle a different free slot.
-        std::array<Handle, 1024> occupied{};
+        std::array<Raw, 1024> occupied{};
         for (auto& filler : occupied) {
             HANDLE raw = CreateFileW(reopenPath, GENERIC_READ, shares, nullptr, OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
             if (!raw || raw == INVALID_HANDLE_VALUE) return 6;
             if (raw == oldSlot) { replacement.value = raw; break; }
-            filler = Handle(raw);
+            filler.value = raw;
+        }
+        for (auto& filler : occupied) {
+            if (!filler.value) break;
+            if (!CloseHandle(filler.value)) return 7;
+            filler.value = nullptr;
         }
     }
     // All filler references are gone; only the exact replacement may remain.
