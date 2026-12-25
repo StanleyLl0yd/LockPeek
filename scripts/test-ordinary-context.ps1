@@ -70,7 +70,7 @@ try {
         'PASS: D3 native Yes and acknowledgment automatically rescan exact owned file',
         'D3 HOSTED FAILURES: 0',
         'D4 HOSTED FAILURES: 0',
-        'PASS: D4 native No fresh scan confirms exact owned holder remains',
+        'PASS: D4 No fresh scan confirms exact owned holder remains',
         'PASS: D4 native result reports one expected-object closure and owned process remains alive',
         'PASS: D4 native Yes and acknowledgment rescan same File ID with owned process alive and no holder',
         'D4 HOSTED UI FAILURES: 0'
