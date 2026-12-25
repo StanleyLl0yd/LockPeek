@@ -238,20 +238,24 @@ int D4HoldSwitch(const wchar_t* mode, const wchar_t* target, const wchar_t* othe
         !readyEvent.good() || !switchEvent.good() ||
         !releasedEvent.good() || !stopEvent.good() || !SetEvent(readyEvent.get())) return 3;
     if (WaitForSingleObject(switchEvent.get(), 30000) != WAIT_OBJECT_0) return 4;
+    const bool same = lstrcmpW(mode, L"same") == 0;
+    const wchar_t* reopenPath = same ? target : other;
+    Raw seed{CreateFileW(reopenPath, GENERIC_READ, shares, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+    if (!seed.value || seed.value == INVALID_HANDLE_VALUE) return 6;
     const HANDLE oldSlot = targetFile.value;
     targetFile.value = nullptr;
     if (!CloseHandle(oldSlot)) return 5;
-    const bool same = lstrcmpW(mode, L"same") == 0;
-    const wchar_t* reopenPath = same ? target : other;
     Raw replacement;
     {
-        // Keep nonmatching allocations occupied until the original slot is reused.
-        // Immediate open/close can repeatedly recycle a different free slot.
-        std::array<Raw, 1024> occupied{};
+        // Create the new file object before freeing the original slot.
+        // Direct local duplicates avoid transient allocations inside file-open APIs.
+        std::array<Raw, 4096> occupied{};
+        const HANDLE self = GetCurrentProcess();
         for (auto& filler : occupied) {
-            HANDLE raw = CreateFileW(reopenPath, GENERIC_READ, shares, nullptr, OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (!raw || raw == INVALID_HANDLE_VALUE) return 6;
+            HANDLE raw = nullptr;
+            if (!DuplicateHandle(self, seed.value, self, &raw, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
+                !raw || raw == INVALID_HANDLE_VALUE) return 6;
             if (raw == oldSlot) { replacement.value = raw; break; }
             filler.value = raw;
         }
@@ -261,6 +265,8 @@ int D4HoldSwitch(const wchar_t* mode, const wchar_t* target, const wchar_t* othe
             filler.value = nullptr;
         }
     }
+    if (!CloseHandle(seed.value)) return 7;
+    seed.value = nullptr;
     // All filler references are gone; only the exact replacement may remain.
     if (replacement.value != oldSlot) return 9;
     if (!SetEvent(releasedEvent.get())) return 8;
