@@ -1473,6 +1473,12 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
         FILE_ID_INFO actual{};
         if (!GetFileInformationByHandleEx(copy.get(), FileAttributeTagInfo, &attributes, sizeof(attributes))) {
             const DWORD error = GetLastError();
+            // D4 may rule out only a positively identified different file.
+            // A matching or unidentified object still requires attributes.
+            if (matchedSlot && FileIdentity(copy.get(), actual)) {
+                const auto observed = IdentityValue(actual);
+                if (UsableIdentity(observed) && observed != selection.file) continue;
+            }
             if (scope) RecordScopedAttributeFailure(*scope, error, item.access);
             continue;
         }
