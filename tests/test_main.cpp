@@ -4743,7 +4743,7 @@ bool AwaitD3Operator(HANDLE console, DWORD timeoutMs) {
         }
     }
 }
-void D3ClientUiFixture(const std::wstring& exe, bool hosted = false) {
+void D3ClientUiFixture(const std::wstring& exe, bool hosted = false, bool d4Only = false) {
     using namespace lockpeek;
     const auto console = GetStdHandle(STD_INPUT_HANDLE);
     DWORD consoleMode = 0;
@@ -4786,8 +4786,9 @@ void D3ClientUiFixture(const std::wstring& exe, bool hosted = false) {
     if (hosted) {
         // Internal native UI regression, actual App/scanner implementation;
         // it cannot select a caller-supplied target or use a fake scan.
-        Check(RunUiD3Regression(GetModuleHandleW(nullptr), files.data, holder.p, Check) == 0,
-              "D3 hosted native UI fixture window created and cleaned up");
+        Check(RunUiD3Regression(GetModuleHandleW(nullptr), files.data, holder.p, Check, d4Only) == 0,
+              d4Only ? "D4 hosted native UI fixture window created and cleaned up" :
+                       "D3 hosted native UI fixture window created and cleaned up");
         return;
     }
     Child app;
@@ -5480,6 +5481,10 @@ int wmain(int argc, wchar_t** argv) {
         if (!failures) D3ClientUiFixture({}, true);
         else std::puts("D3 HOSTED UI NOT RUN: required backend evidence failed");
         std::printf("D3 HOSTED FAILURES: %d\n", failures);
+        const int d4UiFailuresBefore = failures;
+        if (!failures) D3ClientUiFixture({}, true, true);
+        else std::puts("D4 HOSTED UI NOT RUN: required backend or D3 UI evidence failed");
+        std::printf("D4 HOSTED UI FAILURES: %d\n", failures - d4UiFailuresBefore);
         return failures ? 1 : 0;
     }
     if ((argc == 2 || argc == 3) && std::wstring_view(argv[1]) == L"--m4c-c1") {

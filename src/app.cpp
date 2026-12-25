@@ -151,7 +151,9 @@ class App {
     std::wstring regressionD3Path_;
     DWORD regressionD3Pid_ = 0;
     uint64_t regressionD3Creation_ = 0;
-    int regressionD3Stage_ = 0; // 1 Settings, 2 No, 3 Yes and result, 4 handle review
+    int regressionD3Stage_ = 0; // 1-4 D3/read-only, 5-7 D4 Settings/No/Yes
+    bool regressionD4Only_ = false;
+    D4CloseResult regressionD4CloseResult_{};
     bool regressionD3Warning_ = false, regressionD3Result_ = false, regressionD4Review_ = false;
     static constexpr UINT_PTR kRegressionModalTimer = 4;
     unsigned regressionWaitSamples_ = 0;
@@ -1077,11 +1079,13 @@ class App {
             // the API reported failure. Report the observation and rescan same file.
             const auto description = D4CloseDescription(review.d4Close, english_);
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
-            if (regressionD3Owned_)
+            if (regressionD3Owned_) {
+                regressionD4CloseResult_ = review.d4Close;
                 std::printf("D4 native confirmed result status=%u error=%lu calls=%u api=%d slotAfter=%u\n",
                     static_cast<unsigned>(review.d4Close.status), review.d4Close.error,
                     review.d4Close.sourceCloseCalls, review.d4Close.apiSuccess ? 1 : 0,
                     static_cast<unsigned>(review.d4Close.slotAfter));
+            }
 #endif
             settingsOpen_ = true;
             MessageBoxW(window_, description.c_str(), L"LockPeek", MB_OK | MB_ICONWARNING);
@@ -2270,6 +2274,61 @@ class App {
                 PostMessageW(dialog, WM_COMMAND, MAKEWPARAM(control, BN_CLICKED), reinterpret_cast<LPARAM>(button));
             else PostMessageW(dialog, WM_CLOSE, 0, 0);
         };
+        if (app->regressionD3Stage_ == 5) {
+            const auto expert = GetDlgItem(dialog, 331);
+            const bool off = expert && IsWindowEnabled(expert) &&
+                IsDlgButtonChecked(dialog, 331) == BST_UNCHECKED &&
+                !app->sessionHandleClose_ && !LoadPreferences().handleClose;
+            check(off, "D4 native Settings is enabled and session opt-in starts unchecked");
+            KillTimer(window, id);
+            if (off) { CheckDlgButton(dialog, 331, BST_CHECKED); click(IDOK); }
+            else click(IDCANCEL);
+            return;
+        }
+        if (app->regressionD3Stage_ == 6 || app->regressionD3Stage_ == 7) {
+            std::wstring message;
+            EnumChildWindows(dialog, ReadD3ModalText, reinterpret_cast<LPARAM>(&message));
+            if (GetDlgItem(dialog, IDYES) && GetDlgItem(dialog, IDNO)) {
+                const auto defaultButton = SendMessageW(dialog, DM_GETDEFID, 0, 0);
+                const bool bound = app->d3Confirming_ && app->RegressionD3TargetCurrent() &&
+                    app->D4HandleActionRequested() && HIWORD(defaultButton) == DC_HASDEFID &&
+                    LOWORD(defaultButton) == IDNO &&
+                    message.find(L"PID " + std::to_wstring(app->regressionD3Pid_)) != std::wstring::npos &&
+                    message.find(app->regressionD3Path_) != std::wstring::npos &&
+                    !app->result_.hits[0].image.empty() &&
+                    message.find(app->result_.hits[0].image) != std::wstring::npos &&
+                    message.find(app->Text(L"Observed handle: ", L"Наблюдаемый дескриптор: ")) != std::wstring::npos &&
+                    message.find(app->Text(L"so the single source-close call can close an unrelated object.",
+                        L"поэтому единственный вызов закрытия источника может закрыть посторонний объект.")) != std::wstring::npos &&
+                    RegressionTextIs(dialog, app->Text(L"LockPeek - Confirm foreign handle close",
+                        L"LockPeek - Подтверждение закрытия чужого дескриптора"));
+                app->regressionD3Warning_ = bound;
+                check(bound, "D4 native warning binds exact disposable holder, file and slot-reuse risk, default No");
+                const bool yes = bound && app->regressionD3Stage_ == 7 &&
+                    GetTickCount64() < app->regressionModalDeadline_;
+                if (!yes) KillTimer(window, id);
+                click(yes ? IDYES : IDNO);
+                return;
+            }
+            if (app->regressionD3Stage_ == 7 && app->regressionD3Warning_ &&
+                app->d4Executing_ && RegressionTextIs(dialog, L"LockPeek")) {
+                if (message.empty() && GetTickCount64() < app->regressionModalDeadline_) return;
+                const auto& result = app->regressionD4CloseResult_;
+                const bool closed = result.status == D4CloseStatus::ClosedExpected && !result.error &&
+                    result.sourceCloseCalls == 1 && result.apiSuccess && result.returnedExpectedObject &&
+                    result.slotAfter == D4SlotAfter::Absent &&
+                    WaitForSingleObject(app->regressionD3Owned_, 0) == WAIT_TIMEOUT &&
+                    message.find(app->Text(L"succeeded (one call)", L"успешен (один вызов)")) != std::wstring::npos &&
+                    message.find(app->Text(L"retained expected object returned", L"возвращён сохранённый ожидаемый объект")) != std::wstring::npos;
+                app->regressionD3Result_ = closed;
+                check(closed, "D4 native result reports one expected-object closure and owned process remains alive");
+                app->Select(L"fixture:blocked-result-selection");
+                check(app->selected_ == app->regressionD3Path_, "D4 result acknowledgment cannot redirect same-file rescan");
+                KillTimer(window, id);
+                click(IDOK);
+                return;
+            }
+        }
         if (app->regressionD3Stage_ == 4) {
             const auto edit = GetDlgItem(dialog, 324);
             std::wstring body(8192, L'\0');
@@ -2419,6 +2478,59 @@ class App {
             WaitForSingleObject(regressionMappingOwned_, 0) == WAIT_TIMEOUT,
             "ordinary native mapping-only observation creates no actionable handle row");
     }
+    void RunD4RegressionChecks(const std::wstring& path) {
+        auto check = regressionCheck_;
+        const TargetIdentity initial{result_.targetVolume, result_.targetFileId};
+        const bool defaultOff = !D4HandleActionRequested() && !sessionHandleClose_ && !LoadPreferences().handleClose;
+        check(defaultOff, "D4 native action refuses without session opt-in");
+        if (!defaultOff) return;
+        StartD4Preflight(0);
+        if (busy_ || d4Executing_ || !RegressionD3TargetCurrent()) {
+            check(false, "D4 default-off preflight must not act"); return;
+        }
+        regressionD3Stage_ = 5;
+        regressionModalDeadline_ = GetTickCount64() + 10000;
+        if (!SetTimer(window_, kRegressionModalTimer, 50, RegressionD3ModalTimer)) {
+            check(false, "D4 Settings modal timer"); return;
+        }
+        OpenSettings();
+        KillTimer(window_, kRegressionModalTimer);
+        const bool optedIn = D4HandleActionRequested() && !LoadPreferences().handleClose && !D3ForceRequested();
+        check(optedIn, "D4 native Settings enables only this session, without persistent or D3 authority");
+        if (!optedIn) return;
+        for (const int stage : {6, 7}) {
+            if (!RegressionD3TargetCurrent()) { check(false, "D4 target changed before owned UI action"); return; }
+            regressionD3Stage_ = stage;
+            regressionD3Warning_ = regressionD3Result_ = false;
+            regressionD4CloseResult_ = {};
+            regressionModalDeadline_ = GetTickCount64() + 45000;
+            if (!SetTimer(window_, kRegressionModalTimer, 50, RegressionD3ModalTimer)) {
+                check(false, "D4 action modal timer"); return;
+            }
+            StartD4Preflight(0);
+            const bool completed = PumpRegressionCompletion(45000);
+            KillTimer(window_, kRegressionModalTimer);
+            if (stage == 6) {
+                const bool no = completed && regressionD3Warning_ && !regressionD4CloseResult_.sourceCloseCalls &&
+                    RegressionD3TargetCurrent();
+                check(no, "D4 native No leaves owned process and observed handle unchanged");
+                if (!no) return;
+                Select(path);
+                if (!PumpRegressionCompletion(30000)) { check(false, "D4 No fresh scan completes"); return; }
+                if (ListView_GetItemCount(list_) == 1)
+                    ListView_SetItemState(list_, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                check(RegressionD3TargetCurrent(), "D4 No fresh scan confirms exact owned holder remains");
+            } else {
+                const bool refreshed = completed && regressionD3Warning_ && regressionD3Result_ &&
+                    selected_ == path && result_.targetIdentityAvailable && !result_.win32Error && !result_.ntstatus &&
+                    !result_.timeout && !result_.canceled && result_.hits.empty() && ListView_GetItemCount(list_) == 0 &&
+                    TargetIdentity{result_.targetVolume, result_.targetFileId} == initial &&
+                    statusKind_ == StatusKind::D4RescanSame &&
+                    WaitForSingleObject(regressionD3Owned_, 0) == WAIT_TIMEOUT;
+                check(refreshed, "D4 native Yes and acknowledgment rescan same File ID with owned process alive and no holder");
+            }
+        }
+    }
     void RunD3RegressionChecks(const std::wstring& path) {
         auto check = regressionCheck_;
         const auto previous = LoadPreferences();
@@ -2444,6 +2556,7 @@ class App {
             ListView_SetItemState(list_, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         check(RegressionD3TargetCurrent(), "D3 actual native scan selects exact retained owned holder");
         if (!RegressionD3TargetCurrent()) return;
+        if (regressionD4Only_) { RunD4RegressionChecks(path); return; }
         // Exercise the real isolated scanner and native presentation before D3.
         {
             struct ClearProgressFault {
@@ -2721,8 +2834,9 @@ public:
         regressionMappingOwned_ = owned;
         return Run(path, SW_SHOWNORMAL, false);
     }
-    int RunD3Regression(const std::wstring& path, HANDLE owned, void (*check)(bool, const char*)) {
+    int RunD3Regression(const std::wstring& path, HANDLE owned, void (*check)(bool, const char*), bool d4Only) {
         regressionCheck_ = check;
+        regressionD4Only_ = d4Only;
         regressionD3Owned_ = owned;
         return Run(path, SW_SHOWNORMAL, false);
     }
@@ -3393,10 +3507,10 @@ int RunUiMappingRegression(HINSTANCE instance, const std::wstring& path, HANDLE 
         return app.RunMappingRegression(path, owned, check);
     });
 }
-int RunUiD3Regression(HINSTANCE instance, const std::wstring& path, HANDLE owned, void (*check)(bool, const char*)) {
+int RunUiD3Regression(HINSTANCE instance, const std::wstring& path, HANDLE owned, void (*check)(bool, const char*), bool d4Only) {
     return RunRegressionThread([&] {
         App app(instance);
-        return app.RunD3Regression(path, owned, check);
+        return app.RunD3Regression(path, owned, check, d4Only);
     });
 }
 #endif

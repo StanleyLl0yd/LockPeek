@@ -59,7 +59,7 @@ try {
     $output | Write-Host
     $errors | Write-Host
     if ($exitCode -ne 0) { throw "Ordinary native tests failed: $exitCode" }
-    if ($output -match 'C1 NOT RUN|D3 EXECUTION NOT RUN|D4 OWNED EXECUTION NOT RUN|D3 HOSTED UI NOT RUN|^FAIL:') { throw 'Required ordinary execution was skipped or failed' }
+    if ($output -match 'C1 NOT RUN|D3 EXECUTION NOT RUN|D4 OWNED EXECUTION NOT RUN|D3 HOSTED UI NOT RUN|D4 HOSTED UI NOT RUN|^FAIL:') { throw 'Required ordinary execution was skipped or failed' }
     foreach ($marker in @(
         'M4-C C1 context=ordinary-observed; no privilege adjustment',
         'PASS: D3 final file check refuses replaced pathname after successful holder/rights review',
@@ -69,11 +69,15 @@ try {
         'PASS: D3 native No leaves exact owned holder alive',
         'PASS: D3 native Yes and acknowledgment automatically rescan exact owned file',
         'D3 HOSTED FAILURES: 0',
-        'D4 HOSTED FAILURES: 0'
+        'D4 HOSTED FAILURES: 0',
+        'PASS: D4 native No fresh scan confirms exact owned holder remains',
+        'PASS: D4 native result reports one expected-object closure and owned process remains alive',
+        'PASS: D4 native Yes and acknowledgment rescan same File ID with owned process alive and no holder',
+        'D4 HOSTED UI FAILURES: 0'
     )) {
         if ($output -notcontains $marker) { throw "Missing required ordinary result: $marker" }
     }
-    Write-Host 'Ordinary owned-target D3/D4 backend and D3 native UI PASS (hosted Windows Server; clean Win10/11 client matrix not tested)'
+    Write-Host 'Ordinary owned-target D3/D4 backend and native UI PASS (hosted Windows Server; clean Win10/11 client matrix not tested)'
     $process.Dispose()
     $process = $null
     $mappingResourceOut = Join-Path $root 'mapping-resource.txt'
