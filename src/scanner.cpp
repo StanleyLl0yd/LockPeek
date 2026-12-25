@@ -1768,15 +1768,15 @@ WireD4Review ObserveD4Candidate(const std::wstring& filename, const D4Selection&
             D4ReviewStatus::ProcessChanged : D4ReviewStatus::Unavailable, holder.error);
     }
     if (!ValidScopedHolderObservation(scope, holder.status == D3ReviewStatus::HolderObserved))
-        return D4Reply(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA, &selection, slot, &scope);
+        return fail(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA);
     if (holder.status == D3ReviewStatus::HolderNotObserved)
         return fail(D4ReviewStatus::NoHandle, ERROR_NOT_FOUND);
     if (scope.matches > 1) return fail(D4ReviewStatus::AmbiguousHandles, ERROR_MORE_DATA);
     if (scope.matches != 1 || scope.sameObjectMatches != 1 || scope.objectRecheckFailed ||
         scope.uncertain || scope.limited() || !slot)
-        return D4Reply(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA, &selection, slot, &scope);
+        return fail(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA);
     if (expectedObject && (slot != selection.slot || !expectedObjectObserved))
-        return D4Reply(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA, &selection, slot, &scope);
+        return fail(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA);
     error = CheckProbePath(filename);
     if (error) return fail(MissingPath(error) ? D4ReviewStatus::FileChanged : D4ReviewStatus::Unavailable, error);
     const Handle fresh(CreateFileW(filename.c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
@@ -2936,27 +2936,7 @@ D4ReviewResult RunD4PreflightTransport(const std::wstring& filename, const D4Sel
         static_cast<ScanProgressReader*>(nullptr), retainedObject);
     if (transport.canceled) return {D4ReviewStatus::Canceled, ERROR_CANCELLED};
     if (transport.timeout) return {D4ReviewStatus::TimedOut, ERROR_TIMEOUT};
-#ifdef LOCKPEEK_UI_REGRESSION_TESTS
-    if (transport.win32Error) {
-        std::printf("D4 IPC TRACE transport error=%lu retained=%d\n",
-            static_cast<unsigned long>(transport.win32Error), retainedObject != nullptr);
-    } else {
-        const auto& scope = wire.scope;
-        std::printf("D4 IPC TRACE valid=%d status=%u error=%lu slot=%llX retained=%d "
-            "scopeValid=%d candidates=%u matches=%u uncertain=%u flags=%u fileType=%u "
-            "invalid=%u dup=%u type=%u attr=%u unsupported=%u idFail=%u "
-            "attrError=%u deniedNoRead=%u deniedRead=%u sameObject=%u recheckFail=%u\n",
-            ValidD4Review(wire, selection), wire.status, static_cast<unsigned long>(wire.error),
-            static_cast<unsigned long long>(wire.slot), retainedObject != nullptr,
-            ValidScopedHolderObservation(scope, scope.matches != 0),
-            scope.candidates, scope.matches, scope.uncertain, scope.flags, scope.fileType,
-            scope.invalidRecords, scope.duplicateFailures, scope.unknownTypes,
-            scope.attributeFailures, scope.unsupportedObjects, scope.identityFailures,
-            scope.firstAttributeError, scope.attributeDeniedSnapshotNoRead,
-            scope.attributeDeniedSnapshotRead, scope.sameObjectMatches, scope.objectRecheckFailed);
-    }
-#endif
-    if (transport.win32Error) return {D4ReviewStatus::Unavailable, transport.win32Error};
+   if (transport.win32Error) return {D4ReviewStatus::Unavailable, transport.win32Error};
     if (!ValidD4Review(wire, selection)) return {D4ReviewStatus::Unavailable, ERROR_INVALID_DATA};
     return {static_cast<D4ReviewStatus>(wire.status), wire.error, wire.observedAt, wire.slot, wire.scope};
 }
