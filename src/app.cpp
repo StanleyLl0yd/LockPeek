@@ -2278,6 +2278,7 @@ class App {
             const std::wstring_view description(body.c_str());
             const bool bound = readOnly && app->RegressionD3TargetCurrent() &&
                 !app->d3Executing_ && !app->d3Confirming_ && !app->D3ForceRequested() &&
+                !app->d4Executing_ && !app->sessionHandleClose_ && !app->D4HandleActionRequested() &&
                 RegressionTextIs(dialog, app->Text(L"LockPeek - Read-only handle review",
                     L"LockPeek - Проверка дескрипторов")) &&
                 description.find(app->regressionD3Path_) != std::wstring_view::npos &&
@@ -2288,8 +2289,10 @@ class App {
                     L"Тот же объект ядра при повторной проверке дескриптора: ")) != std::wstring_view::npos &&
                 description.find(app->Text(L"No handle or process was closed.",
                     L"Ни один дескриптор или процесс не закрыт.")) != std::wstring_view::npos &&
-                description.find(app->Text(L"Handle closure is not available in this build.",
-                    L"Закрытие дескрипторов в этой сборке недоступно.")) != std::wstring_view::npos;
+                description.find(app->Text(L"Closing a foreign handle is a separate expert action with slot-reuse risk and is never performed by this review.",
+                    L"Закрытие чужого дескриптора — отдельное экспертное действие с риском повторного использования слота; эта проверка его не выполняет.")) != std::wstring_view::npos &&
+                description.find(app->Text(L"A matching File ID is not proof of exact handle identity or permission to close it.",
+                    L"Совпадение File ID не доказывает идентичность конкретного дескриптора и не разрешает его закрытие.")) != std::wstring_view::npos;
             app->regressionD4Review_ = bound;
             check(bound, "D4 native read-only dialog identifies exact owned process and file without action authority");
             if (GetDlgItem(dialog, IDNO)) click(IDNO);
@@ -2523,7 +2526,8 @@ class App {
         const bool reviewed = PumpRegressionCompletion(45000);
         KillTimer(window_, kRegressionModalTimer);
         const bool stillOwned = reviewed && regressionD4Review_ && RegressionD3TargetCurrent() &&
-            !settingsOpen_ && !D3ForceRequested();
+            !settingsOpen_ && !D3ForceRequested() && !d4Executing_ && !sessionHandleClose_ &&
+            !D4HandleActionRequested();
         check(stillOwned, "D4 native read-only completion leaves the exact owned holder and selection unchanged");
         if (!stillOwned) return;
         regressionD3Stage_ = 1;
