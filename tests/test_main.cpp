@@ -244,17 +244,23 @@ int D4HoldSwitch(const wchar_t* mode, const wchar_t* target, const wchar_t* othe
     const bool same = lstrcmpW(mode, L"same") == 0;
     const wchar_t* reopenPath = same ? target : other;
     Raw replacement;
-    for (int attempt = 0; attempt < 128; ++attempt) {
-        HANDLE raw = CreateFileW(reopenPath, GENERIC_READ, shares, nullptr, OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (!raw || raw == INVALID_HANDLE_VALUE) return 6;
-        if (raw == oldSlot) { replacement.value = raw; break; }
-        if (!CloseHandle(raw)) return 7;
+    {
+        // Keep nonmatching allocations occupied until the original slot is reused.
+        // Immediate open/close can repeatedly recycle a different free slot.
+        std::array<Handle, 1024> occupied{};
+        for (auto& filler : occupied) {
+            HANDLE raw = CreateFileW(reopenPath, GENERIC_READ, shares, nullptr, OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (!raw || raw == INVALID_HANDLE_VALUE) return 6;
+            if (raw == oldSlot) { replacement.value = raw; break; }
+            filler = Handle(raw);
+        }
     }
+    // All filler references are gone; only the exact replacement may remain.
     if (replacement.value != oldSlot) return 9;
     if (!SetEvent(releasedEvent.get())) return 8;
     const DWORD waited = WaitForSingleObject(stopEvent.get(), 30000);
-    return waited == WAIT_OBJECT_0 ? 0 : 9;
+    return waited == WAIT_OBJECT_0 ? 0 : 10;
 }
 
 void OwnedMappedPathTests() {
@@ -1033,9 +1039,13 @@ bool D4CaptureSelection(Child& child, const std::wstring& path, lockpeek::D4Sele
 bool D4StopChild(Child& child, const Handle& stop) {
     if (!child.p) return true;
     if (!SetEvent(stop.get())) return false;
+    const DWORD waited = WaitForSingleObject(child.p, 10000);
     DWORD code = 0;
-    return WaitForSingleObject(child.p, 10000) == WAIT_OBJECT_0 &&
-        GetExitCodeProcess(child.p, &code) && code == 0;
+    const bool exited = waited == WAIT_OBJECT_0 && GetExitCodeProcess(child.p, &code);
+    if (!exited || code != 0)
+        std::printf("D4 FIXTURE EXIT wait=%lu observed=%d code=%lu\n",
+            static_cast<unsigned long>(waited), exited, static_cast<unsigned long>(code));
+    return exited && code == 0;
 }
 bool D4TargetIdentity(const std::wstring& path, lockpeek::TargetIdentity& identity) {
     const Handle file(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
@@ -1385,6 +1395,10 @@ void D4OwnedExecutionTests(bool requireOrdinary) {
                       WaitForSingleObject(ev.released.get(), 10000) == WAIT_OBJECT_0,
                       "owned fixture closes and reopens the same File ID into the exact prior slot");
                 const auto replacement = RunIsolatedD4Preflight(files.data, base, image, nullptr);
+                std::printf("D4 SAME-FILE SWITCH originalSlot=%llX replacementSlot=%llX status=%u error=%lu\n",
+                    static_cast<unsigned long long>(original.slot),
+                    static_cast<unsigned long long>(replacement.slot),
+                    static_cast<unsigned>(replacement.status), static_cast<unsigned long>(replacement.error));
                 Check(replacement.status == D4ReviewStatus::Eligible && replacement.retained &&
                       replacement.slot == original.slot &&
                       !D4SameRetainedObjectForTest(original.retained->value, replacement.retained->value),
