@@ -243,20 +243,21 @@ int D4HoldSwitch(const wchar_t* mode, const wchar_t* target, const wchar_t* othe
     Raw seed{CreateFileW(reopenPath, GENERIC_READ, shares, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
     if (!seed.value || seed.value == INVALID_HANDLE_VALUE) return 6;
-    const HANDLE oldSlot = targetFile.value;
-    targetFile.value = nullptr;
-    if (!CloseHandle(oldSlot)) return 5;
+    const auto oldSlot = reinterpret_cast<uintptr_t>(targetFile.value);
     Raw replacement;
     {
-        // Create the new file object before freeing the original slot.
+        // Preallocate before releasing the slot; only its numeric identity survives closure.
+        std::vector<Raw> occupied(4096);
+        const HANDLE original = targetFile.value;
+        targetFile.value = nullptr;
+        if (!CloseHandle(original)) return 5;
         // Direct local duplicates avoid transient allocations inside file-open APIs.
-        std::array<Raw, 4096> occupied{};
         const HANDLE self = GetCurrentProcess();
         for (auto& filler : occupied) {
             HANDLE raw = nullptr;
             if (!DuplicateHandle(self, seed.value, self, &raw, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
                 !raw || raw == INVALID_HANDLE_VALUE) return 6;
-            if (raw == oldSlot) { replacement.value = raw; break; }
+            if (reinterpret_cast<uintptr_t>(raw) == oldSlot) { replacement.value = raw; break; }
             filler.value = raw;
         }
         for (auto& filler : occupied) {
@@ -268,7 +269,7 @@ int D4HoldSwitch(const wchar_t* mode, const wchar_t* target, const wchar_t* othe
     if (!CloseHandle(seed.value)) return 7;
     seed.value = nullptr;
     // All filler references are gone; only the exact replacement may remain.
-    if (replacement.value != oldSlot) return 9;
+    if (reinterpret_cast<uintptr_t>(replacement.value) != oldSlot) return 9;
     if (!SetEvent(releasedEvent.get())) return 8;
     const DWORD waited = WaitForSingleObject(stopEvent.get(), 30000);
     return waited == WAIT_OBJECT_0 ? 0 : 10;
