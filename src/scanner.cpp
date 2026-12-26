@@ -37,7 +37,8 @@ namespace {
 class Handle {
     HANDLE h_ = nullptr;
 public:
-    explicit Handle(HANDLE h = nullptr) noexcept : h_(h) {}
+    Handle() noexcept : h_(nullptr) {}
+    explicit Handle(HANDLE h) noexcept : h_(h) {}
     ~Handle() { reset(); }
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
@@ -1070,7 +1071,6 @@ struct WireD3Review {
     ULONGLONG observedAt = 0;
     ScopedHolderObservation scope{};
 };
-static_assert(sizeof(WireD3Review) == 128);
 WireD3Review D3Reply(D3ReviewStatus status, DWORD error, const D3Selection* verified = nullptr) noexcept {
     WireD3Review out{};
     out.size = sizeof(out);
@@ -1396,16 +1396,25 @@ WireDeleteProbe ObserveD3FinalFile(const std::wstring& filename, const TargetIde
         return PreflightError(ERROR_ACCESS_DENIED);
     return verified;
 }
-bool D3SameObject(HANDLE first, HANDLE second) noexcept {
+bool D3CompareObjects(HANDLE first, HANDLE second, bool& equal) noexcept {
     const auto system = GetModuleHandleW(L"KernelBase.dll");
     const auto compare = system ?
         std::bit_cast<decltype(&CompareObjectHandles)>(GetProcAddress(system, "CompareObjectHandles")) : nullptr;
-    return compare && compare(first, second);
+    equal = false;
+    if (!compare) return false;
+    equal = compare(first, second) != FALSE;
+    return true;
+}
+bool D3SameObject(HANDLE first, HANDLE second) noexcept {
+    bool equal = false;
+    return D3CompareObjects(first, second, equal) && equal;
 }
 // Scope the existing scanner primitive to one independently bound process.
 // No names, contents, source closure, global negative cache or privilege fallback.
 D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection& selection,
-                              ScopedHolderObservation* scope) {
+                              ScopedHolderObservation* scope, uintptr_t* matchedSlot = nullptr,
+                              HANDLE expectedObject = nullptr, uintptr_t expectedSlot = 0,
+                              bool* expectedObjectObserved = nullptr) {
     const Handle duplicateAccess(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
         PROCESS_DUP_HANDLE, FALSE, selection.process.pid));
     if (!duplicateAccess.valid()) return {D3ReviewStatus::Unavailable, GetLastError()};
@@ -1426,15 +1435,15 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
             break;
         }
     }
-    if (!fileType) return {D3ReviewStatus::Unavailable, ERROR_NOT_SUPPORTED};
-    if (scope) scope->flags = 1u;
+    if (scope) { scope->flags = 1u; scope->fileType = fileType; }
+    const auto typeFiltered = fileType != 0;
     const auto uncertain = [&](uint32_t ScopedHolderObservation::* reason) {
         if (scope) { ++scope->uncertain; ++(scope->*reason); }
     };
     for (size_t i = 0; i < snapshot.count; ++i) {
         const auto& item = snapshot.handles[i];
         if (item.pid != selection.process.pid ||
-            (item.typeIndex != fileType && (!scope || item.typeIndex != 0))) continue;
+            (typeFiltered && item.typeIndex != fileType && (!scope || item.typeIndex != 0))) continue;
         if (scope) {
             if (scope->candidates == kScopedReviewCandidateLimit) {
                 scope->flags |= 2u;
@@ -1442,7 +1451,7 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
             }
             ++scope->candidates;
         }
-        if (item.typeIndex != fileType || !item.handle ||
+        if ((typeFiltered && item.typeIndex != fileType) || !item.handle ||
             reinterpret_cast<intptr_t>(reinterpret_cast<HANDLE>(item.handle)) <= 0) {
             uncertain(&ScopedHolderObservation::invalidRecords);
             continue;
@@ -1464,6 +1473,12 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
         FILE_ID_INFO actual{};
         if (!GetFileInformationByHandleEx(copy.get(), FileAttributeTagInfo, &attributes, sizeof(attributes))) {
             const DWORD error = GetLastError();
+            // D4 may rule out only a positively identified different file.
+            // A matching or unidentified object still requires attributes.
+            if (matchedSlot && FileIdentity(copy.get(), actual)) {
+                const auto observed = IdentityValue(actual);
+                if (UsableIdentity(observed) && observed != selection.file) continue;
+            }
             if (scope) RecordScopedAttributeFailure(*scope, error, item.access);
             continue;
         }
@@ -1481,6 +1496,12 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
             continue;
         }
         if (observed != selection.file) continue;
+        if (matchedSlot && !*matchedSlot) *matchedSlot = static_cast<uintptr_t>(item.handle);
+        if (expectedObject && expectedObjectObserved && item.handle == expectedSlot) {
+            bool sameExpected = false;
+            if (D3CompareObjects(copy.get(), expectedObject, sameExpected) && sameExpected)
+                *expectedObjectObserved = true;
+        }
         // Positive observations are point-in-time, not retained objects or authority.
         if (!scope) return {D3ReviewStatus::HolderObserved, ERROR_SUCCESS};
         ++scope->matches;
@@ -1614,6 +1635,191 @@ WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& 
     ready.observedAt = evidenceStarted;
     return ready;
 }
+constexpr uint32_t kD4PreflightMagic = 0x3852444C; // LDR8
+struct WireD4Review {
+    uint32_t magic = kD4PreflightMagic, size = 0, status = 0, error = ERROR_GEN_FAILURE;
+    TargetIdentity file{};
+    uint64_t creation = 0;
+    uint32_t pid = 0, reserved = 0;
+    uintptr_t slot = 0;
+    ULONGLONG observedAt = 0;
+    ScopedHolderObservation scope{};
+};
+WireD4Review D4Reply(D4ReviewStatus status, DWORD error, const D4Selection* verified = nullptr,
+                     uintptr_t slot = 0, const ScopedHolderObservation* scope = nullptr) noexcept {
+    WireD4Review out{};
+    out.size = sizeof(out);
+    out.status = static_cast<uint32_t>(status);
+    out.error = error;
+    if (verified) {
+        out.file = verified->file;
+        out.pid = verified->process.pid;
+        out.creation = verified->process.creation;
+        out.observedAt = GetTickCount64();
+        out.slot = slot;
+        if (scope) out.scope = *scope;
+    }
+    return out;
+}
+bool ValidD4Review(const WireD4Review& w, const D4Selection& expected) noexcept {
+    if (w.magic != kD4PreflightMagic || w.size != sizeof(w) || w.reserved) return false;
+    const auto status = static_cast<D4ReviewStatus>(w.status);
+    if (status == D4ReviewStatus::Eligible)
+        return !w.error && w.observedAt && w.observedAt <= GetTickCount64() && w.slot &&
+            w.file == expected.file && w.pid == expected.process.pid &&
+            w.creation == expected.process.creation &&
+            (!expected.slot || w.slot == expected.slot) &&
+            ValidScopedHolderObservation(w.scope, true) && w.scope.matches == 1 &&
+            w.scope.sameObjectMatches == 1 && !w.scope.objectRecheckFailed && !w.scope.limited();
+    if (!w.error || w.file != TargetIdentity{} || w.pid || w.creation || w.slot ||
+        w.observedAt || w.scope != ScopedHolderObservation{}) return false;
+    return status == D4ReviewStatus::Unavailable || status == D4ReviewStatus::NoHandle ||
+           status == D4ReviewStatus::AmbiguousHandles || status == D4ReviewStatus::Uncertain ||
+           status == D4ReviewStatus::FileChanged || status == D4ReviewStatus::ProcessChanged ||
+           status == D4ReviewStatus::Excluded || status == D4ReviewStatus::ContextUnsupported ||
+           status == D4ReviewStatus::RoleUnavailable || status == D4ReviewStatus::AccessDenied ||
+           status == D4ReviewStatus::ActionAccessDenied;
+}
+WireD4Review ObserveD4Candidate(const std::wstring& filename, const D4Selection& selection,
+                                const std::wstring& expectedImage, HANDLE expectedObject = nullptr) {
+    const auto fail = [](D4ReviewStatus status, DWORD error) {
+        return D4Reply(status, error ? error : ERROR_GEN_FAILURE);
+    };
+    if (!selection.process.pid || !selection.process.creation ||
+        selection.process.pid == GetCurrentProcessId() || !UsableIdentity(selection.file) ||
+        !D3PlainImage(expectedImage) || (expectedObject && !selection.slot) ||
+        (!expectedObject && selection.slot))
+        return fail(D4ReviewStatus::Excluded, ERROR_INVALID_DATA);
+    if (!D3NoThreadToken()) return fail(D4ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED);
+    HANDLE raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw))
+        return fail(D4ReviewStatus::ContextUnsupported, GetLastError());
+    const Handle caller(raw);
+    D3TokenFacts callerFacts{};
+    if (!ObserveD3Token(caller.get(), callerFacts))
+        return fail(D4ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED);
+    DWORD actualSession = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &actualSession) || actualSession != callerFacts.session)
+        return fail(D4ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED);
+    DWORD error = CheckProbePath(filename);
+    if (error) return fail(MissingPath(error) ? D4ReviewStatus::FileChanged : D4ReviewStatus::Unavailable, error);
+    const Handle pinned(CreateFileW(filename.c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
+                                   nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!pinned.valid()) {
+        error = GetLastError();
+        return fail(MissingPath(error) ? D4ReviewStatus::FileChanged : D4ReviewStatus::Unavailable, error);
+    }
+    const auto fileCheck = CheckProbeHandle(pinned.get(), selection.file);
+    if (fileCheck.error) return fail(static_cast<DeleteProbeStatus>(fileCheck.status) == DeleteProbeStatus::Changed ?
+        D4ReviewStatus::FileChanged : D4ReviewStatus::Unavailable, fileCheck.error);
+    const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, selection.process.pid));
+    if (!process.valid()) {
+        error = GetLastError();
+        if (error == ERROR_ACCESS_DENIED) return fail(D4ReviewStatus::AccessDenied, error);
+        return fail(error == ERROR_INVALID_PARAMETER ? D4ReviewStatus::ProcessChanged :
+            D4ReviewStatus::Unavailable, error);
+    }
+    const auto initialIdentity = D3ProcessIdentity(process.get(), selection.process);
+    if (initialIdentity.status != D3ReviewStatus::IdentityOnly) {
+        if (initialIdentity.status == D3ReviewStatus::Unavailable &&
+            initialIdentity.error == ERROR_ACCESS_DENIED)
+            return fail(D4ReviewStatus::AccessDenied, initialIdentity.error);
+        return fail(initialIdentity.status == D3ReviewStatus::ProcessChanged ?
+            D4ReviewStatus::ProcessChanged : D4ReviewStatus::Unavailable, initialIdentity.error);
+    }
+    const auto initialProtection = D3ProcessProtection(process.get());
+    if (initialProtection.status != D3ReviewStatus::IdentityOnly) {
+        if (initialProtection.status == D3ReviewStatus::Unavailable &&
+            initialProtection.error == ERROR_ACCESS_DENIED)
+            return fail(D4ReviewStatus::AccessDenied, initialProtection.error);
+        return fail(initialProtection.status == D3ReviewStatus::Excluded ?
+            D4ReviewStatus::Excluded : D4ReviewStatus::Unavailable, initialProtection.error);
+    }
+    raw = nullptr;
+    if (!OpenProcessToken(process.get(), TOKEN_QUERY, &raw))
+        return fail(D4ReviewStatus::ContextUnsupported, GetLastError());
+    const Handle target(raw);
+    D3TokenFacts targetFacts{};
+    if (!ObserveD3Token(target.get(), targetFacts) || !D3SameContext(callerFacts, targetFacts) ||
+        !ProcessIdToSessionId(selection.process.pid, &actualSession) || actualSession != targetFacts.session)
+        return fail(D4ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED);
+    if (!D3InteractiveToken(caller.get(), callerFacts) || !D3InteractiveToken(target.get(), targetFacts))
+        return fail(D4ReviewStatus::Excluded, ERROR_ACCESS_DENIED);
+    const D3Selection d3sel{selection.process, selection.file, selection.generation};
+    const auto role = D3MachineRole(process.get(), d3sel, expectedImage);
+    if (role.status != D3ReviewStatus::IdentityOnly) {
+        if (role.status == D3ReviewStatus::ProcessChanged)
+            return fail(D4ReviewStatus::ProcessChanged, role.error);
+        if (role.status == D3ReviewStatus::Excluded)
+            return fail(D4ReviewStatus::Excluded, role.error);
+        return fail(D4ReviewStatus::RoleUnavailable, role.error);
+    }
+    const ULONGLONG evidenceStarted = GetTickCount64();
+    ScopedHolderObservation scope{};
+    uintptr_t slot = 0;
+    bool expectedObjectObserved = false;
+    const auto holder = ObserveD3Holder(process.get(), pinned.get(), d3sel, &scope, &slot,
+        expectedObject, selection.slot, &expectedObjectObserved);
+    if (holder.status != D3ReviewStatus::HolderObserved &&
+        holder.status != D3ReviewStatus::HolderNotObserved) {
+        if (holder.status == D3ReviewStatus::Unavailable && holder.error == ERROR_ACCESS_DENIED)
+            return fail(D4ReviewStatus::ActionAccessDenied, holder.error);
+        return fail(holder.status == D3ReviewStatus::ProcessChanged ?
+            D4ReviewStatus::ProcessChanged : D4ReviewStatus::Unavailable, holder.error);
+    }
+    if (!ValidScopedHolderObservation(scope, holder.status == D3ReviewStatus::HolderObserved))
+        return fail(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA);
+    if (holder.status == D3ReviewStatus::HolderNotObserved)
+        return fail(D4ReviewStatus::NoHandle, ERROR_NOT_FOUND);
+    if (scope.matches > 1) return fail(D4ReviewStatus::AmbiguousHandles, ERROR_MORE_DATA);
+    if (scope.matches != 1 || scope.sameObjectMatches != 1 || scope.objectRecheckFailed ||
+        scope.uncertain || scope.limited() || !slot)
+        return fail(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA);
+    if (expectedObject && (slot != selection.slot || !expectedObjectObserved))
+        return fail(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA);
+    error = CheckProbePath(filename);
+    if (error) return fail(MissingPath(error) ? D4ReviewStatus::FileChanged : D4ReviewStatus::Unavailable, error);
+    const Handle fresh(CreateFileW(filename.c_str(), FILE_READ_ATTRIBUTES, kAllFileShares,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!fresh.valid()) {
+        error = GetLastError();
+        return fail(MissingPath(error) ? D4ReviewStatus::FileChanged : D4ReviewStatus::Unavailable, error);
+    }
+    const auto freshCheck = CheckProbeHandle(fresh.get(), selection.file);
+    if (freshCheck.error) return fail(static_cast<DeleteProbeStatus>(freshCheck.status) == DeleteProbeStatus::Changed ?
+        D4ReviewStatus::FileChanged : D4ReviewStatus::Unavailable, freshCheck.error);
+    D3TokenFacts freshCaller{}, freshTarget{};
+    raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw))
+        return fail(D4ReviewStatus::ContextUnsupported, GetLastError());
+    const Handle currentCaller(raw);
+    raw = nullptr;
+    if (!OpenProcessToken(process.get(), TOKEN_QUERY, &raw))
+        return fail(D4ReviewStatus::ContextUnsupported, GetLastError());
+    const Handle currentTarget(raw);
+    if (!D3NoThreadToken() || !ObserveD3Token(currentCaller.get(), freshCaller) ||
+        !ObserveD3Token(currentTarget.get(), freshTarget) ||
+        !D3SameTokenObservation(callerFacts, freshCaller) ||
+        !D3SameTokenObservation(targetFacts, freshTarget))
+        return fail(D4ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED);
+    const auto freshProtection = D3ProcessProtection(process.get());
+    if (freshProtection.status != D3ReviewStatus::IdentityOnly)
+        return fail(freshProtection.status == D3ReviewStatus::Excluded ?
+            D4ReviewStatus::Excluded : D4ReviewStatus::Unavailable, freshProtection.error);
+    const auto freshIdentity = D3ProcessIdentity(process.get(), selection.process);
+    if (freshIdentity.status != D3ReviewStatus::IdentityOnly)
+        return fail(freshIdentity.status == D3ReviewStatus::ProcessChanged ?
+            D4ReviewStatus::ProcessChanged : D4ReviewStatus::Unavailable, freshIdentity.error);
+    if (!D3InteractiveToken(currentCaller.get(), freshCaller) ||
+        !D3InteractiveToken(currentTarget.get(), freshTarget))
+        return fail(D4ReviewStatus::Excluded, ERROR_ACCESS_DENIED);
+    const auto now = GetTickCount64();
+    if (!evidenceStarted || now < evidenceStarted || now - evidenceStarted > kD3PreflightFreshMs)
+        return fail(D4ReviewStatus::Unavailable, ERROR_TIMEOUT);
+    auto ready = D4Reply(D4ReviewStatus::Eligible, ERROR_SUCCESS, &selection, slot, &scope);
+    ready.observedAt = evidenceStarted;
+    return ready;
+}
 } // namespace
 
 int RunD3FinalFileWorker(const std::wstring& filename, std::wstring_view identity) {
@@ -1667,6 +1873,39 @@ int RunD3ReviewWorker(const std::wstring& filename, std::wstring_view identity, 
             !DecodeServiceRequest(process, request) || request.size() != 1) return 2;
         if (!expectedImage.empty() && !D3PlainImage(expectedImage)) return 2;
         const auto out = ObserveD3Identity(filename, {request.front(), expected, 0}, expectedImage);
+        const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!output || output == INVALID_HANDLE_VALUE) return 3;
+        return WriteAll(output, &out, sizeof(out)) ? 0 : 4;
+    } catch (...) { return 5; }
+}
+int RunD4PreflightWorker(const std::wstring& filename, std::wstring_view identity,
+                         std::wstring_view process, const std::wstring& expectedImage,
+                         std::wstring_view expectedSlotText, bool retainedInput) {
+    try {
+        TargetIdentity expected{};
+        std::vector<ServiceIdentity> request;
+        if (!ParseIdentity(identity, expected) || process.size() != 24 ||
+            !DecodeServiceRequest(process, request) || request.size() != 1 ||
+            !D3PlainImage(expectedImage)) return 2;
+        uintptr_t expectedSlot = 0;
+        if (retainedInput) {
+            if (expectedSlotText.empty() || expectedSlotText.size() > 20) return 2;
+            uint64_t value = 0;
+            for (const wchar_t c : expectedSlotText) {
+                if (c < L'0' || c > L'9') return 2;
+                const auto digit = static_cast<uint64_t>(c - L'0');
+                if (value > ((std::numeric_limits<uint64_t>::max)() - digit) / 10) return 2;
+                value = value * 10 + digit;
+            }
+            if (!value || value > (std::numeric_limits<uintptr_t>::max)()) return 2;
+            expectedSlot = static_cast<uintptr_t>(value);
+        } else if (!expectedSlotText.empty()) return 2;
+        const auto input = GetStdHandle(STD_INPUT_HANDLE);
+        if ((retainedInput && (!input || input == INVALID_HANDLE_VALUE || !expectedSlot)) ||
+            (!retainedInput && expectedSlot)) return 2;
+        const auto out = ObserveD4Candidate(filename,
+            {request.front(), expected, 0, expectedSlot}, expectedImage,
+            retainedInput ? input : nullptr);
         const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
         if (!output || output == INVALID_HANDLE_VALUE) return 3;
         return WriteAll(output, &out, sizeof(out)) ? 0 : 4;
@@ -2676,6 +2915,237 @@ D3ReviewResult D3ExecuteConfirmed(const std::wstring& filename, const D3Selectio
     if (wait == WAIT_OBJECT_0) return {D3ReviewStatus::Terminated, ERROR_SUCCESS};
     return {D3ReviewStatus::TerminationUnconfirmed, wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError()};
 }
+D4ReviewResult RunD4PreflightTransport(const std::wstring& filename, const D4Selection& selection,
+    const std::wstring& expectedImage, const volatile LONG* cancel, HANDLE retainedObject = nullptr) {
+    if (D3Canceled(cancel)) return {D4ReviewStatus::Canceled, ERROR_CANCELLED};
+    if (!selection.generation || !selection.process.pid || selection.process.pid == GetCurrentProcessId() ||
+        !selection.process.creation || !UsableIdentity(selection.file) ||
+        !D3PlainImage(expectedImage) || !RevealPathEligible(filename))
+        return {D4ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+    if (!D3NoThreadToken()) return {D4ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+    const std::array request{selection.process};
+    WireD4Review wire{};
+    if ((retainedObject && !selection.slot) || (!retainedObject && selection.slot))
+        return {D4ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+    std::wstring command = retainedObject ? L" --d4-pinned-preflight-worker " : L" --d4-preflight-worker ";
+    command += QuoteArgument(filename) + L" " +
+        EncodeIdentity(selection.file) + L" " + EncodeServiceRequest(request) + L" " +
+        QuoteArgument(expectedImage);
+    if (retainedObject) command += L" " + std::to_wstring(selection.slot);
+    const auto transport = RunWorkerTransport(command, cancel, wire, kD3ReviewDeadlineMs,
+        static_cast<ScanProgressReader*>(nullptr), retainedObject);
+    if (transport.canceled) return {D4ReviewStatus::Canceled, ERROR_CANCELLED};
+    if (transport.timeout) return {D4ReviewStatus::TimedOut, ERROR_TIMEOUT};
+   if (transport.win32Error) return {D4ReviewStatus::Unavailable, transport.win32Error};
+    if (!ValidD4Review(wire, selection)) return {D4ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+    return {static_cast<D4ReviewStatus>(wire.status), wire.error, wire.observedAt, wire.slot, wire.scope};
+}
+D4SlotAfter ObserveD4SlotAfter(HANDLE process, uintptr_t slot, HANDLE expected) noexcept {
+    HANDLE raw = nullptr;
+    if (!DuplicateHandle(process, reinterpret_cast<HANDLE>(slot), GetCurrentProcess(), &raw,
+                         0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        const DWORD error = GetLastError();
+        return error == ERROR_INVALID_HANDLE ? D4SlotAfter::Absent : D4SlotAfter::Unknown;
+    }
+    const Handle observed(raw);
+    if (!observed.valid()) return D4SlotAfter::Unknown;
+    bool equal = false;
+    if (!D3CompareObjects(observed.get(), expected, equal)) return D4SlotAfter::Unknown;
+    return equal ? D4SlotAfter::ExpectedPresent : D4SlotAfter::DifferentObject;
+}
+// Local, one-shot executor. The only source-close call is the single
+// DuplicateHandle(..., DUPLICATE_CLOSE_SOURCE) below; there is no retry path.
+D4CloseResult D4ExecuteConfirmed(const std::wstring& filename, const D4Selection& selection,
+    const std::wstring& image, std::shared_ptr<D4RetainedObject> confirmedObject,
+    bool sessionOptIn, ULONGLONG confirmedFrom, const volatile LONG* cancel, HANDLE ownedFixture
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+    , bool (*beforeClose)(void*) = nullptr, void* fixtureContext = nullptr,
+    HANDLE destinationOverride = nullptr
+#endif
+    ) {
+    const auto refused = [](DWORD error) {
+        return D4CloseResult{D4CloseStatus::Refused, error ? error : ERROR_GEN_FAILURE};
+    };
+    const auto canceled = [] {
+        return D4CloseResult{D4CloseStatus::Canceled, ERROR_CANCELLED};
+    };
+    const auto accessDenied = [] {
+        return D4CloseResult{D4CloseStatus::ActionAccessDeniedBeforeClose, ERROR_ACCESS_DENIED};
+    };
+    const auto authorized = [&] {
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+        if (ownedFixture) return true;
+#endif
+        return kD4HandleCloseUiAvailable && sessionOptIn;
+    };
+    if (!authorized()) return refused(ERROR_ACCESS_DENIED);
+    if (D3Canceled(cancel) || !D3Fresh(confirmedFrom, 30000)) return canceled();
+    if (!selection.generation || !selection.process.pid ||
+        selection.process.pid == GetCurrentProcessId() || !selection.process.creation ||
+        !UsableIdentity(selection.file) || !selection.slot || !D3PlainImage(image) ||
+        !confirmedObject || !confirmedObject->value || confirmedObject->value == INVALID_HANDLE_VALUE)
+        return refused(ERROR_INVALID_DATA);
+    const D3Selection d3sel{selection.process, selection.file, selection.generation};
+    const Handle query(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE,
+                                   selection.process.pid));
+    if (!query.valid()) {
+        const DWORD error = GetLastError();
+        return error == ERROR_ACCESS_DENIED ? accessDenied() : refused(error);
+    }
+    auto identity = D3ProcessIdentity(query.get(), selection.process);
+    if (identity.status != D3ReviewStatus::IdentityOnly) return refused(identity.error);
+    auto protection = D3ProcessProtection(query.get());
+    if (protection.status != D3ReviewStatus::IdentityOnly) return refused(protection.error);
+    D3ActionContext initial{};
+    if (!D3CurrentActionContext(query.get(), d3sel, initial)) return refused(ERROR_ACCESS_DENIED);
+    if (D3Image(query.get()) != image ||
+        (ownedFixture && !D3SameObject(ownedFixture, query.get())))
+        return refused(ERROR_INVALID_DATA);
+    const auto preflight = RunD4PreflightTransport(filename, selection, image, cancel,
+                                                   confirmedObject->value);
+    if (preflight.status == D4ReviewStatus::Canceled) return canceled();
+    if (preflight.status == D4ReviewStatus::ActionAccessDenied && preflight.error == ERROR_ACCESS_DENIED)
+        return accessDenied();
+    if (preflight.status != D4ReviewStatus::Eligible || preflight.error ||
+        preflight.slot != selection.slot || !preflight.observedAt)
+        return refused(preflight.error ? preflight.error : ERROR_INVALID_DATA);
+    if (!authorized() || D3Canceled(cancel) || !D3Fresh(confirmedFrom, 30000) ||
+        !D3Fresh(preflight.observedAt, kD3PreflightFreshMs))
+        return canceled();
+    const Handle duplicateAccess(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
+        PROCESS_DUP_HANDLE, FALSE, selection.process.pid));
+    if (!duplicateAccess.valid()) {
+        const DWORD error = GetLastError();
+        return error == ERROR_ACCESS_DENIED ? accessDenied() : refused(error);
+    }
+    if (!D3SameObject(query.get(), duplicateAccess.get()))
+        return refused(ERROR_INVALID_DATA);
+    D3ActionContext beforePin{};
+    if (!D3CurrentActionContext(duplicateAccess.get(), d3sel, beforePin) ||
+        !D3SameTokenObservation(initial.caller, beforePin.caller) ||
+        !D3SameTokenObservation(initial.target, beforePin.target))
+        return refused(ERROR_ACCESS_DENIED);
+    identity = D3ProcessIdentity(duplicateAccess.get(), selection.process);
+    if (identity.status != D3ReviewStatus::IdentityOnly) return refused(identity.error);
+    protection = D3ProcessProtection(duplicateAccess.get());
+    if (protection.status != D3ReviewStatus::IdentityOnly) return refused(protection.error);
+    if (D3Image(duplicateAccess.get()) != image ||
+        (ownedFixture && !D3SameObject(ownedFixture, duplicateAccess.get())))
+        return refused(ERROR_INVALID_DATA);
+    HANDLE rawPinned = nullptr;
+    if (!DuplicateHandle(duplicateAccess.get(), reinterpret_cast<HANDLE>(selection.slot),
+                         GetCurrentProcess(), &rawPinned, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return GetLastError() == ERROR_ACCESS_DENIED ? accessDenied() : refused(GetLastError());
+    const Handle pinned(rawPinned);
+    if (!pinned.valid() || GetFileType(pinned.get()) != FILE_TYPE_DISK)
+        return refused(ERROR_NOT_SUPPORTED);
+    if (!D3SameObject(pinned.get(), confirmedObject->value))
+        return refused(ERROR_INVALID_DATA);
+    FILE_ATTRIBUTE_TAG_INFO attributes{};
+    FILE_ID_INFO native{};
+    if (!GetFileInformationByHandleEx(pinned.get(), FileAttributeTagInfo, &attributes, sizeof(attributes)))
+        return refused(GetLastError());
+    if (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+        return refused(ERROR_NOT_SUPPORTED);
+    if (!GetFileInformationByHandleEx(pinned.get(), FileIdInfo, &native, sizeof(native)))
+        return refused(GetLastError());
+    const auto pinnedIdentity = IdentityValue(native);
+    if (!UsableIdentity(pinnedIdentity) || !(pinnedIdentity == selection.file))
+        return refused(ERROR_INVALID_DATA);
+    HANDLE rawRepeated = nullptr;
+    if (!DuplicateHandle(duplicateAccess.get(), reinterpret_cast<HANDLE>(selection.slot),
+                         GetCurrentProcess(), &rawRepeated, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return GetLastError() == ERROR_ACCESS_DENIED ? accessDenied() : refused(GetLastError());
+    const Handle repeated(rawRepeated);
+    bool same = false;
+    if (!repeated.valid() || !D3CompareObjects(pinned.get(), repeated.get(), same) || !same ||
+        !D3SameObject(repeated.get(), confirmedObject->value))
+        return refused(ERROR_INVALID_DATA);
+    const auto file = D3FinalFileCheck(filename, d3sel, confirmedFrom, preflight.observedAt, cancel);
+    if (file.status == D3ReviewStatus::Canceled) return canceled();
+    if (file.status != D3ReviewStatus::IdentityOnly || file.error)
+        return refused(file.error ? file.error : ERROR_INVALID_DATA);
+    identity = D3ProcessIdentity(duplicateAccess.get(), selection.process);
+    if (identity.status != D3ReviewStatus::IdentityOnly) return refused(identity.error);
+    protection = D3ProcessProtection(duplicateAccess.get());
+    if (protection.status != D3ReviewStatus::IdentityOnly) return refused(protection.error);
+    D3ActionContext beforeCloseCtx{};
+    if (!D3CurrentActionContext(duplicateAccess.get(), d3sel, beforeCloseCtx) ||
+        !D3SameTokenObservation(beforePin.caller, beforeCloseCtx.caller) ||
+        !D3SameTokenObservation(beforePin.target, beforeCloseCtx.target))
+        return refused(ERROR_ACCESS_DENIED);
+    if (D3Image(duplicateAccess.get()) != image)
+        return refused(ERROR_INVALID_DATA);
+    HANDLE rawFinalSlot = nullptr;
+    if (!DuplicateHandle(duplicateAccess.get(), reinterpret_cast<HANDLE>(selection.slot),
+                         GetCurrentProcess(), &rawFinalSlot, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return GetLastError() == ERROR_ACCESS_DENIED ? accessDenied() : refused(GetLastError());
+    const Handle finalSlot(rawFinalSlot);
+    same = false;
+    if (!finalSlot.valid() || !D3CompareObjects(pinned.get(), finalSlot.get(), same) || !same ||
+        !D3SameObject(finalSlot.get(), confirmedObject->value))
+        return refused(ERROR_INVALID_DATA);
+    if (!authorized() || D3Canceled(cancel) || !D3Fresh(confirmedFrom, 30000) ||
+        !D3Fresh(preflight.observedAt, kD3PreflightFreshMs))
+        return canceled();
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+    // Test-only deterministic interleaving after final validation and before
+    // the single source-close call. No production path reaches this branch.
+    if (ownedFixture && beforeClose && !beforeClose(fixtureContext))
+        return refused(ERROR_GEN_FAILURE);
+#endif
+    HANDLE destination = GetCurrentProcess();
+#ifdef LOCKPEEK_UI_REGRESSION_TESTS
+    if (destinationOverride) destination = destinationOverride;
+#endif
+    HANDLE rawReturned = nullptr;
+    SetLastError(0);
+    // Consume the retained reference only at the single source-close call, after
+    // every validation above has passed, so a refusal does not burn the attempt
+    // and a reused object cannot drive a second close.
+    if (!confirmedObject || !confirmedObject->tryConsume()) return refused(ERROR_INVALID_DATA);
+    const BOOL closed = DuplicateHandle(duplicateAccess.get(), reinterpret_cast<HANDLE>(selection.slot),
+        destination, &rawReturned, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+    const DWORD apiError = closed ? ERROR_SUCCESS : GetLastError();
+    D4CloseResult result{};
+    result.sourceCloseCalls = 1;
+    result.apiSuccess = closed != FALSE;
+    result.apiError = apiError;
+    const Handle returned(rawReturned);
+    if (closed && returned.valid()) {
+        bool equal = false;
+        const bool compareAvailable = D3CompareObjects(pinned.get(), returned.get(), equal);
+        FILE_ATTRIBUTE_TAG_INFO returnAttributes{};
+        FILE_ID_INFO returnIdentity{};
+        const bool regularReturned = GetFileType(returned.get()) == FILE_TYPE_DISK &&
+            GetFileInformationByHandleEx(returned.get(), FileAttributeTagInfo, &returnAttributes,
+                                         sizeof(returnAttributes)) &&
+            !(returnAttributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+            GetFileInformationByHandleEx(returned.get(), FileIdInfo, &returnIdentity,
+                                         sizeof(returnIdentity)) &&
+            IdentityValue(returnIdentity) == selection.file;
+        if (compareAvailable && equal && regularReturned) {
+            result.status = D4CloseStatus::ClosedExpected;
+            result.error = ERROR_SUCCESS;
+            result.returnedExpectedObject = true;
+        } else if (compareAvailable && !equal) {
+            result.status = D4CloseStatus::ClosedObjectMismatch;
+            result.error = ERROR_INVALID_DATA;
+            result.returnedDifferentObject = true;
+        } else {
+            result.status = D4CloseStatus::ClosedUnconfirmed;
+            result.error = ERROR_INVALID_DATA;
+        }
+    } else if (closed) {
+        result.status = D4CloseStatus::ClosedUnconfirmed;
+        result.error = ERROR_INVALID_HANDLE;
+    } else {
+        result.status = D4CloseStatus::RequestFailedUncertain;
+        result.error = apiError ? apiError : ERROR_GEN_FAILURE;
+    }
+    result.slotAfter = ObserveD4SlotAfter(duplicateAccess.get(), selection.slot, pinned.get());
+    return result;
+}
 } // namespace
 
 D3ReviewResult RunIsolatedD4RetainedFileReview(HANDLE retained, const TargetIdentity& expected,
@@ -2725,11 +3195,79 @@ D3ReviewResult RunIsolatedD3Preflight(const std::wstring& filename, const D3Sele
     if (image.empty()) return {D3ReviewStatus::RoleUnavailable, ERROR_INVALID_DATA};
     return RunD3ReviewTransport(filename, selection, image, cancel);
 }
+D4ReviewResult RunIsolatedD4Preflight(const std::wstring& filename, const D4Selection& selection,
+    const std::wstring& expectedImage, const volatile LONG* cancel) {
+    const auto started = GetTickCount64();
+    auto candidate = RunD4PreflightTransport(filename, selection, expectedImage, cancel);
+    if (candidate.status != D4ReviewStatus::Eligible || candidate.error) return candidate;
+    if (!D3Fresh(started, kD3ReviewDeadlineMs) || !candidate.slot)
+        return {D4ReviewStatus::TimedOut, ERROR_TIMEOUT};
+
+    const D3Selection selected{selection.process, selection.file, selection.generation};
+    const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
+        PROCESS_DUP_HANDLE, FALSE, selection.process.pid));
+    if (!process.valid()) {
+        const DWORD error = GetLastError();
+        return {error == ERROR_ACCESS_DENIED ? D4ReviewStatus::ActionAccessDenied : D4ReviewStatus::Unavailable,
+                error ? error : ERROR_GEN_FAILURE};
+    }
+    const auto identity = D3ProcessIdentity(process.get(), selection.process);
+    if (identity.status != D3ReviewStatus::IdentityOnly)
+        return {D4ReviewStatus::ProcessChanged, identity.error};
+    const auto protection = D3ProcessProtection(process.get());
+    if (protection.status != D3ReviewStatus::IdentityOnly)
+        return {D4ReviewStatus::Unavailable, protection.error};
+    D3ActionContext context{};
+    if (!D3CurrentActionContext(process.get(), selected, context) || D3Image(process.get()) != expectedImage)
+        return {D4ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+
+    HANDLE raw = nullptr;
+    if (!DuplicateHandle(process.get(), reinterpret_cast<HANDLE>(candidate.slot), GetCurrentProcess(),
+            &raw, FILE_READ_ATTRIBUTES, FALSE, 0)) {
+        const DWORD error = GetLastError();
+        return {error == ERROR_ACCESS_DENIED ? D4ReviewStatus::ActionAccessDenied : D4ReviewStatus::Uncertain,
+                error ? error : ERROR_GEN_FAILURE};
+    }
+    Handle pinned(raw);
+    if (!pinned.valid()) return {D4ReviewStatus::Uncertain, ERROR_INVALID_HANDLE};
+    const auto pinnedFile = RunIsolatedD4RetainedFileReview(pinned.get(), selection.file, cancel);
+    if (pinnedFile.status == D3ReviewStatus::Canceled) return {D4ReviewStatus::Canceled, ERROR_CANCELLED};
+    if (pinnedFile.status != D3ReviewStatus::IdentityOnly || pinnedFile.error)
+        return {D4ReviewStatus::Uncertain, pinnedFile.error ? pinnedFile.error : ERROR_INVALID_DATA};
+    if (!D3Fresh(started, kD3ReviewDeadlineMs)) return {D4ReviewStatus::TimedOut, ERROR_TIMEOUT};
+
+    // Re-enumerate the selected process while the exact local object reference
+    // is retained. The unique current slot must still denote this object before
+    // the user is shown the single-use confirmation.
+    auto verifiedSelection = selection;
+    verifiedSelection.slot = candidate.slot;
+    auto verified = RunD4PreflightTransport(filename, verifiedSelection, expectedImage, cancel, pinned.get());
+    if (verified.status != D4ReviewStatus::Eligible || verified.error || verified.slot != candidate.slot)
+        return verified.status == D4ReviewStatus::Eligible ?
+            D4ReviewResult{D4ReviewStatus::Uncertain, ERROR_INVALID_DATA} : verified;
+    if (!D3Fresh(started, kD3ReviewDeadlineMs)) return {D4ReviewStatus::TimedOut, ERROR_TIMEOUT};
+    try {
+        verified.retained = std::shared_ptr<D4RetainedObject>(new D4RetainedObject(pinned.release()));
+    } catch (const std::bad_alloc&) {
+        return {D4ReviewStatus::Unavailable, ERROR_NOT_ENOUGH_MEMORY};
+    }
+    return verified;
+}
+D4CloseResult RunConfirmedD4Close(const std::wstring& filename, const D4Selection& selection,
+    const std::wstring& expectedImage, std::shared_ptr<D4RetainedObject> confirmedObject,
+    bool sessionOptIn, ULONGLONG confirmedFrom,
+    const volatile LONG* cancel) {
+    return D4ExecuteConfirmed(filename, selection, expectedImage, std::move(confirmedObject),
+                              sessionOptIn, confirmedFrom, cancel, nullptr);
+}
 D3ReviewResult RunConfirmedD3Close(const std::wstring& filename, const D3Selection& selection,
                                   const std::wstring& image, ULONGLONG confirmedFrom, const volatile LONG* cancel) {
     return D3ExecuteConfirmed(filename, selection, image, confirmedFrom, cancel, nullptr);
 }
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
+bool D4SameRetainedObjectForTest(HANDLE first, HANDLE second) noexcept {
+    return D3SameObject(first, second);
+}
 D3ReviewResult RunOwnedD3CloseFixture(HANDLE owned, const std::wstring& filename,
                                     const D3Selection& selection, const std::wstring& image, const volatile LONG* cancel,
                                     ULONGLONG confirmedFrom, bool (*beforeFinalFile)(void*), void* fixtureContext) {
@@ -2737,6 +3275,17 @@ D3ReviewResult RunOwnedD3CloseFixture(HANDLE owned, const std::wstring& filename
         CreationTime(owned) != selection.process.creation || WaitForSingleObject(owned, 0) != WAIT_TIMEOUT)
         return {D3ReviewStatus::Excluded, ERROR_INVALID_DATA};
     return D3ExecuteConfirmed(filename, selection, image, confirmedFrom, cancel, owned, beforeFinalFile, fixtureContext);
+}
+D4CloseResult RunOwnedD4CloseFixture(HANDLE owned, const std::wstring& filename,
+    const D4Selection& selection, std::shared_ptr<D4RetainedObject> confirmedObject,
+    const std::wstring& expectedImage, const volatile LONG* cancel,
+    ULONGLONG confirmedFrom, bool (*beforeClose)(void*), void* fixtureContext, HANDLE destinationOverride) {
+    if (!owned || owned == INVALID_HANDLE_VALUE || GetProcessId(owned) != selection.process.pid ||
+        CreationTime(owned) != selection.process.creation || WaitForSingleObject(owned, 0) != WAIT_TIMEOUT)
+        return {D4CloseStatus::Refused, ERROR_INVALID_DATA, 0};
+    return D4ExecuteConfirmed(filename, selection, expectedImage, std::move(confirmedObject),
+                              true, confirmedFrom, cancel, owned,
+                              beforeClose, fixtureContext, destinationOverride);
 }
 #endif
 

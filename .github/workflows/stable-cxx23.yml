@@ -84,6 +84,10 @@ jobs:
         run: |
           & .\x64\Release\LockPeekTests.exe 2>&1 | Tee-Object -FilePath '.artifacts/stable-tests.txt'
           if ($LASTEXITCODE -ne 0) { throw "Native tests failed: $LASTEXITCODE" }
+      - name: Ordinary local-account D3/D4 owned backend qualification
+        shell: pwsh
+        run: |
+          ./scripts/test-ordinary-context.ps1 -Runner './x64/Release/LockPeekTests.exe' -Report '.artifacts/stable-ordinary-d3-d4.txt'
       - name: Stable-built GUI startup and forged-message smoke
         shell: pwsh
         run: |

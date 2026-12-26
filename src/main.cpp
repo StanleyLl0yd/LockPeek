@@ -118,6 +118,17 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
         LocalFree(argv);
         return lockpeek::RunD4RetainedFileWorker(identity);
     }
+    if (argc == 6 && std::wstring_view(argv[1]) == L"--d4-preflight-worker" && argv[5][0]) {
+        const std::wstring filename = argv[2], identity = argv[3], process = argv[4], image = argv[5];
+        LocalFree(argv);
+        return lockpeek::RunD4PreflightWorker(filename, identity, process, image, {}, false);
+    }
+    if (argc == 7 && std::wstring_view(argv[1]) == L"--d4-pinned-preflight-worker" &&
+        argv[5][0] && argv[6][0]) {
+        const std::wstring filename = argv[2], identity = argv[3], process = argv[4], image = argv[5], slot = argv[6];
+        LocalFree(argv);
+        return lockpeek::RunD4PreflightWorker(filename, identity, process, image, slot, true);
+    }
     if (argc == 4 && std::wstring_view(argv[1]) == L"--d3-final-file-worker") {
         const std::wstring filename = argv[2], identity = argv[3];
         LocalFree(argv);

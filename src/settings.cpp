@@ -27,7 +27,8 @@ constexpr int kDialog = 301, kLanguageLabel = 310, kLanguage = 311,
               kThemeLabel = 312, kTheme = 313, kPreferenceNote = 314,
               kMenuLabel = 315, kMenuAdd = 316, kMenuRemove = 317,
               kStartupLabel = 318, kStartupToggle = 319, kIntegrationNote = 320,
-              kAbout = 321, kWaitNotifications = 322, kHelp = 323, kForceClose = 325;
+              kAbout = 321, kWaitNotifications = 322, kHelp = 323, kForceClose = 325,
+              kHandleClose = 331;
 constexpr int kAboutDialog = 302, kAboutText = 324, kBatchText = 326,
               kBatchFile = 327, kBatchInspect = 328, kBatchCopy = 329, kBatchFileLabel = 330;
 
@@ -130,7 +131,7 @@ void PaintDarkControl(HWND child, HDC dc, const DialogPalette& palette) {
     GetClientRect(child, &rect);
     const int id = GetDlgCtrlID(child);
     const bool combo = id == kLanguage || id == kTheme || id == kBatchFile;
-    const bool checkbox = id == kWaitNotifications || id == kForceClose;
+    const bool checkbox = id == kWaitNotifications || id == kForceClose || id == kHandleClose;
     const bool enabled = IsWindowEnabled(child) != FALSE;
     const LRESULT state = combo ? 0 : SendMessageW(child, BM_GETSTATE, 0, 0);
     const bool pressed = (state & BST_PUSHED) != 0;
@@ -225,6 +226,7 @@ struct DialogState {
     AppearancePreview callback = nullptr;
     void* context = nullptr;
     DialogPalette palette;
+    bool sessionHandleClose = false;
     const wchar_t* Text(const wchar_t* en, const wchar_t* ru) const { return english ? en : ru; }
 };
 
@@ -289,6 +291,11 @@ void LocalizeSettings(HWND dialog, DialogState& state) {
                    L"Разрешить принудительное завершение после подтверждения (риск потери данных)") :
         state.Text(L"Forced application close (not available)", L"Принудительное завершение приложения (недоступно)"));
     EnableWindow(GetDlgItem(dialog, kForceClose), !state.readOnly && kD3ForceUiAvailable);
+    SetDlgItemTextW(dialog, kHandleClose, kD4HandleCloseUiAvailable ?
+        state.Text(L"Allow expert foreign file-handle close for this session only (slot-reuse risk; not atomic; resets on restart)",
+                   L"Разрешить экспертное закрытие чужого дескриптора только в этом сеансе (риск повторного использования слота; не атомарно; сбрасывается при перезапуске)") :
+        state.Text(L"Foreign file-handle close (not available)", L"Закрытие чужого дескриптора (недоступно)"));
+    EnableWindow(GetDlgItem(dialog, kHandleClose), !state.readOnly && kD4HandleCloseUiAvailable);
     SetDlgItemTextW(dialog, kMenuAdd, state.Text(L"Add / refresh", L"Добавить / обновить"));
     SetDlgItemTextW(dialog, kMenuRemove, state.Text(L"Remove", L"Удалить"));
     SetDlgItemTextW(dialog, kIntegrationNote,
@@ -311,7 +318,8 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         LocalizeSettings(dialog, *state);
         CheckDlgButton(dialog, kWaitNotifications, state->initial.waitNotifications ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(dialog, kForceClose, kD3ForceUiAvailable && state->initial.forceClose ? BST_CHECKED : BST_UNCHECKED);
-        for (const int id : {kLanguage, kTheme, kWaitNotifications, kForceClose, kMenuAdd, kMenuRemove, kStartupToggle, kHelp, IDOK, IDCANCEL})
+        CheckDlgButton(dialog, kHandleClose, kD4HandleCloseUiAvailable && state->initial.handleClose ? BST_CHECKED : BST_UNCHECKED);
+        for (const int id : {kLanguage, kTheme, kWaitNotifications, kForceClose, kHandleClose, kMenuAdd, kMenuRemove, kStartupToggle, kHelp, IDOK, IDCANCEL})
             InstallDarkControl(dialog, id, state->palette);
         state->palette.Refresh(dialog, state->preview.theme);
         return TRUE;
@@ -368,8 +376,15 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         }
         const Preferences next{static_cast<Language>(language), static_cast<Theme>(theme),
             IsDlgButtonChecked(dialog, kWaitNotifications) == BST_CHECKED,
-             kD3ForceUiAvailable && IsDlgButtonChecked(dialog, kForceClose) == BST_CHECKED};
-        const DWORD error = next == state->initial ? ERROR_SUCCESS : SavePreferences(next);
+             kD3ForceUiAvailable && IsDlgButtonChecked(dialog, kForceClose) == BST_CHECKED,
+             kD4HandleCloseUiAvailable && IsDlgButtonChecked(dialog, kHandleClose) == BST_CHECKED};
+        // D4 opt-in is session-only and never written to the registry.
+        const Preferences persisted{next.language, next.theme, next.waitNotifications,
+                                    next.forceClose, false};
+        const Preferences previousPersisted{state->initial.language, state->initial.theme,
+            state->initial.waitNotifications, state->initial.forceClose, false};
+        const DWORD error = persisted == previousPersisted ? ERROR_SUCCESS : SavePreferences(persisted);
+        state->sessionHandleClose = next.handleClose;
         if (error) ErrorBox(dialog, *state, error);
         else EndDialog(dialog, IDOK);
         return TRUE;
@@ -418,6 +433,7 @@ Preferences LoadPreferences() {
     if (status == ERROR_SUCCESS && bytes == sizeof(value)) {
         auto preferences = DecodePreferences(value);
         if (!kD3ForceUiAvailable) preferences.forceClose = false;
+        preferences.handleClose = false;
         return preferences;
     }
     if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND) return {};
@@ -436,8 +452,11 @@ DWORD SavePreferences(Preferences preferences) {
     const DWORD token = RequireOrdinaryToken();
     if (token) return token;
     if (preferences.forceClose && !kD3ForceUiAvailable) return ERROR_NOT_SUPPORTED;
-    const DWORD value = EncodePreferences(preferences);
-    if (DecodePreferences(value) != preferences) return ERROR_INVALID_DATA;
+    // Never persist the session-only D4 opt-in.
+    Preferences stored = preferences;
+    stored.handleClose = false;
+    const DWORD value = EncodePreferences(stored);
+    if (DecodePreferences(value) != stored) return ERROR_INVALID_DATA;
     Key settings;
     const LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, kSettings, 0, nullptr, 0,
         KEY_SET_VALUE, nullptr, &settings.value, nullptr);
@@ -959,12 +978,13 @@ void ShowAboutDialog(HWND owner, bool english, Theme theme) {
     ShowReadOnlyTextDialog(owner, english, theme, english ? L"LockPeek - About / help" : L"LockPeek - О программе / справка", about);
 }
 
-bool ShowSettingsDialog(HINSTANCE instance, HWND owner, Preferences current, bool readOnly,
+bool ShowSettingsDialog(HINSTANCE instance, HWND owner, Preferences& current, bool readOnly,
                         AppearancePreview preview, void* context) {
-    DialogState state{PreferencesEnglish(current), readOnly, false, ERROR_SUCCESS, current, false, current, preview, context, {}};
+    DialogState state{PreferencesEnglish(current), readOnly, false, ERROR_SUCCESS, current, false, current, preview, context, {}, current.handleClose};
     const INT_PTR result = DialogBoxParamW(instance, MAKEINTRESOURCEW(kDialog), owner,
         SettingsProc, reinterpret_cast<LPARAM>(&state));
     if (result == -1) ErrorBox(owner, state, GetLastError());
+    if (result == IDOK) current.handleClose = state.sessionHandleClose;
     return result == IDOK;
 }
 } // namespace lockpeek

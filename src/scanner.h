@@ -10,6 +10,7 @@
 #include <span>
 #include <vector>
 #include <optional>
+#include <memory>
 #include "mapping_coverage.h"
 
 namespace lockpeek {
@@ -247,6 +248,15 @@ struct D3Selection {
     uint64_t generation = 0;
     bool operator==(const D3Selection&) const = default;
 };
+// D4 binds one exact observed regular-file handle slot to a selected row.
+// Slot identity is point-in-time evidence, never atomic authority.
+struct D4Selection {
+    ServiceIdentity process{};
+    TargetIdentity file{};
+    uint64_t generation = 0;
+    uintptr_t slot = 0;
+    bool operator==(const D4Selection&) const = default;
+};
 enum class D3ReviewStatus : uint32_t {
     Unavailable, IdentityOnly, FileChanged, ProcessChanged, Excluded,
     ContextUnsupported, Canceled, TimedOut, HolderObserved, HolderNotObserved,
@@ -260,6 +270,7 @@ struct ScopedHolderObservation {
     uint32_t firstAttributeError = 0, mixedAttributeErrors = 0;
     uint32_t attributeDeniedSnapshotNoRead = 0, attributeDeniedSnapshotRead = 0;
     uint32_t sameObjectMatches = 0, objectRecheckFailed = 0;
+    uint32_t fileType = 0;
     bool available() const noexcept { return (flags & 1u) != 0; }
     bool limited() const noexcept { return (flags & 2u) != 0; }
     bool operator==(const ScopedHolderObservation&) const = default;
@@ -297,6 +308,52 @@ struct D3ReviewResult {
     ULONGLONG observedAt = 0;
     ScopedHolderObservation scope{};
 };
+enum class D4ReviewStatus : uint32_t {
+    Unavailable, Eligible, NoHandle, AmbiguousHandles, Uncertain,
+    FileChanged, ProcessChanged, Excluded, ContextUnsupported, RoleUnavailable, AccessDenied,
+    Canceled, TimedOut, ActionAccessDenied
+};
+// A local, read-only duplicate held from the pre-confirmation review through
+// the single D4 attempt. It binds the user's confirmation to one kernel object.
+// consumed_ is set after the attempt so a reused reference cannot close twice.
+struct D4RetainedObject {
+    HANDLE value = nullptr;
+    bool consumed_ = false;
+    explicit D4RetainedObject(HANDLE handle) noexcept : value(handle) {}
+    ~D4RetainedObject() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+    D4RetainedObject(const D4RetainedObject&) = delete;
+    D4RetainedObject& operator=(const D4RetainedObject&) = delete;
+    bool tryConsume() noexcept {
+        if (consumed_ || !value || value == INVALID_HANDLE_VALUE) return false;
+        consumed_ = true;
+        return true;
+    }
+};
+struct D4ReviewResult {
+    D4ReviewStatus status = D4ReviewStatus::Unavailable;
+    DWORD error = ERROR_GEN_FAILURE;
+    ULONGLONG observedAt = 0;
+    uintptr_t slot = 0;
+    ScopedHolderObservation scope{};
+    std::shared_ptr<D4RetainedObject> retained;
+    bool operator==(const D4ReviewResult&) const = default;
+};
+enum class D4CloseStatus : uint32_t {
+    Refused, Canceled, ActionAccessDeniedBeforeClose, RequestFailedUncertain,
+    ClosedExpected, ClosedObjectMismatch, ClosedUnconfirmed
+};
+enum class D4SlotAfter : uint32_t { NotObserved, Absent, ExpectedPresent, DifferentObject, Unknown };
+struct D4CloseResult {
+    D4CloseStatus status = D4CloseStatus::Refused;
+    DWORD error = ERROR_GEN_FAILURE;
+    uint32_t sourceCloseCalls = 0;
+    bool apiSuccess = false;
+    DWORD apiError = 0;
+    bool returnedExpectedObject = false;
+    bool returnedDifferentObject = false;
+    D4SlotAfter slotAfter = D4SlotAfter::NotObserved;
+    bool operator==(const D4CloseResult&) const = default;
+};
 int RunD3ReviewWorker(const std::wstring& filename, std::wstring_view identity, std::wstring_view process,
                       const std::wstring& expectedImage = {});
 // Internal read-only attribute worker; never takes process-operation rights.
@@ -305,6 +362,15 @@ int RunD3FinalFileWorker(const std::wstring& filename, std::wstring_view identit
 int RunD4RetainedFileWorker(std::wstring_view identity);
 D3ReviewResult RunIsolatedD4RetainedFileReview(HANDLE retained, const TargetIdentity& expected,
     const volatile LONG* cancellation);
+int RunD4PreflightWorker(const std::wstring& filename, std::wstring_view identity,
+                         std::wstring_view process, const std::wstring& expectedImage,
+                         std::wstring_view expectedSlot, bool retainedInput);
+D4ReviewResult RunIsolatedD4Preflight(const std::wstring& filename, const D4Selection& selection,
+    const std::wstring& expectedImage, const volatile LONG* cancellation);
+D4CloseResult RunConfirmedD4Close(const std::wstring& filename, const D4Selection& selection,
+    const std::wstring& expectedImage, std::shared_ptr<D4RetainedObject> confirmedObject,
+    bool sessionOptIn, ULONGLONG confirmedFrom,
+    const volatile LONG* cancellation);
 D3ReviewResult RunIsolatedD3Preflight(const std::wstring& filename, const D3Selection& selection,
                                      const std::wstring& expectedImage, const volatile LONG* cancellation);
 D3ReviewResult RunConfirmedD3Close(const std::wstring& filename, const D3Selection& selection,
@@ -312,11 +378,18 @@ D3ReviewResult RunConfirmedD3Close(const std::wstring& filename, const D3Selecti
                                   const volatile LONG* cancellation);
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
 // Only the test harness calls this with its retained CreateProcess reference.
+bool D4SameRetainedObjectForTest(HANDLE first, HANDLE second) noexcept;
 D3ReviewResult RunOwnedD3CloseFixture(HANDLE owned, const std::wstring& filename,
                                     const D3Selection& selection, const std::wstring& expectedImage,
                                     const volatile LONG* cancellation,
                                     ULONGLONG confirmedFrom = GetTickCount64(),
                                     bool (*beforeFinalFile)(void*) = nullptr, void* fixtureContext = nullptr);
+D4CloseResult RunOwnedD4CloseFixture(HANDLE owned, const std::wstring& filename,
+    const D4Selection& selection, std::shared_ptr<D4RetainedObject> confirmedObject,
+    const std::wstring& expectedImage,
+    const volatile LONG* cancellation, ULONGLONG confirmedFrom = GetTickCount64(),
+    bool (*beforeClose)(void*) = nullptr, void* fixtureContext = nullptr,
+    HANDLE destinationOverride = nullptr);
 #endif
 D3ReviewResult RunIsolatedD3Review(const std::wstring& filename, const D3Selection& selection,
                                   const volatile LONG* cancellation);
