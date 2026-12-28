@@ -1061,7 +1061,7 @@ int RunDeleteProbeWorker(const std::wstring& filename, const std::wstring& ident
 }
 
 namespace {
-constexpr uint32_t kD3ReviewMagic = 0x3752444C; // LDR7
+constexpr uint32_t kD3ReviewMagic = 0x3952444C; // LDR9
 constexpr DWORD kD3ReviewDeadlineMs = 8000;
 struct WireD3Review {
     uint32_t magic = kD3ReviewMagic, size = 0, status = 0, error = ERROR_GEN_FAILURE;
@@ -1409,6 +1409,34 @@ bool D3SameObject(HANDLE first, HANDLE second) noexcept {
     bool equal = false;
     return D3CompareObjects(first, second, equal) && equal;
 }
+// Negative evidence only. Compare two live NTFS handles using the same API.
+// A legacy index must never supply a match, slot or authorization.
+bool D4DifferentNtfsFile(HANDLE pinned, HANDLE candidate) noexcept {
+    const auto index = [](HANDLE handle, BY_HANDLE_FILE_INFORMATION& info) {
+        wchar_t fs[32]{};
+        return GetFileInformationByHandle(handle, &info) &&
+            info.dwVolumeSerialNumber && (info.nFileIndexHigh || info.nFileIndexLow) &&
+            !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+            GetVolumeInformationByHandleW(handle, nullptr, 0, nullptr, nullptr, nullptr,
+                                          fs, static_cast<DWORD>(std::size(fs))) &&
+            std::wstring_view(fs) == L"NTFS";
+    };
+    BY_HANDLE_FILE_INFORMATION first{}, second{};
+    return index(candidate, second) && index(pinned, first) &&
+        first.dwVolumeSerialNumber == second.dwVolumeSerialNumber &&
+        (first.nFileIndexHigh != second.nFileIndexHigh || first.nFileIndexLow != second.nFileIndexLow);
+}
+bool D4ExcludedCandidate(HANDLE pinned, HANDLE candidate, const TargetIdentity& selected) noexcept {
+    FILE_ID_INFO native{};
+    if (FileIdentity(candidate, native)) {
+        const auto id = IdentityValue(native);
+        return UsableIdentity(id) && id != selected;
+    }
+    FILE_STANDARD_INFO standard{};
+    if (GetFileInformationByHandleEx(candidate, FileStandardInfo, &standard, sizeof(standard)) &&
+        standard.Directory) return true;
+    return D4DifferentNtfsFile(pinned, candidate);
+}
 // Scope the existing scanner primitive to one independently bound process.
 // No names, contents, source closure, global negative cache or privilege fallback.
 D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection& selection,
@@ -1464,26 +1492,21 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
         }
         const Handle copy(raw);
         if (!copy.valid()) { uncertain(&ScopedHolderObservation::duplicateFailures); continue; }
+        SetLastError(ERROR_SUCCESS);
         const auto kind = GetFileType(copy.get());
         if (kind != FILE_TYPE_DISK) {
-            if (!IsDefiniteNonDiskType(kind)) uncertain(&ScopedHolderObservation::unknownTypes);
+            const DWORD typeError = GetLastError();
+            if (IsDefiniteNonDiskType(kind)) continue;
+            if (matchedSlot && D4ExcludedCandidate(pinned, copy.get(), selection.file)) continue;
+            if (scope && !scope->unknownTypes) scope->firstTypeError = typeError;
+            uncertain(&ScopedHolderObservation::unknownTypes);
             continue;
         }
         FILE_ATTRIBUTE_TAG_INFO attributes{};
         FILE_ID_INFO actual{};
         if (!GetFileInformationByHandleEx(copy.get(), FileAttributeTagInfo, &attributes, sizeof(attributes))) {
             const DWORD error = GetLastError();
-            // D4 may rule out only a positively identified different file.
-            // A matching or unidentified object still requires attributes.
-            if (matchedSlot && FileIdentity(copy.get(), actual)) {
-                const auto observed = IdentityValue(actual);
-                if (UsableIdentity(observed) && observed != selection.file) continue;
-            }
-            if (matchedSlot) {
-                FILE_STANDARD_INFO standard{};
-                if (GetFileInformationByHandleEx(copy.get(), FileStandardInfo, &standard, sizeof(standard)) &&
-                    standard.Directory) continue;
-            }
+            if (matchedSlot && D4ExcludedCandidate(pinned, copy.get(), selection.file)) continue;
             if (scope) RecordScopedAttributeFailure(*scope, error, item.access);
             continue;
         }
@@ -1493,11 +1516,15 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
             continue;
         }
         if (!FileIdentity(copy.get(), actual)) {
+            const DWORD error = GetLastError();
+            if (matchedSlot && D4DifferentNtfsFile(pinned, copy.get())) continue;
+            if (scope && !scope->identityFailures) scope->firstIdentityError = error ? error : ERROR_GEN_FAILURE;
             uncertain(&ScopedHolderObservation::identityFailures);
             continue;
         }
         const auto observed = IdentityValue(actual);
         if (scope && !UsableIdentity(observed)) {
+            if (!scope->identityFailures) scope->firstIdentityError = ERROR_INVALID_DATA;
             uncertain(&ScopedHolderObservation::identityFailures);
             continue;
         }
@@ -1641,7 +1668,7 @@ WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& 
     ready.observedAt = evidenceStarted;
     return ready;
 }
-constexpr uint32_t kD4PreflightMagic = 0x3852444C; // LDR8
+constexpr uint32_t kD4PreflightMagic = 0x4152444C; // LDRA
 struct WireD4Review {
     uint32_t magic = kD4PreflightMagic, size = 0, status = 0, error = ERROR_GEN_FAILURE;
     TargetIdentity file{};
@@ -3284,6 +3311,11 @@ D3ReviewResult RunConfirmedD3Close(const std::wstring& filename, const D3Selecti
     return D3ExecuteConfirmed(filename, selection, image, confirmedFrom, cancel, nullptr);
 }
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
+bool D4ExclusionFixture(HANDLE pinned, HANDLE same, HANDLE other, const TargetIdentity& selected) noexcept {
+    return D4ExcludedCandidate(pinned, other, selected) && D4DifferentNtfsFile(pinned, other) &&
+        !D4ExcludedCandidate(pinned, same, selected) &&
+        !D4DifferentNtfsFile(pinned, same) && !D4DifferentNtfsFile(pinned, nullptr);
+}
 bool D4SameRetainedObjectForTest(HANDLE first, HANDLE second) noexcept {
     return D3SameObject(first, second);
 }
@@ -3872,6 +3904,12 @@ int PrivateIpcMutationTests() {
     const D4Selection selected{expected.process, expected.file, 1, 0};
     auto denied = D4Reply(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA, nullptr, 0, &review.scope);
     ok = ok && ValidD4Review(denied, selected);
+    denied.scope.firstTypeError = ERROR_ACCESS_DENIED;
+    ok = ok && !ValidD4Review(denied, selected);
+    denied.scope.firstTypeError = 0;
+    denied.scope.firstIdentityError = ERROR_INVALID_DATA;
+    ok = ok && !ValidD4Review(denied, selected);
+    denied.scope.firstIdentityError = 0;
     denied.slot = 4;
     ok = ok && !ValidD4Review(denied, selected);
     denied.slot = 0;

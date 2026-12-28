@@ -330,6 +330,9 @@ inline std::wstring ScopedReviewSummary(const ScopedHolderObservation& scope, bo
         reason(scope.invalidRecords, L"invalid records ", L"некорректные записи ");
         reason(scope.duplicateFailures, L"duplication failures ", L"ошибки дублирования ");
         reason(scope.unknownTypes, L"unknown types ", L"неизвестные типы ");
+        if (scope.unknownTypes)
+            detail += text(L" (first GetFileType Win32: ", L" (первый GetFileType Win32: ") +
+                std::to_wstring(scope.firstTypeError) + L")";
         reason(scope.attributeFailures, L"attribute failures ", L"ошибки атрибутов ");
         if (scope.attributeFailures) {
             detail += text(L" (first Win32 error: ", L" (первая ошибка Win32: ") +
@@ -347,6 +350,9 @@ inline std::wstring ScopedReviewSummary(const ScopedHolderObservation& scope, bo
         }
         reason(scope.unsupportedObjects, L"unsupported objects ", L"неподдерживаемые объекты ");
         reason(scope.identityFailures, L"identity failures ", L"ошибки идентификации ");
+        if (scope.identityFailures)
+            detail += text(L" (first File ID error: ", L" (первая ошибка File ID: ") +
+                std::to_wstring(scope.firstIdentityError) + L")";
     }
     return detail;
 }
