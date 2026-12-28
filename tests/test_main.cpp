@@ -1112,8 +1112,15 @@ void D4OwnedExecutionTests(bool requireOrdinary) {
         D4FixtureEvents ev{};
         Check(D4MakeEvents(eventsPrefix, ev), "create owned D4 success fixture events");
         Child child;
-        const bool launched = D4Launch(exe, L"--hold " + QuoteArgument(files.data) + L" " +
-            QuoteArgument(eventsPrefix + L"-ready") + L" " + QuoteArgument(eventsPrefix + L"-stop"), child);
+        const auto folder = files.data + L"-dir";
+        if (!CreateDirectoryW(folder.c_str(), nullptr)) { Check(false, "create owned D4 directory"); return; }
+        struct DirectoryCleanup {
+            std::wstring path;
+            ~DirectoryCleanup() { Check(RemoveDirectoryW(path.c_str()) != FALSE, "remove owned D4 directory"); }
+        } cleanupDirectory{folder};
+        const bool launched = D4Launch(exe, L"--d4-hold-with-directory " + QuoteArgument(files.data) + L" " +
+            QuoteArgument(eventsPrefix + L"-ready") + L" " + QuoteArgument(eventsPrefix + L"-stop") +
+            L" " + QuoteArgument(folder), child);
         Check(launched, "launch owned D4 single-handle child");
         const bool ready = launched && WaitForSingleObject(ev.ready.get(), 10000) == WAIT_OBJECT_0;
         Check(ready, "owned D4 single-handle child signals ready");
@@ -1244,7 +1251,8 @@ void D4OwnedExecutionTests(bool requireOrdinary) {
         Check(captured, "capture owned D4 ambiguous selection");
         if (captured) {
             const auto preflight = RunIsolatedD4Preflight(files.data, base, image, nullptr);
-            Check(preflight.status == D4ReviewStatus::AmbiguousHandles,
+            Check(preflight.status == D4ReviewStatus::AmbiguousHandles && preflight.scope.matches == 2 &&
+                  !preflight.slot && !preflight.observedAt && !preflight.retained,
                   "D4 same File ID with distinct objects is ambiguous and refused");
             auto selected = base;
             selected.slot = 4;
@@ -2109,6 +2117,25 @@ void UnitTests() {
                   !D4ConfirmationCurrent(observed, current, 100, 99, true) &&
                   !D4ConfirmationCurrent(observed, current, 100, 101, false),
                   "D4 confirmation binds the observed slot, current selection, expiry and session opt-in");
+        }
+        {
+            D4ReviewResult refusal{D4ReviewStatus::Uncertain, ERROR_INVALID_DATA};
+            auto& sample = refusal.scope;
+            sample.flags = 1;
+            sample.candidates = 60;
+            sample.matches = sample.sameObjectMatches = 1;
+            sample.unknownTypes = 7;
+            sample.identityFailures = 2;
+            sample.uncertain = 9;
+            for (unsigned i = 0; i < 30; ++i) RecordScopedAttributeFailure(sample, ERROR_ACCESS_DENIED, 0);
+            const auto ru = D4ReviewDescription(refusal, false);
+            const auto en = D4ReviewDescription(refusal, true);
+            Check(ValidScopedHolderObservation(sample, true) && !D4ActionElevationOffer(refusal) &&
+                  ru.find(L"непроверенные: 39") != std::wstring::npos &&
+                  ru.find(L"ошибки атрибутов 30") != std::wstring::npos &&
+                  en.find(L"unknown types 7") != std::wstring::npos &&
+                  en.find(L"identity failures 2") != std::wstring::npos,
+                  "D4 refusal explains scoped uncertainty without offering action or elevation");
         }
         Check(D4ActionElevationOffer({D4ReviewStatus::ActionAccessDenied, ERROR_ACCESS_DENIED}) &&
               !D4ActionElevationOffer({D4ReviewStatus::AccessDenied, ERROR_ACCESS_DENIED}) &&
@@ -5459,6 +5486,15 @@ int wmain(int argc, wchar_t** argv) {
         return FolderEnumerationFixture(argv);
     if (argc == 7 && std::wstring_view(argv[1]) == L"--m4c-owned-c1") return M4CScopedChild(argv);
     if (argc == 8 && std::wstring_view(argv[1]) == L"--m4c-owned-d4") return M4DOwnedChild(argv);
+    if (argc == 6 && std::wstring_view(argv[1]) == L"--d4-hold-with-directory") {
+        const Handle folder(CreateFileW(argv[5], FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        FILE_ATTRIBUTE_TAG_INFO info{};
+        if (!folder.good() || !GetFileInformationByHandleEx(folder.get(), FileAttributeTagInfo, &info, sizeof(info)) ||
+            !(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 3;
+        return HoldFile(argv[2], argv[3], argv[4], false);
+    }
     if (argc == 5 && std::wstring_view(argv[1]) == L"--d4-hold-two")
         return D4HoldSameTwo(argv[2], argv[3], argv[4]);
     if (argc == 4 && std::wstring_view(argv[1]) == L"--d4-hold-none")
