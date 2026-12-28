@@ -501,6 +501,22 @@ inline std::wstring D4ReviewDescription(const D4ReviewResult& review, bool engli
                       L"Необходимые сведения об идентичности выбранного дескриптора недоступны."); break;
     }
     if (review.error) detail += text(L" (Win32: ", L" (Win32: ") + std::to_wstring(review.error) + L")";
+    switch (review.stage) {
+    case D4ReviewStage::None: break;
+    case D4ReviewStage::InitialReview:
+        detail += text(L"\r\nD4.1 Initial selection review", L"\r\nD4.1 Первичная проверка выбора"); break;
+    case D4ReviewStage::Process:
+        detail += text(L"\r\nD4.2 Process and session check", L"\r\nD4.2 Проверка процесса и сеанса"); break;
+    case D4ReviewStage::Duplicate:
+        detail += text(L"\r\nD4.3 Duplicate handle for FILE_READ_ATTRIBUTES",
+                       L"\r\nD4.3 Дублирование дескриптора с FILE_READ_ATTRIBUTES"); break;
+    case D4ReviewStage::RetainedFile:
+        detail += text(L"\r\nD4.4 File identity on the local copy", L"\r\nD4.4 Проверка файла по локальной копии дескриптора"); break;
+    case D4ReviewStage::Recheck:
+        detail += text(L"\r\nD4.5 Recheck with the object retained", L"\r\nD4.5 Повторная проверка с удержанием объекта"); break;
+    case D4ReviewStage::Retain:
+        detail += text(L"\r\nD4.6 Keep the object for confirmation", L"\r\nD4.6 Удержание объекта для подтверждения"); break;
+    }
     if ((review.status == D4ReviewStatus::Uncertain || review.status == D4ReviewStatus::AmbiguousHandles) &&
         review.scope.available()) {
         detail += ScopedReviewSummary(review.scope, english);

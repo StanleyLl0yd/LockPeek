@@ -141,8 +141,11 @@ int HoldFile(const wchar_t* filename, const wchar_t* ready, const wchar_t* stop,
     // Keep an independent finite lifetime in case the test parent disappears.
     return WaitForSingleObject(stopEvent.get(), 300000) == WAIT_OBJECT_0 ? 0 : 5;
 }
-template<class Hold>
-int WithOwnedDirectory(Hold hold) {
+int D4HoldWithDirectory(const wchar_t* ready, const wchar_t* stop) {
+    constexpr std::wstring_view suffix = L"-d4.exe";
+    auto filename = Self();
+    if (!filename.ends_with(suffix)) return 3;
+    filename.resize(filename.size() - suffix.size());
     wchar_t temp[MAX_PATH]{};
     const DWORD length = GetTempPathW(MAX_PATH, temp);
     if (!length || length >= MAX_PATH) return 3;
@@ -157,7 +160,7 @@ int WithOwnedDirectory(Hold hold) {
         FILE_ATTRIBUTE_TAG_INFO info{};
         if (folder.good() && GetFileInformationByHandleEx(folder.get(), FileAttributeTagInfo, &info, sizeof(info)) &&
             (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-            result = hold();
+            result = HoldFile(filename.c_str(), ready, stop, false);
     }
     return RemoveDirectoryW(path.c_str()) ? result : 3;
 }
@@ -1132,9 +1135,8 @@ void D4OwnedExecutionTests(bool requireOrdinary) {
         D4FixtureEvents ev{};
         Check(D4MakeEvents(eventsPrefix, ev), "create owned D4 success fixture events");
         Child child;
-        const bool launched = D4Launch(exe, L"--hold " + QuoteArgument(files.data) + L" " +
-            QuoteArgument(eventsPrefix + L"-ready") + L" " + QuoteArgument(eventsPrefix + L"-stop") +
-            L" --with-directory", child);
+        const bool launched = D4Launch(exe, L"--d4-hold-directory " +
+            QuoteArgument(eventsPrefix + L"-ready") + L" " + QuoteArgument(eventsPrefix + L"-stop"), child);
         Check(launched, "launch owned D4 single-handle child");
         const bool ready = launched && WaitForSingleObject(ev.ready.get(), 10000) == WAIT_OBJECT_0;
         Check(ready, "owned D4 single-handle child signals ready");
@@ -1266,6 +1268,7 @@ void D4OwnedExecutionTests(bool requireOrdinary) {
         if (captured) {
             const auto preflight = RunIsolatedD4Preflight(files.data, base, image, nullptr);
             Check(preflight.status == D4ReviewStatus::AmbiguousHandles && preflight.scope.matches == 2 &&
+                  preflight.stage == D4ReviewStage::InitialReview &&
                   !preflight.slot && !preflight.observedAt && !preflight.retained,
                   "D4 same File ID with distinct objects is ambiguous and refused");
             auto selected = base;
@@ -2134,6 +2137,7 @@ void UnitTests() {
         }
         {
             D4ReviewResult refusal{D4ReviewStatus::Uncertain, ERROR_INVALID_DATA};
+            refusal.stage = D4ReviewStage::Recheck;
             auto& sample = refusal.scope;
             sample.flags = 1;
             sample.candidates = 60;
@@ -2145,6 +2149,7 @@ void UnitTests() {
             const auto ru = D4ReviewDescription(refusal, false);
             const auto en = D4ReviewDescription(refusal, true);
             Check(ValidScopedHolderObservation(sample, true) && !D4ActionElevationOffer(refusal) &&
+                  ru.find(L"D4.5") != std::wstring::npos && en.find(L"D4.5") != std::wstring::npos &&
                   ru.find(L"непроверенные: 39") != std::wstring::npos &&
                   ru.find(L"ошибки атрибутов 30") != std::wstring::npos &&
                   en.find(L"unknown types 7") != std::wstring::npos &&
@@ -5725,11 +5730,11 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 5 && std::wstring_view(argv[1]) == L"--hold-mapping")
         return HoldMappedFile(argv[2], argv[3], argv[4]);
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--d4-hold-directory")
+        return D4HoldWithDirectory(argv[2], argv[3]);
     if ((argc == 5 || argc == 6) && std::wstring(argv[1]) == L"--hold") {
-        const bool withDirectory = argc == 6 && std::wstring_view(argv[5]) == L"--with-directory";
-        if (argc == 6 && !withDirectory && std::wstring_view(argv[5]) != L"--allow-delete") return 2;
-        const auto hold = [&]() { return HoldFile(argv[2], argv[3], argv[4], argc == 6 && !withDirectory); };
-        return withDirectory ? WithOwnedDirectory(hold) : hold();
+        if (argc == 6 && std::wstring(argv[5]) != L"--allow-delete") return 2;
+        return HoldFile(argv[2], argv[3], argv[4], argc == 6);
     }
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_DELETE_PROBE_FAULT", nullptr);
     SetEnvironmentVariableW(L"LOCKPEEK_TEST_SCAN_FAULT", nullptr);

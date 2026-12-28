@@ -3212,44 +3212,48 @@ D3ReviewResult RunIsolatedD3Preflight(const std::wstring& filename, const D3Sele
 }
 D4ReviewResult RunIsolatedD4Preflight(const std::wstring& filename, const D4Selection& selection,
     const std::wstring& expectedImage, const volatile LONG* cancel) {
+    const auto refused = [](D4ReviewStage stage, D4ReviewResult result) {
+        result.stage = stage;
+        return result;
+    };
     const auto started = GetTickCount64();
     auto candidate = RunD4PreflightTransport(filename, selection, expectedImage, cancel);
-    if (candidate.status != D4ReviewStatus::Eligible || candidate.error) return candidate;
+    if (candidate.status != D4ReviewStatus::Eligible || candidate.error) return refused(D4ReviewStage::InitialReview, candidate);
     if (!D3Fresh(started, kD3ReviewDeadlineMs) || !candidate.slot)
-        return {D4ReviewStatus::TimedOut, ERROR_TIMEOUT};
+        return refused(D4ReviewStage::InitialReview, {D4ReviewStatus::TimedOut, ERROR_TIMEOUT});
 
     const D3Selection selected{selection.process, selection.file, selection.generation};
     const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
         PROCESS_DUP_HANDLE, FALSE, selection.process.pid));
     if (!process.valid()) {
         const DWORD error = GetLastError();
-        return {error == ERROR_ACCESS_DENIED ? D4ReviewStatus::ActionAccessDenied : D4ReviewStatus::Unavailable,
-                error ? error : ERROR_GEN_FAILURE};
+        return refused(D4ReviewStage::Process, {error == ERROR_ACCESS_DENIED ? D4ReviewStatus::ActionAccessDenied : D4ReviewStatus::Unavailable,
+                error ? error : ERROR_GEN_FAILURE});
     }
     const auto identity = D3ProcessIdentity(process.get(), selection.process);
     if (identity.status != D3ReviewStatus::IdentityOnly)
-        return {D4ReviewStatus::ProcessChanged, identity.error};
+        return refused(D4ReviewStage::Process, {D4ReviewStatus::ProcessChanged, identity.error});
     const auto protection = D3ProcessProtection(process.get());
     if (protection.status != D3ReviewStatus::IdentityOnly)
-        return {D4ReviewStatus::Unavailable, protection.error};
+        return refused(D4ReviewStage::Process, {D4ReviewStatus::Unavailable, protection.error});
     D3ActionContext context{};
     if (!D3CurrentActionContext(process.get(), selected, context) || D3Image(process.get()) != expectedImage)
-        return {D4ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED};
+        return refused(D4ReviewStage::Process, {D4ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED});
 
     HANDLE raw = nullptr;
     if (!DuplicateHandle(process.get(), reinterpret_cast<HANDLE>(candidate.slot), GetCurrentProcess(),
             &raw, FILE_READ_ATTRIBUTES, FALSE, 0)) {
         const DWORD error = GetLastError();
-        return {error == ERROR_ACCESS_DENIED ? D4ReviewStatus::ActionAccessDenied : D4ReviewStatus::Uncertain,
-                error ? error : ERROR_GEN_FAILURE};
+        return refused(D4ReviewStage::Duplicate, {error == ERROR_ACCESS_DENIED ? D4ReviewStatus::ActionAccessDenied : D4ReviewStatus::Uncertain,
+                error ? error : ERROR_GEN_FAILURE});
     }
     Handle pinned(raw);
-    if (!pinned.valid()) return {D4ReviewStatus::Uncertain, ERROR_INVALID_HANDLE};
+    if (!pinned.valid()) return refused(D4ReviewStage::Duplicate, {D4ReviewStatus::Uncertain, ERROR_INVALID_HANDLE});
     const auto pinnedFile = RunIsolatedD4RetainedFileReview(pinned.get(), selection.file, cancel);
-    if (pinnedFile.status == D3ReviewStatus::Canceled) return {D4ReviewStatus::Canceled, ERROR_CANCELLED};
+    if (pinnedFile.status == D3ReviewStatus::Canceled) return refused(D4ReviewStage::RetainedFile, {D4ReviewStatus::Canceled, ERROR_CANCELLED});
     if (pinnedFile.status != D3ReviewStatus::IdentityOnly || pinnedFile.error)
-        return {D4ReviewStatus::Uncertain, pinnedFile.error ? pinnedFile.error : ERROR_INVALID_DATA};
-    if (!D3Fresh(started, kD3ReviewDeadlineMs)) return {D4ReviewStatus::TimedOut, ERROR_TIMEOUT};
+        return refused(D4ReviewStage::RetainedFile, {D4ReviewStatus::Uncertain, pinnedFile.error ? pinnedFile.error : ERROR_INVALID_DATA});
+    if (!D3Fresh(started, kD3ReviewDeadlineMs)) return refused(D4ReviewStage::RetainedFile, {D4ReviewStatus::TimedOut, ERROR_TIMEOUT});
 
     // Re-enumerate the selected process while the exact local object reference
     // is retained. The unique current slot must still denote this object before
@@ -3258,13 +3262,13 @@ D4ReviewResult RunIsolatedD4Preflight(const std::wstring& filename, const D4Sele
     verifiedSelection.slot = candidate.slot;
     auto verified = RunD4PreflightTransport(filename, verifiedSelection, expectedImage, cancel, pinned.get());
     if (verified.status != D4ReviewStatus::Eligible || verified.error || verified.slot != candidate.slot)
-        return verified.status == D4ReviewStatus::Eligible ?
-            D4ReviewResult{D4ReviewStatus::Uncertain, ERROR_INVALID_DATA} : verified;
-    if (!D3Fresh(started, kD3ReviewDeadlineMs)) return {D4ReviewStatus::TimedOut, ERROR_TIMEOUT};
+        return refused(D4ReviewStage::Recheck, verified.status == D4ReviewStatus::Eligible ?
+            D4ReviewResult{D4ReviewStatus::Uncertain, ERROR_INVALID_DATA} : verified);
+    if (!D3Fresh(started, kD3ReviewDeadlineMs)) return refused(D4ReviewStage::Recheck, {D4ReviewStatus::TimedOut, ERROR_TIMEOUT});
     try {
         verified.retained = std::shared_ptr<D4RetainedObject>(new D4RetainedObject(pinned.release()));
     } catch (const std::bad_alloc&) {
-        return {D4ReviewStatus::Unavailable, ERROR_NOT_ENOUGH_MEMORY};
+        return refused(D4ReviewStage::Retain, {D4ReviewStatus::Unavailable, ERROR_NOT_ENOUGH_MEMORY});
     }
     return verified;
 }
