@@ -329,6 +329,7 @@ struct D4RetainedObject {
         return true;
     }
 };
+enum class D4ReviewStage : uint32_t { None, InitialReview, Process, Duplicate, RetainedFile, Recheck, Retain };
 struct D4ReviewResult {
     D4ReviewStatus status = D4ReviewStatus::Unavailable;
     DWORD error = ERROR_GEN_FAILURE;
@@ -336,6 +337,7 @@ struct D4ReviewResult {
     uintptr_t slot = 0;
     ScopedHolderObservation scope{};
     std::shared_ptr<D4RetainedObject> retained;
+    D4ReviewStage stage = D4ReviewStage::None;
     bool operator==(const D4ReviewResult&) const = default;
 };
 enum class D4CloseStatus : uint32_t {

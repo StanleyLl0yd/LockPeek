@@ -308,6 +308,48 @@ inline bool D4ActionElevationCurrent(const D4Selection& reviewed,
         current->process == reviewed.process && current->file == reviewed.file &&
         current->generation == reviewed.generation && current->slot == 0;
 }
+inline std::wstring ScopedReviewSummary(const ScopedHolderObservation& scope, bool english) {
+    const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
+    std::wstring detail;
+    detail += text(L"\r\n\r\nSelected process snapshot: examined candidate records: ",
+                   L"\r\n\r\nСнимок выбранного процесса: обработано записей-кандидатов: ");
+    detail += std::to_wstring(scope.candidates);
+    detail += text(L"; matching File ID: ", L"; совпадения File ID: ") + std::to_wstring(scope.matches);
+    detail += text(L"; uncertain: ", L"; непроверенные: ") + std::to_wstring(scope.uncertain);
+    if (scope.limited())
+        detail += text(L"; inspection limit reached", L"; достигнут лимит проверки");
+    if (scope.uncertain) {
+        detail += text(L". Uncertainty breakdown: ", L". Причины неопределённости: ");
+        bool firstReason = true;
+        const auto reason = [&](uint32_t count, const wchar_t* en, const wchar_t* ru) {
+            if (!count) return;
+            if (!firstReason) detail += L"; ";
+            firstReason = false;
+            detail += text(en, ru) + std::to_wstring(count);
+        };
+        reason(scope.invalidRecords, L"invalid records ", L"некорректные записи ");
+        reason(scope.duplicateFailures, L"duplication failures ", L"ошибки дублирования ");
+        reason(scope.unknownTypes, L"unknown types ", L"неизвестные типы ");
+        reason(scope.attributeFailures, L"attribute failures ", L"ошибки атрибутов ");
+        if (scope.attributeFailures) {
+            detail += text(L" (first Win32 error: ", L" (первая ошибка Win32: ") +
+                std::to_wstring(scope.firstAttributeError);
+            if (scope.mixedAttributeErrors)
+                detail += text(L"; multiple error codes", L"; разные коды ошибок");
+            detail += L")";
+            if (scope.attributeDeniedSnapshotNoRead || scope.attributeDeniedSnapshotRead) {
+                detail += text(L"; access-denied records without/with read-attributes right in snapshot ",
+                               L"; отказы в доступе без/с правом чтения атрибутов в снимке ");
+                detail += std::to_wstring(scope.attributeDeniedSnapshotNoRead) + L"/" +
+                    std::to_wstring(scope.attributeDeniedSnapshotRead);
+                detail += text(L" (snapshot only)", L" (только снимок)");
+            }
+        }
+        reason(scope.unsupportedObjects, L"unsupported objects ", L"неподдерживаемые объекты ");
+        reason(scope.identityFailures, L"identity failures ", L"ошибки идентификации ");
+    }
+    return detail;
+}
 inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool english, bool handleReview = false) {
     const auto text = [english](const wchar_t* en, const wchar_t* ru) { return english ? en : ru; };
     std::wstring detail;
@@ -343,43 +385,7 @@ inline std::wstring D3ReviewDescription(const D3ReviewResult& review, bool engli
     }
     if (review.error) detail += text(L" (Win32: ", L" (Win32: ") + std::to_wstring(review.error) + L")";
     if (review.scope.available()) {
-        detail += text(L"\r\n\r\nSelected process snapshot: examined candidate records: ",
-                       L"\r\n\r\nСнимок выбранного процесса: обработано записей-кандидатов: ");
-        detail += std::to_wstring(review.scope.candidates);
-        detail += text(L"; matching File ID: ", L"; совпадения File ID: ") + std::to_wstring(review.scope.matches);
-        detail += text(L"; uncertain: ", L"; непроверенные: ") + std::to_wstring(review.scope.uncertain);
-        if (review.scope.limited())
-            detail += text(L"; inspection limit reached", L"; достигнут лимит проверки");
-        if (review.scope.uncertain) {
-            detail += text(L". Uncertainty breakdown: ", L". Причины неопределённости: ");
-            bool firstReason = true;
-            const auto reason = [&](uint32_t count, const wchar_t* en, const wchar_t* ru) {
-                if (!count) return;
-                if (!firstReason) detail += L"; ";
-                firstReason = false;
-                detail += text(en, ru) + std::to_wstring(count);
-            };
-            reason(review.scope.invalidRecords, L"invalid records ", L"некорректные записи ");
-            reason(review.scope.duplicateFailures, L"duplication failures ", L"ошибки дублирования ");
-            reason(review.scope.unknownTypes, L"unknown types ", L"неизвестные типы ");
-            reason(review.scope.attributeFailures, L"attribute failures ", L"ошибки атрибутов ");
-            if (review.scope.attributeFailures) {
-                detail += text(L" (first Win32 error: ", L" (первая ошибка Win32: ") +
-                    std::to_wstring(review.scope.firstAttributeError);
-                if (review.scope.mixedAttributeErrors)
-                    detail += text(L"; multiple error codes", L"; разные коды ошибок");
-                detail += L")";
-                if (review.scope.attributeDeniedSnapshotNoRead || review.scope.attributeDeniedSnapshotRead) {
-                    detail += text(L"; access-denied records without/with read-attributes right in snapshot ",
-                                   L"; отказы в доступе без/с правом чтения атрибутов в снимке ");
-                    detail += std::to_wstring(review.scope.attributeDeniedSnapshotNoRead) + L"/" +
-                        std::to_wstring(review.scope.attributeDeniedSnapshotRead);
-                    detail += text(L" (snapshot only)", L" (только снимок)");
-                }
-            }
-            reason(review.scope.unsupportedObjects, L"unsupported objects ", L"неподдерживаемые объекты ");
-            reason(review.scope.identityFailures, L"identity failures ", L"ошибки идентификации ");
-        }
+        detail += ScopedReviewSummary(review.scope, english);
         if (handleReview) {
             detail += text(L". Same kernel object on repeat slot observation: ",
                            L". Тот же объект ядра при повторной проверке дескриптора: ");
@@ -495,6 +501,32 @@ inline std::wstring D4ReviewDescription(const D4ReviewResult& review, bool engli
                       L"Необходимые сведения об идентичности выбранного дескриптора недоступны."); break;
     }
     if (review.error) detail += text(L" (Win32: ", L" (Win32: ") + std::to_wstring(review.error) + L")";
+    switch (review.stage) {
+    case D4ReviewStage::None: break;
+    case D4ReviewStage::InitialReview:
+        detail += text(L"\r\nD4.1 Initial selection review", L"\r\nD4.1 Первичная проверка выбора"); break;
+    case D4ReviewStage::Process:
+        detail += text(L"\r\nD4.2 Process and session check", L"\r\nD4.2 Проверка процесса и сеанса"); break;
+    case D4ReviewStage::Duplicate:
+        detail += text(L"\r\nD4.3 Duplicate handle for FILE_READ_ATTRIBUTES",
+                       L"\r\nD4.3 Дублирование дескриптора с FILE_READ_ATTRIBUTES"); break;
+    case D4ReviewStage::RetainedFile:
+        detail += text(L"\r\nD4.4 File identity on the local copy", L"\r\nD4.4 Проверка файла по локальной копии дескриптора"); break;
+    case D4ReviewStage::Recheck:
+        detail += text(L"\r\nD4.5 Recheck with the object retained", L"\r\nD4.5 Повторная проверка с удержанием объекта"); break;
+    case D4ReviewStage::Retain:
+        detail += text(L"\r\nD4.6 Keep the object for confirmation", L"\r\nD4.6 Удержание объекта для подтверждения"); break;
+    }
+    if ((review.status == D4ReviewStatus::Uncertain || review.status == D4ReviewStatus::AmbiguousHandles) &&
+        review.scope.available()) {
+        detail += ScopedReviewSummary(review.scope, english);
+        if (review.scope.objectRecheckFailed)
+            detail += text(L". Object recheck failed: ", L". Не подтверждено при повторной проверке объекта: ") +
+                std::to_wstring(review.scope.objectRecheckFailed);
+        if (review.scope.uncertain)
+            detail += text(L". Other handles could refer to this file. Save your work and close the file in the application.",
+                           L". Другие дескрипторы могут относиться к этому файлу. Сохраните работу и закройте файл в приложении.");
+    }
     if (review.status == D4ReviewStatus::Eligible) {
         detail += text(L"\r\nInspected candidate records: ", L"\r\nОбработано записей-кандидатов: ") +
             std::to_wstring(review.scope.candidates);
