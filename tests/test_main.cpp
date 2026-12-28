@@ -1988,7 +1988,8 @@ void UnitTests() {
         Check(ValidScopedHolderObservation({3, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0}, true) &&
               ValidScopedHolderObservation({0, 0, 0, 1}, false) &&
               ValidScopedHolderObservation({kScopedReviewCandidateLimit, 1, 1, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, true) &&
-              ValidScopedHolderObservation({8, 1, 6, 1, 1, 1, 1, 1, 1, 1, ERROR_ACCESS_DENIED, 0, 1, 0, 1, 0}, true) &&
+              ValidScopedHolderObservation({8, 1, 6, 1, 1, 1, 1, 1, 1, 1, ERROR_ACCESS_DENIED, 0, 1, 0, 1, 0, 0, 0, ERROR_INVALID_DATA}, true) &&
+              !ValidScopedHolderObservation({8, 1, 6, 1, 1, 1, 1, 1, 1, 1, ERROR_ACCESS_DENIED, 0, 1, 0, 1, 0}, true) &&
               ValidScopedHolderObservation({3, 1, 2, 1, 0, 0, 0, 2, 0, 0, ERROR_ACCESS_DENIED, 1, 1, 0, 0, 1}, true) &&
               !ValidScopedHolderObservation({3, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0}, true) &&
               !ValidScopedHolderObservation({3, 1, 0, 1, 0, 0, 0, 0, 0, 0, ERROR_ACCESS_DENIED, 0, 0, 0, 1, 0}, true) &&
