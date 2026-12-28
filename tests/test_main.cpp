@@ -1124,6 +1124,19 @@ void D4OwnedExecutionTests(bool requireOrdinary) {
         expected == controlId) {
         Check(false, "capture owned D4 file identity"); return;
     }
+    {
+        const auto openFixture = [](const std::wstring& path) {
+            return CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        };
+        const Handle pinned(openFixture(files.data)), same(openFixture(files.data)), other(openFixture(files.control));
+        wchar_t fs[32]{};
+        if (pinned.good() && GetVolumeInformationByHandleW(pinned.get(), nullptr, 0, nullptr, nullptr,
+                nullptr, fs, static_cast<DWORD>(std::size(fs))) && std::wstring_view(fs) == L"NTFS") {
+            Check(same.good() && other.good() && D4ExclusionFixture(pinned.get(), same.get(), other.get(), expected),
+                  "D4 NTFS exclusions distinguish a control file from a second open of the target");
+        } else if (requireOrdinary) Check(false, "D4 hosted qualification requires disposable NTFS files");
+    }
     int index = 0;
     const auto prefix = [&] {
         return std::wstring(L"Local\\LockPeekD4-") + std::to_wstring(GetCurrentProcessId()) +
@@ -2137,22 +2150,26 @@ void UnitTests() {
         }
         {
             D4ReviewResult refusal{D4ReviewStatus::Uncertain, ERROR_INVALID_DATA};
-            refusal.stage = D4ReviewStage::Recheck;
+            refusal.stage = D4ReviewStage::InitialReview;
             auto& sample = refusal.scope;
             sample.flags = 1;
-            sample.candidates = 60;
+            sample.candidates = 59;
             sample.matches = sample.sameObjectMatches = 1;
             sample.unknownTypes = 7;
             sample.identityFailures = 2;
+            sample.firstIdentityError = ERROR_NOT_SUPPORTED;
+            sample.firstTypeError = ERROR_ACCESS_DENIED;
             sample.uncertain = 9;
-            for (unsigned i = 0; i < 30; ++i) RecordScopedAttributeFailure(sample, ERROR_ACCESS_DENIED, 0);
+            RecordScopedAttributeFailure(sample, ERROR_ACCESS_DENIED, 0);
             const auto ru = D4ReviewDescription(refusal, false);
             const auto en = D4ReviewDescription(refusal, true);
             Check(ValidScopedHolderObservation(sample, true) && !D4ActionElevationOffer(refusal) &&
-                  ru.find(L"D4.5") != std::wstring::npos && en.find(L"D4.5") != std::wstring::npos &&
-                  ru.find(L"непроверенные: 39") != std::wstring::npos &&
-                  ru.find(L"ошибки атрибутов 30") != std::wstring::npos &&
+                  ru.find(L"D4.1") != std::wstring::npos && en.find(L"D4.1") != std::wstring::npos &&
+                  ru.find(L"непроверенные: 10") != std::wstring::npos &&
+                  ru.find(L"ошибки атрибутов 1") != std::wstring::npos &&
                   en.find(L"unknown types 7") != std::wstring::npos &&
+                  en.find(L"GetFileType Win32: 5") != std::wstring::npos &&
+                  ru.find(L"первая ошибка File ID: 50") != std::wstring::npos &&
                   en.find(L"identity failures 2") != std::wstring::npos,
                   "D4 refusal explains scoped uncertainty without offering action or elevation");
         }
