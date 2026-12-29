@@ -456,3 +456,20 @@ Run on a supported real Windows 10 and Windows 11 x64 client using a disposable 
 - Ordinary D3/D4 regressions and diagnostic elevation are separate gates; a hosted unit test or ordinary client success is not a positive elevated client test.
 
 Record the actual outcomes and limitations in #2 and the current checkpoint before claiming elevated qualification or final 1.0.0 acceptance.
+
+### Final 1.0.0 publication gate
+
+The versioned candidate is not a public release. Review and qualify the exact PR head, complete the separately required elevated-caller client case, then use protected squash integration with a subject starting `[m5-soak] `. The final integration builds the stable exact-main executable and triggers the sustained hosted soak. Do not treat a PR artifact or earlier executable hash as the final main build.
+
+Complete the remaining client matrix on the exact-main executable and record the actual OS builds, exact source and EXE hash, observations and code/security audit results in issue #2. Only after both Windows client gates and both M5 audits have actually passed, add one final acceptance comment (one line per field):
+
+```text
+Final acceptance: PASS
+Source commit: <exact integrated SHA>
+Application SHA256: <actual exact-main EXE hash>
+Windows 10: PASS
+Windows 11: PASS
+M5 code and security: PASS
+```
+
+Include the underlying results in that comment; the example is not evidence. Dispatch the ordinary release workflow on main with the numeric ID of that exact acceptance comment. The push-triggered workflow will not publish 1.0.0. The dispatch checks the comment, exact native artifact, protected PR checks and successful sustained soak provenance before publication.

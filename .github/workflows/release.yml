@@ -6,6 +6,11 @@ on:
       - src/version.h
       - .github/workflows/release.yml
   workflow_dispatch:
+    inputs:
+      final_acceptance_comment_id:
+        description: 'For v1.0.0 only: verified final acceptance comment ID in issue #2'
+        required: false
+        type: string
   pull_request:
     paths:
       - .github/workflows/release.yml
@@ -87,6 +92,25 @@ jobs:
             abort "CI qualification regression: #{outcome}/#{job_outcome}: #{error}" unless
               status.success? == expected && output == (expected ? '123' : '')
           end
+          hold = script[/^if \[\[ "\$tag" == v1\.0\.0.*?^fi\n/m] or abort 'Missing final publication hold'
+          [['v1.0.0','push',false],['v1.0.0','workflow_dispatch',true],['v0.6.4','push',true]].each do |tag,event,expected|
+            output, error, status = Open3.capture3({'tag'=>tag,'GITHUB_EVENT_NAME'=>event}, 'bash', '-c',
+              [hold, 'echo PACKAGE_REACHED'].join("\n"))
+            abort "Final publication hold regression: #{tag}/#{event}: #{error}" unless status.success? && output.include?('PACKAGE_REACHED') == expected
+          end
+          acceptance = script[/^final_acceptance_matches\(\) \{\n.*?^\}/m] or abort 'Missing final acceptance validation'
+          acceptance_harness = <<~'BASH'
+            set -euo pipefail
+            file="$(mktemp)"
+            trap 'rm -f "$file"' EXIT
+            printf '%s\n' 'Final acceptance: PASS' 'Source commit: source' "Application SHA256: $HASH" 'Windows 10: PASS' 'Windows 11: PASS' 'M5 code and security: PASS' >"$file"
+            if [[ "$MISSING" == yes ]]; then sed -i '/Windows 10: PASS/d' "$file"; fi
+          BASH
+          [['hash','no',true],['wrong','no',false],['hash','yes',false]].each do |hash,missing,expected|
+            _, error, status = Open3.capture3({'HASH'=>hash,'MISSING'=>missing}, 'bash','-c',
+              [acceptance_harness, acceptance, 'final_acceptance_matches "$file" source hash'].join("\n"))
+            abort "Final acceptance regression: #{hash}/#{missing}: #{error}" unless status.success? == expected
+          end
           packaging = script[/^test -s LICENSE && test -s COPYRIGHT\.md\n.*?^\)\n/m] or abort 'Missing license/source packaging block'
           packaging_harness = <<~'BASH'
             set -euo pipefail
@@ -136,6 +160,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          FINAL_ACCEPTANCE_COMMENT_ID: ${{ inputs.final_acceptance_comment_id }}
         run: |
           set -euo pipefail
           shopt -s inherit_errexit
@@ -159,6 +184,10 @@ jobs:
           tag="v$version"
           notes="docs/releases/$tag.md"
           test -s "$notes"
+          if [[ "$tag" == v1.0.0 && "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            echo 'Final source integrated; publication held for exact-main M5 and client acceptance.'
+            exit 0
+          fi
           absent() {
             local tags releases
             tags="$(gh api "repos/$repo/git/matching-refs/tags/$tag")"
@@ -217,6 +246,34 @@ jobs:
           hash="$(sha256sum dist/LockPeek.exe | cut -d' ' -f1)"
           grep -Fxi "SHA256: $hash" build.txt
           grep -Fxi "Application SHA256: $hash" qa.txt
+          final_acceptance_matches() {
+            local file="$1" source="$2" executable="$3" line label count
+            for line in "Final acceptance: PASS" "Source commit: $source" "Application SHA256: $executable" "Windows 10: PASS" "Windows 11: PASS" "M5 code and security: PASS"; do
+              label="${line%%:*}"
+              count="$(grep -Eic "^$label:" "$file")" || return 1
+              test "$count" = 1 || return 1
+              grep -Fxi "$line" "$file" || return 1
+            done
+          }
+          if [[ "$tag" == v1.0.0 ]]; then
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+            [[ "${FINAL_ACCEPTANCE_COMMENT_ID:-}" =~ ^[0-9]+$ ]]
+            acceptance="$(gh api "repos/$repo/issues/comments/$FINAL_ACCEPTANCE_COMMENT_ID")"
+            jq -e --arg repo "$repo" '.user.login=="StanleyLl0yd" and .issue_url==("https://api.github.com/repos/"+$repo+"/issues/2")' <<<"$acceptance" >/dev/null
+            jq -r .body <<<"$acceptance" | tr -d '\r' >final-acceptance.txt
+            final_acceptance_matches final-acceptance.txt "$sha" "$hash"
+            soak="$(qualified_run m5-sustained-soak.yml "$sha" workflow_run sustained-hosted-soak 1)"
+            [[ "$soak" =~ ^[0-9]+$ ]]
+            soak_meta="$(gh api "repos/$repo/actions/runs/$soak/artifacts?per_page=100")"
+            jq -e '[.artifacts[]|select(.name=="LockPeek-M5-sustained-hosted-evidence" and .expired==false and (.digest|test("^sha256:[0-9a-f]{64}$")))]|length==1' <<<"$soak_meta" >/dev/null
+            mkdir soak-evidence
+            gh run download "$soak" -R "$repo" -n LockPeek-M5-sustained-hosted-evidence -D soak-evidence
+            tr -d '\r' <soak-evidence/provenance.txt >soak-provenance.txt
+            grep -Fx "Source run: $run" soak-provenance.txt
+            grep -Fx "Source commit: $sha" soak-provenance.txt
+            grep -Fxi "Application SHA256: $hash" soak-provenance.txt
+            tr -d '\r' <soak-evidence/resource-soak.txt | grep -Fx 'RESOURCE SOAK FAILURES: 0'
+          fi
           test -s LICENSE && test -s COPYRIGHT.md
           grep -Fx "SPDX-License-Identifier: GPL-3.0-or-later" COPYRIGHT.md
           cp LICENSE dist/LICENSE.txt
@@ -263,6 +320,7 @@ jobs:
             echo "notes_sha=$(sha256sum dist/notes.md | cut -d' ' -f1)"
           } >>"$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.package.outputs.tag != ''
         with:
           name: qualified-release-package
           path: dist/
@@ -271,7 +329,7 @@ jobs:
 
   publish:
     needs: qualify
-    if: github.event_name != 'pull_request' && github.repository == 'StanleyLl0yd/LockPeek' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.repository == 'StanleyLl0yd/LockPeek' && github.ref == 'refs/heads/main' && needs.qualify.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

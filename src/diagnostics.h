@@ -496,8 +496,8 @@ inline std::wstring D4ReviewDescription(const D4ReviewResult& review, bool engli
         detail = text(L"Access was denied before required process role and selected-handle checks were complete. No handle was closed.",
                       L"При проверке выбранного дескриптора отказано в доступе. Ни один дескриптор не закрыт."); break;
     case D4ReviewStatus::ActionAccessDenied:
-        detail = text(L"The selected ordinary-process role and handle review passed, but access needed for the read-only local reference was denied. No handle was closed; a fresh elevated Expert Mode review may be offered.",
-                      L"Роль выбранного обычного процесса и проверка дескриптора пройдены, но отказано в доступе для чтения локальной ссылки. Дескриптор не закрыт; может быть предложена новая проверка экспертного режима с повышением."); break;
+        detail = text(L"The review reached the selected ordinary process, but access needed to verify the handle or retain a local reference was denied. No handle was closed; a fresh elevated Expert Mode review may be offered.",
+                      L"Проверка дошла до выбранного обычного процесса, но отказано в доступе для проверки дескриптора или удержания локальной ссылки. Дескриптор не закрыт; может быть предложена новая проверка экспертного режима с повышением."); break;
     case D4ReviewStatus::Canceled:
         detail = text(L"Review canceled.", L"Проверка отменена."); break;
     case D4ReviewStatus::TimedOut:

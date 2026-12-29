@@ -1032,14 +1032,14 @@ class App {
             Text(L"uncertain other candidates: ", L"неопределённых других кандидатов: ") +
             std::to_wstring(review.scope.uncertain);
         warning += Text(L"\r\n\r\nSave unsaved work first and try closing the application normally. "
-                        L"This expert action closes only the one observed handle in the selected process. "
+                        L"This expert action attempts to close the one observed handle in the selected process. "
                         L"The remote handle slot is not frozen: it can be reused between validation and action, so the single source-close call can close an unrelated object. "
                         L"Handle closure is not atomic, can crash or corrupt an application, and can cause data loss. "
                         L"Other handles may remain and deletion is not guaranteed. "
                         L"Choose Yes only if you understand this slot-reuse risk, the target is not system, security or service software, "
                         L"and you want this one attempt after fresh verification. If unsure, choose No.",
                         L"\r\n\r\nСначала сохраните несохранённые данные и попробуйте штатно закрыть приложение. "
-                        L"Это экспертное действие закрывает только один наблюдаемый дескриптор в выбранном процессе. "
+                        L"Это экспертное действие пытается закрыть один наблюдаемый дескриптор в выбранном процессе. "
                         L"Удалённый слот дескриптора не зафиксирован: он может быть повторно использован между проверкой и действием, поэтому единственный вызов закрытия источника может закрыть посторонний объект. "
                         L"Закрытие дескриптора не атомарно, может привести к сбою или повреждению приложения и потере данных. "
                         L"Другие дескрипторы могут остаться, удаление не гарантировано. "

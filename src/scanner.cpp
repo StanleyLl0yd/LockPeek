@@ -1930,8 +1930,10 @@ WireD4Review ObserveD4Candidate(const std::wstring& filename, const D4Selection&
     if (!OpenProcessToken(process.get(), TOKEN_QUERY, &raw))
         return fail(D4ReviewStatus::ContextUnsupported, GetLastError());
     const Handle target(raw);
-    D3TokenFacts targetFacts{};
-    if (!ObserveD3Token(target.get(), targetFacts) || !D4CallerMatchesTarget(caller.get(), callerFacts, targetFacts, elevated) ||
+    D3TokenFacts targetFacts{}, verifiedCaller{};
+    if (!ObserveD3Token(target.get(), targetFacts) ||
+        !D4CallerMatchesTarget(caller.get(), verifiedCaller, targetFacts, elevated) ||
+        !D3SameTokenObservation(callerFacts, verifiedCaller) ||
         !ProcessIdToSessionId(selection.process.pid, &actualSession) || actualSession != targetFacts.session)
         return fail(D4ReviewStatus::ContextUnsupported, ERROR_ACCESS_DENIED);
     if (!D3InteractiveToken(caller.get(), callerFacts, elevated) || !D3InteractiveToken(target.get(), targetFacts))
