@@ -3418,11 +3418,11 @@ D3ReviewResult RunIsolatedD4RetainedFileReview(HANDLE retained, const TargetIden
     }
 }
 D3ReviewResult RunIsolatedD3Review(const std::wstring& filename, const D3Selection& selection,
-                                  const volatile LONG* cancel, bool elevated) {
+                                  const volatile LONG* cancel) {
     return RunD3ReviewTransport(filename, selection, {}, cancel);
 }
 D3ReviewResult RunIsolatedD3Preflight(const std::wstring& filename, const D3Selection& selection,
-                                     const std::wstring& image, const volatile LONG* cancel, bool elevated) {
+                                     const std::wstring& image, const volatile LONG* cancel) {
     if (image.empty()) return {D3ReviewStatus::RoleUnavailable, ERROR_INVALID_DATA};
     return RunD3ReviewTransport(filename, selection, image, cancel);
 }
