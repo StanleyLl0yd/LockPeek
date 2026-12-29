@@ -93,8 +93,9 @@ jobs:
               status.success? == expected && output == (expected ? '123' : '')
           end
           metadata = script[/^metadata_delta_matches\(\) \{\n.*?^\}/m] or abort 'Missing metadata-only gate'
-          [['46972dc95db817d9b2538ebbe841e0ace35474fd','README.md',true],
-           ['46972dc95db817d9b2538ebbe841e0ace35474fd','src/app.cpp',false],
+          [['ded48caa54e54ca27d0bf7679cf69f1532454714','README.md',true],
+           ['ded48caa54e54ca27d0bf7679cf69f1532454714','src/app.cpp',false],
+           ['46972dc95db817d9b2538ebbe841e0ace35474fd','README.md',false],
            ['wrong','README.md',false]].each do |parent,path,expected|
             _, error, status = Open3.capture3({'PARENT'=>parent,'PATH_ITEM'=>path},'bash','-c',
               [metadata, 'printf "%s\n" "$PATH_ITEM" | metadata_delta_matches "$PARENT"'].join("\n"))
@@ -158,7 +159,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Verify protected source, exact CI and release bytes
         id: package
@@ -178,7 +179,7 @@ jobs:
           tag="v$version"
           metadata_delta_matches() {
             local parent="$1" file
-            test "$parent" = 46972dc95db817d9b2538ebbe841e0ace35474fd || return 1
+            test "$parent" = ded48caa54e54ca27d0bf7679cf69f1532454714 || return 1
             while IFS= read -r file; do
               case "$file" in
                 .github/workflows/release.yml|README.md|README.ru.md|docs/assets/lockpeek-banner.svg|docs/assets/lockpeek-icon.png|AGENTS.md|ROADMAP.md|docs/TESTING.md|docs/releases/v1.0.0.md) ;;
@@ -194,10 +195,17 @@ jobs:
               echo 'Final source integrated; publication awaits protected release metadata.'
               exit 0
             fi
-            test "$(git rev-parse HEAD^)" = "$pinned"
-            git diff --name-only "$pinned" "$sha" | metadata_delta_matches "$(git rev-parse HEAD^)"
+            # GitHub Actions cannot create a new tag on the original build revision
+            # when workflow files differ from main. Keep its binary/source archive,
+            # and create the release tag only on this protected metadata revision.
+            presentation=ded48caa54e54ca27d0bf7679cf69f1532454714
+            test "$(git rev-parse HEAD^)" = "$presentation"
+            test "$(git rev-parse HEAD^^)" = "$pinned"
+            presentation_commit="$(gh api "repos/$repo/commits/$presentation")"
+            jq -e --arg parent "$pinned" --arg tree "604c685048bafa7104eb91779ae2e313efec0929" '.commit.verification.verified==true and .commit.tree.sha==$tree and ([.parents[].sha]==[$parent])' <<<"$presentation_commit" >/dev/null
+            git diff --no-renames --name-only "$pinned" "$sha" | metadata_delta_matches "$(git rev-parse HEAD^)"
             metadata_commit="$(gh api "repos/$repo/commits/$sha")"
-            jq -e --arg parent "$pinned" '.commit.verification.verified==true and ([.parents[].sha]==[$parent])' <<<"$metadata_commit" >/dev/null
+            jq -e --arg parent "$presentation" '.commit.verification.verified==true and ([.parents[].sha]==[$parent])' <<<"$metadata_commit" >/dev/null
             metadata_pulls="$(gh api "repos/$repo/commits/$sha/pulls?per_page=100")"
             metadata_head="$(jq -re --arg sha "$sha" --arg repo "$repo" '[.[]|select(.merge_commit_sha==$sha and .merged_at!=null and .base.ref=="main" and .base.repo.full_name==$repo and .head.repo.full_name==$repo)]|if length==1 then .[0].head.sha else error("Expected one protected metadata PR") end' <<<"$metadata_pulls")"
             [[ "$metadata_head" =~ ^[0-9a-f]{40}$ ]]
@@ -251,6 +259,7 @@ jobs:
           qualified_run windows.yml "$head" pull_request windows-x64 1
           qualified_run stable-cxx23.yml "$head" pull_request stable-cxx23 1
           if [[ "$tag" == v1.0.0 ]]; then
+            qualified_run release.yml c12935096b65cd8c3831b115d20afe6f261170a4 pull_request review 1
             qualified_run release.yml "$metadata_head" pull_request review 1
           fi
           run="$(qualified_run windows.yml "$sha" push windows-x64 120)"
@@ -320,7 +329,7 @@ jobs:
           unzip -p "dist/$source_archive" "LockPeek-$tag-source/LICENSE" | cmp - LICENSE
           unzip -p "dist/$source_archive" "LockPeek-$tag-source/COPYRIGHT.md" | cmp - COPYRIGHT.md
           cp "$notes" dist/notes.md
-          printf '\nExact source: %s\n\nWindows native CI: https://github.com/%s/actions/runs/%s\n\nEXE SHA-256: %s\n' "$sha" "$repo" "$run" "$hash" >>dist/notes.md
+          printf '\nExact compiled source and corresponding source archive: %s\n\nRelease tag revision: %s\n\nWindows native CI: https://github.com/%s/actions/runs/%s\n\nEXE SHA-256: %s\n' "$sha" "${GITHUB_SHA:-$sha}" "$repo" "$run" "$hash" >>dist/notes.md
           printf '\nLicense: GPL-3.0-or-later. [Full license](https://github.com/%s/releases/download/%s/LICENSE.txt) and [exact corresponding source](https://github.com/%s/releases/download/%s/%s), available without additional charge.\n' "$repo" "$tag" "$repo" "$tag" "$source_archive" >>dist/notes.md
           cat >dist/README.txt <<TEXT
           LockPeek $tag - portable Windows 10/11 x64, native C++23 Win32.
@@ -392,8 +401,11 @@ jobs:
           [[ "$SOURCE" =~ ^[0-9a-f]{40}$ && "$SOURCE_RUN" =~ ^[0-9]+$ && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           if [[ "$TAG" == v1.0.0 ]]; then
             test "$SOURCE" = 46972dc95db817d9b2538ebbe841e0ace35474fd
+            presentation=ded48caa54e54ca27d0bf7679cf69f1532454714
+            presentation_commit="$(gh api "repos/$repo/commits/$presentation")"
+            jq -e --arg parent "$SOURCE" --arg tree "604c685048bafa7104eb91779ae2e313efec0929" '.commit.verification.verified==true and .commit.tree.sha==$tree and ([.parents[].sha]==[$parent])' <<<"$presentation_commit" >/dev/null
             metadata_commit="$(gh api "repos/$repo/commits/$GITHUB_SHA")"
-            jq -e --arg parent "$SOURCE" '.commit.verification.verified==true and ([.parents[].sha]==[$parent])' <<<"$metadata_commit" >/dev/null
+            jq -e --arg parent "$presentation" '.commit.verification.verified==true and ([.parents[].sha]==[$parent])' <<<"$metadata_commit" >/dev/null
           else
             test "$SOURCE" = "$GITHUB_SHA"
           fi
@@ -421,11 +433,11 @@ jobs:
           test "$(printf '%s\n' "$latest" "$TAG" | sort -V | tail -1)" = "$TAG"
           test "$(gh api "repos/$repo/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
           gh release create "$TAG" dist/LockPeek.exe "dist/$archive" "dist/$source_archive" dist/LICENSE.txt dist/SHA256SUMS.txt \
-            --repo "$repo" --target "$SOURCE" --title "LockPeek $TAG" --notes-file dist/notes.md --latest
+            --repo "$repo" --target "$GITHUB_SHA" --title "LockPeek $TAG" --notes-file dist/notes.md --latest
           release="$(gh api "repos/$repo/releases/tags/$TAG")"
-          jq -e --arg tag "$TAG" --arg sha "$SOURCE" --arg zip "$archive" --arg source_zip "$source_archive" '.tag_name==$tag and .target_commitish==$sha and .draft==false and .prerelease==false and ([.assets[].name]|sort)==(["LockPeek.exe",$zip,$source_zip,"LICENSE.txt","SHA256SUMS.txt"]|sort)' <<<"$release" >/dev/null
+          jq -e --arg tag "$TAG" --arg sha "$GITHUB_SHA" --arg zip "$archive" --arg source_zip "$source_archive" '.tag_name==$tag and .target_commitish==$sha and .draft==false and .prerelease==false and ([.assets[].name]|sort)==(["LockPeek.exe",$zip,$source_zip,"LICENSE.txt","SHA256SUMS.txt"]|sort)' <<<"$release" >/dev/null
           tagref="$(gh api "repos/$repo/git/ref/tags/$TAG")"
-          jq -e --arg sha "$SOURCE" '.object.type=="commit" and .object.sha==$sha' <<<"$tagref" >/dev/null
+          jq -e --arg sha "$GITHUB_SHA" '.object.type=="commit" and .object.sha==$sha' <<<"$tagref" >/dev/null
           test "$(gh api "repos/$repo/releases/latest" --jq .tag_name)" = "$TAG"
           mkdir public-download
           for asset in LockPeek.exe "$archive" "$source_archive" LICENSE.txt SHA256SUMS.txt; do
@@ -435,4 +447,4 @@ jobs:
             cmp "dist/$asset" "public-download/$asset"
           done
           (cd public-download; sha256sum -c SHA256SUMS.txt)
-          echo "Published ordinary $TAG from $SOURCE (CI $SOURCE_RUN); public byte verification PASS" >>"$GITHUB_STEP_SUMMARY"
+          echo "Published ordinary $TAG at $GITHUB_SHA from compiled source $SOURCE (CI $SOURCE_RUN); public byte verification PASS" >>"$GITHUB_STEP_SUMMARY"
