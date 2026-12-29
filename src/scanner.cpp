@@ -18,6 +18,8 @@
 #include <bit>
 #include <cstddef>
 #include <winsvc.h>
+#include <winioctl.h>
+#include <winternl.h>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -1061,7 +1063,7 @@ int RunDeleteProbeWorker(const std::wstring& filename, const std::wstring& ident
 }
 
 namespace {
-constexpr uint32_t kD3ReviewMagic = 0x3952444C; // LDR9
+constexpr uint32_t kD3ReviewMagic = 0x4252444C; // LDRB
 constexpr DWORD kD3ReviewDeadlineMs = 8000;
 struct WireD3Review {
     uint32_t magic = kD3ReviewMagic, size = 0, status = 0, error = ERROR_GEN_FAILURE;
@@ -1409,6 +1411,76 @@ bool D3SameObject(HANDLE first, HANDLE second) noexcept {
     bool equal = false;
     return D3CompareObjects(first, second, equal) && equal;
 }
+// Negative evidence only, from handles already held by the isolated worker.
+using D4QueryInfo = LONG (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+struct D4DeviceInfo { ULONG type, characteristics; };
+static_assert(sizeof(D4DeviceInfo) == 8);
+
+D4QueryInfo D4ResolveQuery(const char* name) noexcept {
+    const auto module = GetModuleHandleW(L"ntdll.dll");
+    return module ? std::bit_cast<D4QueryInfo>(GetProcAddress(module, name)) : nullptr;
+}
+
+template<class T>
+bool D4Query(D4QueryInfo query, HANDLE file, ULONG kind, T& out) noexcept {
+    if (!query || !file || file == INVALID_HANDLE_VALUE) return false;
+    // Keep storage alive and never reuse it on an unexpected pending return.
+    struct Buffers { IO_STATUS_BLOCK io{}; T value{}; bool pending = false; };
+    static thread_local Buffers buffers;
+    if (buffers.pending) return false;
+    buffers = {};
+    const LONG status = query(file, &buffers.io, &buffers.value, static_cast<ULONG>(sizeof(T)), kind);
+    buffers.pending = status == 0x103; // STATUS_PENDING
+    if (status != 0 || buffers.io.Status != 0 || buffers.io.Information != sizeof(T)) return false;
+    out = buffers.value;
+    return true;
+}
+
+ULONG D4DeviceType(HANDLE file) noexcept {
+    static const auto query = D4ResolveQuery("NtQueryVolumeInformationFile");
+    D4DeviceInfo info{};
+    constexpr ULONG deviceInfo = 4; // FileFsDeviceInformation
+    return D4Query(query, file, deviceInfo, info) ? info.type : 0;
+}
+
+constexpr bool D4NonDiskDevice(ULONG target, ULONG candidate) noexcept {
+    if (target != FILE_DEVICE_DISK) return false;
+    switch (candidate) {
+    case FILE_DEVICE_NAMED_PIPE:
+    case FILE_DEVICE_MAILSLOT:
+    case FILE_DEVICE_CONSOLE:
+    case FILE_DEVICE_NULL:
+    case FILE_DEVICE_NETWORK:
+    case FILE_DEVICE_TRANSPORT:
+    case FILE_DEVICE_KEYBOARD:
+    case FILE_DEVICE_MOUSE:
+    case FILE_DEVICE_PRINTER:
+    case FILE_DEVICE_SOUND:
+    case FILE_DEVICE_BEEP:
+    case FILE_DEVICE_KS:
+    case FILE_DEVICE_KSEC:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool D4DifferentInternalIndex(HANDLE pinned, HANDLE candidate) noexcept {
+    static const auto query = D4ResolveQuery("NtQueryInformationFile");
+    const auto index = [](HANDLE file, DWORD& serial, LARGE_INTEGER& id) {
+        constexpr ULONG internalInfo = 6; // FileInternalInformation
+        wchar_t fs[32]{};
+        return D4Query(query, file, internalInfo, id) && id.QuadPart != 0 &&
+            GetVolumeInformationByHandleW(file, nullptr, 0, &serial, nullptr, nullptr,
+                                          fs, static_cast<DWORD>(std::size(fs))) &&
+            serial != 0 && std::wstring_view(fs) == L"NTFS";
+    };
+    DWORD a = 0, b = 0;
+    LARGE_INTEGER first{}, second{};
+    return index(candidate, b, second) && index(pinned, a, first) &&
+        a == b && first.QuadPart != second.QuadPart;
+}
+
 // Negative evidence only. Compare two live NTFS handles using the same API.
 // A legacy index must never supply a match, slot or authorization.
 bool D4DifferentNtfsFile(HANDLE pinned, HANDLE candidate) noexcept {
@@ -1426,7 +1498,14 @@ bool D4DifferentNtfsFile(HANDLE pinned, HANDLE candidate) noexcept {
         first.dwVolumeSerialNumber == second.dwVolumeSerialNumber &&
         (first.nFileIndexHigh != second.nFileIndexHigh || first.nFileIndexLow != second.nFileIndexLow);
 }
-bool D4ExcludedCandidate(HANDLE pinned, HANDLE candidate, const TargetIdentity& selected) noexcept {
+bool D4NonTargetFallback(HANDLE pinned, HANDLE candidate, ULONG& device) noexcept {
+    device = D4DeviceType(candidate);
+    if (device && device != FILE_DEVICE_DISK && D4NonDiskDevice(D4DeviceType(pinned), device))
+        return true;
+    return D4DifferentNtfsFile(pinned, candidate) ||
+        (device == FILE_DEVICE_DISK && D4DifferentInternalIndex(pinned, candidate));
+}
+bool D4ExcludedCandidate(HANDLE pinned, HANDLE candidate, const TargetIdentity& selected, ULONG& device) noexcept {
     FILE_ID_INFO native{};
     if (FileIdentity(candidate, native)) {
         const auto id = IdentityValue(native);
@@ -1435,7 +1514,7 @@ bool D4ExcludedCandidate(HANDLE pinned, HANDLE candidate, const TargetIdentity& 
     FILE_STANDARD_INFO standard{};
     if (GetFileInformationByHandleEx(candidate, FileStandardInfo, &standard, sizeof(standard)) &&
         standard.Directory) return true;
-    return D4DifferentNtfsFile(pinned, candidate);
+    return D4NonTargetFallback(pinned, candidate, device);
 }
 // Scope the existing scanner primitive to one independently bound process.
 // No names, contents, source closure, global negative cache or privilege fallback.
@@ -1492,13 +1571,17 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
         }
         const Handle copy(raw);
         if (!copy.valid()) { uncertain(&ScopedHolderObservation::duplicateFailures); continue; }
+        ULONG device = 0;
         SetLastError(ERROR_SUCCESS);
         const auto kind = GetFileType(copy.get());
         if (kind != FILE_TYPE_DISK) {
             const DWORD typeError = GetLastError();
             if (IsDefiniteNonDiskType(kind)) continue;
-            if (matchedSlot && D4ExcludedCandidate(pinned, copy.get(), selection.file)) continue;
-            if (scope && !scope->unknownTypes) scope->firstTypeError = typeError;
+            if (matchedSlot && D4ExcludedCandidate(pinned, copy.get(), selection.file, device)) continue;
+            if (scope && !scope->unknownTypes) {
+                scope->firstTypeError = typeError;
+                scope->unknownDevice = device;
+            }
             uncertain(&ScopedHolderObservation::unknownTypes);
             continue;
         }
@@ -1506,7 +1589,8 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
         FILE_ID_INFO actual{};
         if (!GetFileInformationByHandleEx(copy.get(), FileAttributeTagInfo, &attributes, sizeof(attributes))) {
             const DWORD error = GetLastError();
-            if (matchedSlot && D4ExcludedCandidate(pinned, copy.get(), selection.file)) continue;
+            if (matchedSlot && D4ExcludedCandidate(pinned, copy.get(), selection.file, device)) continue;
+            if (scope && !scope->attributeFailures) scope->attributeDevice = device;
             if (scope) RecordScopedAttributeFailure(*scope, error, item.access);
             continue;
         }
@@ -1517,7 +1601,8 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
         }
         if (!FileIdentity(copy.get(), actual)) {
             const DWORD error = GetLastError();
-            if (matchedSlot && D4DifferentNtfsFile(pinned, copy.get())) continue;
+            if (matchedSlot && D4NonTargetFallback(pinned, copy.get(), device)) continue;
+            if (scope && !scope->identityFailures) scope->identityDevice = device;
             if (scope && !scope->identityFailures) scope->firstIdentityError = error ? error : ERROR_GEN_FAILURE;
             uncertain(&ScopedHolderObservation::identityFailures);
             continue;
@@ -1668,7 +1753,7 @@ WireD3Review ObserveD3Identity(const std::wstring& filename, const D3Selection& 
     ready.observedAt = evidenceStarted;
     return ready;
 }
-constexpr uint32_t kD4PreflightMagic = 0x4152444C; // LDRA
+constexpr uint32_t kD4PreflightMagic = 0x4352444C; // LDRC
 struct WireD4Review {
     uint32_t magic = kD4PreflightMagic, size = 0, status = 0, error = ERROR_GEN_FAILURE;
     TargetIdentity file{};
@@ -3312,9 +3397,24 @@ D3ReviewResult RunConfirmedD3Close(const std::wstring& filename, const D3Selecti
 }
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
 bool D4ExclusionFixture(HANDLE pinned, HANDLE same, HANDLE other, const TargetIdentity& selected) noexcept {
-    return D4ExcludedCandidate(pinned, other, selected) && D4DifferentNtfsFile(pinned, other) &&
-        !D4ExcludedCandidate(pinned, same, selected) &&
+    ULONG device = 0;
+    return D4ExcludedCandidate(pinned, other, selected, device) && D4DifferentNtfsFile(pinned, other) &&
+        !D4ExcludedCandidate(pinned, same, selected, device) &&
         !D4DifferentNtfsFile(pinned, same) && !D4DifferentNtfsFile(pinned, nullptr);
+}
+bool D4DeviceFixture(HANDLE pinned, HANDLE same, HANDLE other, HANDLE pipe) noexcept {
+    ULONG device = 0;
+    const auto disk = D4DeviceType(pinned);
+    const auto stream = D4DeviceType(pipe);
+    const bool distinct = D4DifferentInternalIndex(pinned, other);
+    const bool rejected = D4NonTargetFallback(pinned, pipe, device);
+    std::printf("D4 owned devices disk=%lu pipe=%lu different-index=%d excluded=%d\n",
+                disk, stream, static_cast<int>(distinct), static_cast<int>(rejected));
+    return disk == FILE_DEVICE_DISK && stream == FILE_DEVICE_NAMED_PIPE && rejected && device == stream &&
+        distinct && !D4DifferentInternalIndex(pinned, same) &&
+        !D4NonTargetFallback(pinned, same, device) && !D4NonTargetFallback(pinned, nullptr, device) &&
+        !D4NonDiskDevice(disk, 0) && !D4NonDiskDevice(disk, FILE_DEVICE_UNKNOWN) &&
+        !D4NonDiskDevice(0, stream) && !D4NonDiskDevice(disk, disk);
 }
 bool D4SameRetainedObjectForTest(HANDLE first, HANDLE second) noexcept {
     return D3SameObject(first, second);
@@ -3904,6 +4004,9 @@ int PrivateIpcMutationTests() {
     const D4Selection selected{expected.process, expected.file, 1, 0};
     auto denied = D4Reply(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA, nullptr, 0, &review.scope);
     ok = ok && ValidD4Review(denied, selected);
+    denied.scope.unknownDevice = FILE_DEVICE_DISK;
+    ok = ok && !ValidD4Review(denied, selected);
+    denied.scope.unknownDevice = 0;
     denied.scope.firstTypeError = ERROR_ACCESS_DENIED;
     ok = ok && !ValidD4Review(denied, selected);
     denied.scope.firstTypeError = 0;

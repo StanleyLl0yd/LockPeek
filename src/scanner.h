@@ -272,6 +272,7 @@ struct ScopedHolderObservation {
     uint32_t sameObjectMatches = 0, objectRecheckFailed = 0;
     uint32_t fileType = 0;
     uint32_t firstTypeError = 0, firstIdentityError = 0;
+    uint32_t unknownDevice = 0, attributeDevice = 0, identityDevice = 0;
     bool available() const noexcept { return (flags & 1u) != 0; }
     bool limited() const noexcept { return (flags & 2u) != 0; }
     bool operator==(const ScopedHolderObservation&) const = default;
@@ -296,7 +297,8 @@ constexpr bool ValidScopedHolderObservation(const ScopedHolderObservation& s, bo
         uint64_t{s.sameObjectMatches} + s.objectRecheckFailed == s.matches &&
         uint64_t{s.invalidRecords} + s.duplicateFailures + s.unknownTypes +
             s.attributeFailures + s.unsupportedObjects + s.identityFailures == s.uncertain &&
-        (s.unknownTypes || !s.firstTypeError) &&
+        (s.unknownTypes || (!s.firstTypeError && !s.unknownDevice)) &&
+        (s.attributeFailures || !s.attributeDevice) && (s.identityFailures || !s.identityDevice) &&
         (s.identityFailures != 0) == (s.firstIdentityError != 0) &&
         (s.attributeFailures ? s.firstAttributeError != 0 : s.firstAttributeError == 0) &&
         s.mixedAttributeErrors <= 1u && (!s.mixedAttributeErrors || s.attributeFailures >= 2) &&
@@ -384,6 +386,7 @@ D3ReviewResult RunConfirmedD3Close(const std::wstring& filename, const D3Selecti
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
 // Only the test harness calls this with its retained CreateProcess reference.
 bool D4ExclusionFixture(HANDLE pinned, HANDLE same, HANDLE other, const TargetIdentity& selected) noexcept;
+bool D4DeviceFixture(HANDLE pinned, HANDLE same, HANDLE other, HANDLE pipe) noexcept;
 bool D4SameRetainedObjectForTest(HANDLE first, HANDLE second) noexcept;
 D3ReviewResult RunOwnedD3CloseFixture(HANDLE owned, const std::wstring& filename,
                                     const D3Selection& selection, const std::wstring& expectedImage,

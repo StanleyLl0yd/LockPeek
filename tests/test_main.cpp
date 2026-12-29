@@ -1135,6 +1135,18 @@ void D4OwnedExecutionTests(bool requireOrdinary) {
                 nullptr, fs, static_cast<DWORD>(std::size(fs))) && std::wstring_view(fs) == L"NTFS") {
             Check(same.good() && other.good() && D4ExclusionFixture(pinned.get(), same.get(), other.get(), expected),
                   "D4 NTFS exclusions distinguish a control file from a second open of the target");
+            HANDLE input = nullptr, output = nullptr;
+            const bool created = CreatePipe(&input, &output, nullptr, 0) != FALSE;
+            const Handle reader(input), writer(output);
+            const auto limited = [](HANDLE source) {
+                HANDLE copy = nullptr;
+                return DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &copy, 0, FALSE, 0)
+                    ? copy : nullptr;
+            };
+            const Handle targetCopy(limited(same.get())), controlCopy(limited(other.get()));
+            Check(created && reader.good() && writer.good() && targetCopy.good() && controlCopy.good() &&
+                  D4DeviceFixture(pinned.get(), targetCopy.get(), controlCopy.get(), reader.get()),
+                  "D4 excludes a pipe and distinguishes restricted NTFS handles without accepting an unknown device");
         } else if (requireOrdinary) Check(false, "D4 hosted qualification requires disposable NTFS files");
     }
     int index = 0;
@@ -2158,8 +2170,10 @@ void UnitTests() {
             sample.matches = sample.sameObjectMatches = 1;
             sample.unknownTypes = 7;
             sample.identityFailures = 2;
-            sample.firstIdentityError = ERROR_NOT_SUPPORTED;
-            sample.firstTypeError = ERROR_ACCESS_DENIED;
+            sample.firstTypeError = ERROR_SUCCESS;
+            sample.firstIdentityError = ERROR_INVALID_PARAMETER;
+            sample.attributeDevice = 7;
+            sample.identityDevice = 7;
             sample.uncertain = 9;
             RecordScopedAttributeFailure(sample, ERROR_ACCESS_DENIED, 0);
             const auto ru = D4ReviewDescription(refusal, false);
@@ -2169,8 +2183,9 @@ void UnitTests() {
                   ru.find(L"непроверенные: 10") != std::wstring::npos &&
                   ru.find(L"ошибки атрибутов 1") != std::wstring::npos &&
                   en.find(L"unknown types 7") != std::wstring::npos &&
-                  en.find(L"GetFileType Win32: 5") != std::wstring::npos &&
-                  ru.find(L"первая ошибка File ID: 50") != std::wstring::npos &&
+                  en.find(L"GetFileType Win32: 0") != std::wstring::npos &&
+                  ru.find(L"первая ошибка File ID: 87") != std::wstring::npos &&
+                  ru.find(L"0/7/7") != std::wstring::npos &&
                   en.find(L"identity failures 2") != std::wstring::npos,
                   "D4 refusal explains scoped uncertainty without offering action or elevation");
         }
