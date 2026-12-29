@@ -2130,6 +2130,27 @@ void UnitTests() {
               !D4ActionSelectionFor(d4, 0, 7, 99, true, false) &&
               !D4ActionSelectionFor(d4, 0, 7, 99, false, true),
               "D4 action needs a separate ordinary session opt-in and starts without a slot");
+        Check(!ValidateD4ElevationOrigin({}) && !ValidateD4ElevationOrigin(L"invalid") &&
+              !ValidateD4ElevationOrigin(D4ElevationOrigin()),
+              "D4 elevation origin rejects missing, malformed and self process identities");
+        {
+            auto elevatedStorage = std::make_unique<ScanResult>(d4);
+            auto& elevated = *elevatedStorage;
+            elevated.debugPrivilegeStatus = DebugPrivilegeStatus::DisabledForAction;
+            Check(D4ActionSelectionFor(elevated, 0, 7, 99, true, true, true) &&
+                  !D4ActionSelectionFor(elevated, 0, 7, 99, true, true) &&
+                  !D4ActionSelectionFor(elevated, 0, 7, 99, false, true, true) &&
+                  !D4ActionSelectionFor(elevated, 0, 7, 99, true, false, true) &&
+                  !D4ActionSelectionFor(d4, 0, 7, 99, true, true, true),
+                  "D4 elevated selection requires separately verified context, opt-in and non-debug scan provenance");
+            elevated.debugPrivilegeStatus = DebugPrivilegeStatus::Enabled;
+            Check(!D4ActionSelectionFor(elevated, 0, 7, 99, true, true, true),
+                  "D4 rejects elevated debug scan evidence");
+            elevated.debugPrivilegeStatus = DebugPrivilegeStatus::DisabledForAction;
+            elevated.debugPrivilegeError = ERROR_ACCESS_DENIED;
+            Check(!D4ActionSelectionFor(elevated, 0, 7, 99, true, true, true),
+                  "D4 rejects unverified disabled privilege evidence");
+        }
         {
             auto incompleteStorage = std::make_unique<ScanResult>(d4);
             auto& incomplete = *incompleteStorage;

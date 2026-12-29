@@ -161,13 +161,14 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1) { throw 'Windows PowerShell 5.1 required' }
-          foreach ($script in @('qa-client.ps1','verify-release.ps1','owned-process.ps1','msvc-toolchain.ps1','pe-hardening.ps1','test-release-verification.ps1','test-owned-process.ps1')) {
+          foreach ($script in @('qa-client.ps1','qa-d4-elevation.ps1','verify-release.ps1','owned-process.ps1','msvc-toolchain.ps1','pe-hardening.ps1','test-release-verification.ps1','test-owned-process.ps1')) {
             $tokens=$null
             $errors=$null
             [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts/$script").Path, [ref]$tokens, [ref]$errors)
             if ($errors) { throw ($errors | Out-String) }
           }
           Write-Host "Windows PowerShell $($PSVersionTable.PSVersion) script parsing PASS"
+          ./scripts/qa-d4-elevation.ps1 -App './x64/Release/LockPeek.exe' -Runner './x64/Release/LockPeekTests.exe' -ValidateOnly
           ./scripts/test-release-verification.ps1
           ./scripts/test-owned-process.ps1 -Exe (Resolve-Path './x64/Release/LockPeek.exe').Path
       - name: Publish unsigned build and diagnostics (not a GitHub Release)

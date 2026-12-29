@@ -445,3 +445,31 @@ The reported 0.6.1 D4.1 refusal had 59 candidates, one match and ten unresolved 
 ## D4 selected-object scope (2026-12-29)
 
 [Owner decision](https://github.com/StanleyLl0yd/LockPeek/issues/32#issuecomment-8179723215): other unclassified handles in the same process no longer veto a verified single slot. The exact 59/1/7 report shape is a synthetic wire-validation regression, not a reproduced Excel run. Selected-object recheck failure, invalid/limited evidence, multiple known matches, stale slot and malformed replies still refuse. Existing native single-owned-file closure, child survival, independent directory-handle preservation, failure/slot-race and GUI consent/rescan fixtures qualify the unchanged executor. Report actual native uncertainty separately; real Excel client acceptance remains open.
+
+### D4 explicit UAC candidate qualification
+
+Run on a supported real Windows 10 and Windows 11 x64 client using a disposable local file and an owned ordinary holder. `scripts/qa-d4-elevation.ps1 -App <verified LockPeek.exe> -Runner <verified LockPeekTests.exe>` prepares that holder, waits for an ordinary File ID scan, then limits only its retained owned process DACL to provoke the access denial; it verifies rename before/after and the live holder, without automating consent or operating on unrelated processes. Record the exact executable SHA-256, OS build, account class and result only (no raw SID, logon identifiers or personal paths). Use a split-token administrator account with UAC enabled. The ordinary process must remain running during the elevated session. If the ordinary scan cannot identify a holder, or the denial is not the selected D4 access-denial path, record that case without treating it as the positive test.
+
+- On the ordinary instance, independently verify one selected File ID hit and provoke a D4 access denial on the owned holder before any source-close call (an owned fixture may restrict process duplication access to enabled Administrators while preserving ordinary query access). Confirm that no source handle closed. Decline the UAC offer, then repeat and decline Windows UAC; neither must close a handle or transfer confirmation.
+- Accept the UAC offer once. The new instance opens without a selected file and requires new session opt-in. Deny that opt-in in a negative test. Accept on another attempt; scan the disposable file anew, verify the debug privilege is OFF, and select the owned ordinary holder again. Verify D3, persistent settings and integration actions remain unavailable. Decline the individual default-No confirmation, verify the holder remains, then repeat with explicit consent. Verify the one source-close call, returned-object and post-slot observation, rescan, and independently verify the owned file can be renamed while the test process remains running. Do not equate that observation with atomicity or unrestricted deletion safety.
+- Verify that alternate administrator credentials (different principal or non-linked logon), lost original process, changed file identity and ambiguous selected results refuse action. No broadening to services, system/security, other user, other session or elevated holders.
+- Ordinary D3/D4 regressions and diagnostic elevation are separate gates; a hosted unit test or ordinary client success is not a positive elevated client test.
+
+Record the actual outcomes and limitations in #2 and the current checkpoint before claiming elevated qualification or final 1.0.0 acceptance.
+
+### Final 1.0.0 publication gate
+
+The versioned candidate is not a public release. Review and qualify the exact PR head, complete the separately required elevated-caller client case, then use protected squash integration with a subject starting `[m5-soak] `. The final integration builds the stable exact-main executable and triggers the sustained hosted soak. Do not treat a PR artifact or earlier executable hash as the final main build.
+
+Complete the remaining client matrix on the exact-main executable and record the actual OS builds, exact source and EXE hash, observations and code/security audit results in issue #2. Only after both Windows client gates and both M5 audits have actually passed, add one final acceptance comment (one line per field):
+
+```text
+Final acceptance: PASS
+Source commit: <exact integrated SHA>
+Application SHA256: <actual exact-main EXE hash>
+Windows 10: PASS
+Windows 11: PASS
+M5 code and security: PASS
+```
+
+Include the underlying results in that comment; the example is not evidence. Dispatch the ordinary release workflow on main with the numeric ID of that exact acceptance comment. The push-triggered workflow will not publish 1.0.0. The dispatch checks the comment, exact native artifact, protected PR checks and successful sustained soak provenance before publication.

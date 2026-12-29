@@ -25,7 +25,7 @@ constexpr unsigned kElevatedScanWorkers = 4; // bounded concurrent inspection
 // Only the worker process calls ScanHandles. The UI never calls potentially
 // blocking filesystem/native-object operations on its own threads.
 enum class Match : uint32_t { FileId = 1, Path = 2 };
-enum class DebugPrivilegeStatus : uint32_t { NotElevated = 0, Enabled = 1, NotAssigned = 2, Failed = 3 };
+enum class DebugPrivilegeStatus : uint32_t { NotElevated = 0, Enabled = 1, NotAssigned = 2, Failed = 3, DisabledForAction = 4 };
 enum class ScanStage : uint32_t { None = 0, OpenProcess = 1, Duplicate = 2, FileType = 3, FileId = 4, Path = 5 };
 struct Hit {
     DWORD pid = 0;
@@ -178,8 +178,8 @@ bool ValidateExtendedHandleBuffer(const void* data, size_t capacity, size_t byte
 std::wstring NormalizePath(const std::wstring& path);
 std::wstring QuoteArgument(const std::wstring& s);
 ScanResult ScanHandles(const std::wstring& filename, HANDLE progressPipe = nullptr); // INTERNAL SUBPROCESS ONLY
-int RunScanWorker(const std::wstring& filename);
-ScanResult RunIsolatedScan(const std::wstring& file, const volatile LONG* cancellation);
+int RunScanWorker(const std::wstring& filename, bool noDebug = false);
+ScanResult RunIsolatedScan(const std::wstring& file, const volatile LONG* cancellation, bool noDebug = false);
 ScanResult RunExtendedDiagnosticScan(const std::wstring& file, const volatile LONG* cancellation);
 int RunMappingWorker(const std::wstring& file, std::wstring_view identity, std::wstring_view deadline);
 
@@ -369,20 +369,22 @@ struct D4CloseResult {
 int RunD3ReviewWorker(const std::wstring& filename, std::wstring_view identity, std::wstring_view process,
                       const std::wstring& expectedImage = {});
 // Internal read-only attribute worker; never takes process-operation rights.
-int RunD3FinalFileWorker(const std::wstring& filename, std::wstring_view identity);
+int RunD3FinalFileWorker(const std::wstring& filename, std::wstring_view identity, bool elevated = false);
 // Read-only worker inspecting only an inherited local reference.
-int RunD4RetainedFileWorker(std::wstring_view identity);
+int RunD4RetainedFileWorker(std::wstring_view identity, bool elevated = false);
+std::wstring D4ElevationOrigin();
+bool ValidateD4ElevationOrigin(std::wstring_view encoded);
 D3ReviewResult RunIsolatedD4RetainedFileReview(HANDLE retained, const TargetIdentity& expected,
-    const volatile LONG* cancellation);
+    const volatile LONG* cancellation, bool elevated = false);
 int RunD4PreflightWorker(const std::wstring& filename, std::wstring_view identity,
                          std::wstring_view process, const std::wstring& expectedImage,
-                         std::wstring_view expectedSlot, bool retainedInput);
+                         std::wstring_view expectedSlot, bool retainedInput, bool elevated = false);
 D4ReviewResult RunIsolatedD4Preflight(const std::wstring& filename, const D4Selection& selection,
-    const std::wstring& expectedImage, const volatile LONG* cancellation);
+    const std::wstring& expectedImage, const volatile LONG* cancellation, std::wstring_view origin = {});
 D4CloseResult RunConfirmedD4Close(const std::wstring& filename, const D4Selection& selection,
     const std::wstring& expectedImage, std::shared_ptr<D4RetainedObject> confirmedObject,
     bool sessionOptIn, ULONGLONG confirmedFrom,
-    const volatile LONG* cancellation);
+    const volatile LONG* cancellation, std::wstring_view origin = {});
 D3ReviewResult RunIsolatedD3Preflight(const std::wstring& filename, const D3Selection& selection,
                                      const std::wstring& expectedImage, const volatile LONG* cancellation);
 D3ReviewResult RunConfirmedD3Close(const std::wstring& filename, const D3Selection& selection,

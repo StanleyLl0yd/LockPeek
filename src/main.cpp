@@ -83,6 +83,7 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
         return lockpeek::RunDiagnosticCli(paths);
     }
     std::wstring path;
+    bool noDebug = false;
     enum class Mode { Tray, Window, Worker, Register, Unregister, Invalid };
     Mode mode = Mode::Invalid;
     if (argc == 1) mode = Mode::Tray;
@@ -95,7 +96,15 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
         else if (!arg.empty() && !arg.starts_with(L"--")) { path = arg; mode = Mode::Window; }
     } else if (argc == 3) {
         const std::wstring arg = argv[1];
-        if (arg == L"--scan-worker") { mode = Mode::Worker; path = argv[2]; }
+        if (arg == L"--scan-worker" || arg == L"--scan-worker-no-debug") {
+            mode = Mode::Worker; path = argv[2]; noDebug = arg == L"--scan-worker-no-debug";
+        }
+        else if (arg == L"--d4-elevated") {
+            const std::wstring origin = argv[2];
+            LocalFree(argv);
+            if (origin.size() != 24) return 2;
+            return lockpeek::RunApplication(instance, {}, show, false, origin);
+        }
         else if (arg == L"--service-worker") {
             const std::wstring encoded = argv[2];
             LocalFree(argv);
@@ -113,26 +122,34 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
         LocalFree(argv);
         return lockpeek::RunD3ReviewWorker(filename, identity, process);
     }
-    if (argc == 3 && std::wstring_view(argv[1]) == L"--d4-retained-file-worker") {
+    if (argc == 3 && (std::wstring_view(argv[1]) == L"--d4-retained-file-worker" ||
+        std::wstring_view(argv[1]) == L"--d4-elevated-retained-file-worker")) {
         const std::wstring identity = argv[2];
+        const bool elevated = std::wstring_view(argv[1]) == L"--d4-elevated-retained-file-worker";
         LocalFree(argv);
-        return lockpeek::RunD4RetainedFileWorker(identity);
+        return lockpeek::RunD4RetainedFileWorker(identity, elevated);
     }
-    if (argc == 6 && std::wstring_view(argv[1]) == L"--d4-preflight-worker" && argv[5][0]) {
+    if (argc == 6 && (std::wstring_view(argv[1]) == L"--d4-preflight-worker" ||
+        std::wstring_view(argv[1]) == L"--d4-elevated-preflight-worker") && argv[5][0]) {
         const std::wstring filename = argv[2], identity = argv[3], process = argv[4], image = argv[5];
+        const bool elevated = std::wstring_view(argv[1]) == L"--d4-elevated-preflight-worker";
         LocalFree(argv);
-        return lockpeek::RunD4PreflightWorker(filename, identity, process, image, {}, false);
+        return lockpeek::RunD4PreflightWorker(filename, identity, process, image, {}, false, elevated);
     }
-    if (argc == 7 && std::wstring_view(argv[1]) == L"--d4-pinned-preflight-worker" &&
+    if (argc == 7 && (std::wstring_view(argv[1]) == L"--d4-pinned-preflight-worker" ||
+        std::wstring_view(argv[1]) == L"--d4-elevated-pinned-preflight-worker") &&
         argv[5][0] && argv[6][0]) {
         const std::wstring filename = argv[2], identity = argv[3], process = argv[4], image = argv[5], slot = argv[6];
+        const bool elevated = std::wstring_view(argv[1]) == L"--d4-elevated-pinned-preflight-worker";
         LocalFree(argv);
-        return lockpeek::RunD4PreflightWorker(filename, identity, process, image, slot, true);
+        return lockpeek::RunD4PreflightWorker(filename, identity, process, image, slot, true, elevated);
     }
-    if (argc == 4 && std::wstring_view(argv[1]) == L"--d3-final-file-worker") {
+    if (argc == 4 && (std::wstring_view(argv[1]) == L"--d3-final-file-worker" ||
+        std::wstring_view(argv[1]) == L"--d4-elevated-final-file-worker")) {
         const std::wstring filename = argv[2], identity = argv[3];
+        const bool elevated = std::wstring_view(argv[1]) == L"--d4-elevated-final-file-worker";
         LocalFree(argv);
-        return lockpeek::RunD3FinalFileWorker(filename, identity);
+        return lockpeek::RunD3FinalFileWorker(filename, identity, elevated);
     }
     if (argc == 3 && std::wstring_view(argv[1]) == L"--mapping-names-worker") {
         std::wstring encoded;
@@ -153,7 +170,7 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
     }
     LocalFree(argv);
     if (mode == Mode::Invalid) return 2;
-    if (mode == Mode::Worker) return lockpeek::RunScanWorker(path);
+    if (mode == Mode::Worker) return lockpeek::RunScanWorker(path, noDebug);
     if (mode == Mode::Register || mode == Mode::Unregister)
         return static_cast<int>(lockpeek::SetExplorerMenu(mode == Mode::Register));
     return lockpeek::RunApplication(instance, path, show, mode == Mode::Tray);
