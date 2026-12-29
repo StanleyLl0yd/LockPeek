@@ -1,38 +1,56 @@
-# LockPeek
+<p align="right"><b>English</b> · <a href="README.ru.md">Русский</a></p>
+<p align="center"><img src="docs/assets/lockpeek-banner.svg" width="100%" alt="LockPeek — Find. Understand. Unlock."></p>
 
-**Find. Understand. Unlock.**
+<p align="center">
+  <a href="https://github.com/StanleyLl0yd/LockPeek/releases/latest"><img src="https://img.shields.io/github/v/release/StanleyLl0yd/LockPeek?label=release&color=1e5b96" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?logo=windows" alt="Windows 10 and 11 x64">
+  <img src="https://img.shields.io/badge/C%2B%2B-23-00599C?logo=cplusplus" alt="C++23">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-2a8a4a" alt="GPL-3.0-or-later"></a>
+  <a href="https://github.com/StanleyLl0yd/LockPeek/actions/workflows/windows.yml"><img src="https://github.com/StanleyLl0yd/LockPeek/actions/workflows/windows.yml/badge.svg?branch=main" alt="Windows CI"></a>
+</p>
 
-A free, portable native Windows utility for finding open handles and mapped-file path observations and understanding what may prevent deletion, renaming or moving a file.
+# Who's got my file?
 
-[Download the latest release](https://github.com/StanleyLl0yd/LockPeek/releases/latest) · [Project page](https://stanleyll0yd.github.io/en/apps/lockpeek/) · [User guide](docs/USER_GUIDE.md)
+Windows says the file is in use. By whom? Naturally, it declines to elaborate. Somewhere on your computer, a spreadsheet, an editor or an entirely unsuspecting program is holding on to that file like it's the last slice of pizza.
 
-## Quick start
+<img src="docs/assets/lockpeek-icon.png" width="48" align="left" alt="LockPeek icon"> **LockPeek** is a little portable Windows detective that helps you find out what's going on. Start with a file, see which processes have matching open handles, understand the evidence, and decide what to do next. No installer, no driver, no service secretly running in the background.
 
-1. Download the ZIP, extract it, and verify its SHA-256 using the release's `SHA256SUMS.txt`. Windows 10/11 x64; no installer. The executable is unsigned.
-2. Run `LockPeek.exe` normally, then click its tray icon (or run `LockPeek.exe --show`).
-3. Select or drop a file. Review the matching handle processes, mapped-file observations in the copied report and coverage warnings. For a folder or multiple files, use the separate read-only report.
-4. Save your work and close the recognized application normally, then rescan or explicitly start waiting. A separate DELETE-access observation, optional confirmed D3 and expert D4 are described in the guide.
+<p align="center"><b><a href="https://github.com/StanleyLl0yd/LockPeek/releases/latest">↓ Download LockPeek</a></b> · <a href="https://stanleyll0yd.github.io/en/apps/lockpeek/">Website</a> · <a href="docs/USER_GUIDE.md">User guide</a></p>
 
-## Features
+## Make the introduction
 
-- Native C++23/Win32, portable, Russian and English, light/dark appearance and Explorer integration.
-- File ID matches or explicitly heuristic path matches, process metadata and service information where obtainable. Ordinary single-file scans also report exact native-path mapped EXE/DLL/data observations separately from handles, with optional identity-checked process basenames.
-- Bounded single-file, multi-file and direct-folder diagnostics, copied reports and read-only JSON Lines CLI. Single-file and grouped scans retain bounded unconfirmed initial observations when interrupted; grouped observations remain associated with the initially pinned file identity.
-- Optional waiting and notifications, explicit non-mutating DELETE-access check, default-off confirmed termination of one eligible ordinary application.
-- Since v0.6.0, optional expert foreign file-handle closure (D4) is separate, default-off and session-only, limited to one eligible ordinary process and a verified selected file handle. It carries an explicit non-atomic slot-reuse/wrong-object risk.
-- No installer, background service, driver, application telemetry or dedicated network client.
+1. Grab the Windows x64 ZIP from **Releases**, extract it and check the SHA-256 against the published checksums. The EXE is unsigned.
+2. Run `LockPeek.exe` normally and click its tray icon, or launch with `--show`.
+3. Choose a file or drop it into the window. You can also open a file or folder through the Explorer context menu.
+4. Read the results. Save your work, close the application normally and check again. You can let LockPeek wait for a change instead of repeatedly clicking Refresh like it's a vending machine.
 
-## Important limitations
+## A small toolkit, not a bulldozer
 
-An open handle does **not** prove a deletion lock. Ordinary single-file scans separately inspect mapped executable images, loaded DLLs and file-backed memory regions under the remaining scan budget. These are heuristic exact-path observations, not File ID matches or action targets; aliases, hardlinks, replacements and inaccessible processes can hide or misattribute evidence. Waiting and batch/folder scans remain handle-only. Inaccessible processes and uninspectable handles can hide evidence. Interrupted scans can retain up to 128 historical initial observations per file, separately from confirmed holders. Unsent observations can still be lost; grouped historical identities are not current-path proof. Failed scans omit holder rows, and incomplete empty observations do not establish absence. An empty or interrupted result is not proof of release. Forced termination can lose data and does not guarantee deletion. D4 may close the wrong object if a remote handle slot is reused. It does not support elevated action, bulk operation, CLI action or automatic retry; see the user guide and release notes for scope and client acceptance.
+| What you need | What LockPeek does |
+| --- | --- |
+| Find a file holder | Reports verified File ID matches and explicitly labels heuristic matches and uncertain observations. |
+| Investigate several files | Separate, read-only reports for up to eight selected files or a bounded, non-recursive folder scan. |
+| See what's happening | Process details, service information where available, mapped-file path observations, clipboard reports and an explicit, non-mutating DELETE-access probe. |
+| Keep an eye on a file | Wait for changes, cancel a scan, rescan and receive notifications. |
+| Get a machine-readable report | Read-only JSON Lines CLI for scripts; no destructive command-line actions. |
+| Take a more forceful step | Optional, separately confirmed termination of one eligible ordinary app, or **Expert Mode** to close one verified file handle. |
 
-See [known limitations](docs/LIMITATIONS.md) and [roadmap](ROADMAP.md). See release notes for qualified coverage and remaining limitations.
+LockPeek speaks English and Russian, follows light and dark Windows themes, and is built with native C++23 and Win32. No framework runtime to install, telemetry or dedicated network client.
 
-## Documentation
+## A word about the big red button
 
-- [User guide, CLI reference, build and removal instructions](docs/USER_GUIDE.md)
-- [Architecture](docs/ARCHITECTURE.md) · [Test plan](docs/TESTING.md) · [Development instructions](AGENTS.md)
+Ordinary diagnosis is read-only. Always try saving your work and closing an application normally first.
 
-## License
+The optional process-termination and handle-close modes are different tools, disabled by default. Each requires a fresh check of the selected target and explicit confirmation. If access is insufficient, Expert Mode may ask for a separate elevated session, with a new selection and confirmation. System, security, service, protected, other-user/session and elevated target processes remain excluded. It does not silently elevate, use debug privilege for actions, or act in bulk.
 
-Copyright (C) 2026 LockPeek contributors. Project-owned work is free software under the GNU General Public License, version 3 or (at your option) any later version: **GPL-3.0-or-later**. See [LICENSE](LICENSE) and [copyright and distribution notices](COPYRIGHT.md). No warranty. Newly licensed binary releases provide their exact corresponding source and license notices; existing historical releases are not modified.
+**Closing a remote file handle is not atomic.** Windows can reuse a handle slot between verification and closure; the wrong object can be closed, causing data loss or a crash. A successful API call, an empty result or an open handle alone never proves that deletion is safe. LockPeek reports what it actually knows, including partial results, and scans again after an action. Read the [limitations](docs/LIMITATIONS.md) before using Expert Mode.
+
+## Requirements and trust
+
+- Windows 10/11 **x64** target; no installation or separately distributed VC++ runtime required. Check the release notes for the actual tested platforms and remaining acceptance limitations.
+- Free software under **GPL-3.0-or-later**. Release assets include the corresponding source, licence and SHA-256 checksums. The application is unsigned; download only from the official release.
+- Need more detail? The [user guide](docs/USER_GUIDE.md) explains installation-free operation, CLI, Explorer options and removal. The [test plan](docs/TESTING.md), [architecture](docs/ARCHITECTURE.md), [roadmap](ROADMAP.md) and [copyright notices](COPYRIGHT.md) live here too.
+
+Found a bug? [Open an issue](https://github.com/StanleyLl0yd/LockPeek/issues). Tell us the Windows version and what happened; please redact personal paths and process details. Your file deserves to be free, and your unsaved work deserves to survive.
+
+Made for the awkward moment when Windows refuses to explain itself.
