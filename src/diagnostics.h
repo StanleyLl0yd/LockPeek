@@ -526,6 +526,12 @@ inline std::wstring D4ReviewDescription(const D4ReviewResult& review, bool engli
     if ((review.status == D4ReviewStatus::Uncertain || review.status == D4ReviewStatus::AmbiguousHandles) &&
         review.scope.available()) {
         detail += ScopedReviewSummary(review.scope, english);
+        if (review.scope.unknownTypes || review.scope.attributeFailures || review.scope.identityFailures) {
+            detail += text(L"\r\nFirst device type (unknown / attributes / ID, 0 unavailable): ",
+                           L"\r\nПервый тип устройства (тип / атрибуты / ID, 0 нет данных): ");
+            detail += std::to_wstring(review.scope.unknownDevice) + L"/" +
+                std::to_wstring(review.scope.attributeDevice) + L"/" + std::to_wstring(review.scope.identityDevice);
+        }
         if (review.scope.objectRecheckFailed)
             detail += text(L". Object recheck failed: ", L". Не подтверждено при повторной проверке объекта: ") +
                 std::to_wstring(review.scope.objectRecheckFailed);
