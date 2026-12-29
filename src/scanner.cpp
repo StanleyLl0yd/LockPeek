@@ -1635,6 +1635,16 @@ D3ReviewResult ObserveD3Holder(HANDLE process, HANDLE pinned, const D3Selection&
         }
         ++scope->objectRecheckFailed;
     }
+    // Disallow a malformed snapshot with repeated records for the selected slot.
+    if (matchedSlot && *matchedSlot) {
+        size_t records = 0;
+        for (size_t i = 0; i < snapshot.count; ++i) {
+            const auto& item = snapshot.handles[i];
+            if (item.pid == selection.process.pid && item.handle == *matchedSlot && ++records > 1)
+                return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+        }
+        if (records != 1) return {D3ReviewStatus::Unavailable, ERROR_INVALID_DATA};
+    }
     // Skipped/unknown candidates and changing handles forbid an absence claim.
     return {scope && scope->matches ? D3ReviewStatus::HolderObserved : D3ReviewStatus::HolderNotObserved,
             ERROR_SUCCESS};
@@ -1787,16 +1797,14 @@ bool ValidD4Review(const WireD4Review& w, const D4Selection& expected) noexcept 
             w.file == expected.file && w.pid == expected.process.pid &&
             w.creation == expected.process.creation &&
             (!expected.slot || w.slot == expected.slot) &&
-            ValidScopedHolderObservation(w.scope, true) && w.scope.matches == 1 &&
-            w.scope.sameObjectMatches == 1 && !w.scope.objectRecheckFailed &&
-            !w.scope.uncertain && !w.scope.limited();
+            D4ScopedSelectionReady(w.scope);
     if (!w.error || w.file != TargetIdentity{} || w.pid || w.creation || w.slot || w.observedAt) return false;
     if (w.scope != ScopedHolderObservation{}) {
         if (!ValidScopedHolderObservation(w.scope, true)) return false;
         if (status == D4ReviewStatus::AmbiguousHandles)
             return w.error == ERROR_MORE_DATA && w.scope.matches > 1;
         return status == D4ReviewStatus::Uncertain && w.error == ERROR_INVALID_DATA &&
-            w.scope.matches == 1 && (w.scope.uncertain || w.scope.limited() || w.scope.objectRecheckFailed);
+            w.scope.matches == 1 && !D4ScopedSelectionReady(w.scope);
     }
     return status == D4ReviewStatus::Unavailable || status == D4ReviewStatus::NoHandle ||
            status == D4ReviewStatus::AmbiguousHandles || status == D4ReviewStatus::Uncertain ||
@@ -1898,10 +1906,9 @@ WireD4Review ObserveD4Candidate(const std::wstring& filename, const D4Selection&
         return fail(D4ReviewStatus::NoHandle, ERROR_NOT_FOUND);
     if (scope.matches > 1)
         return D4Reply(D4ReviewStatus::AmbiguousHandles, ERROR_MORE_DATA, nullptr, 0, &scope);
-    if (scope.uncertain || scope.limited() || scope.objectRecheckFailed)
+    if (!D4ScopedSelectionReady(scope))
         return D4Reply(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA, nullptr, 0, &scope);
-    if (scope.matches != 1 || scope.sameObjectMatches != 1 || !slot)
-        return fail(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA);
+    if (!slot) return fail(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA);
     if (expectedObject && (slot != selection.slot || !expectedObjectObserved))
         return fail(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA);
     error = CheckProbePath(filename);
@@ -4002,7 +4009,10 @@ int PrivateIpcMutationTests() {
                 w.creation == expected.process.creation && w.scope == ScopedHolderObservation{};
         }, 0x464f5243u);
     const D4Selection selected{expected.process, expected.file, 1, 0};
-    auto denied = D4Reply(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA, nullptr, 0, &review.scope);
+    auto selectedUncertain = review.scope;
+    selectedUncertain.sameObjectMatches = 0;
+    selectedUncertain.objectRecheckFailed = 1;
+    auto denied = D4Reply(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA, nullptr, 0, &selectedUncertain);
     ok = ok && ValidD4Review(denied, selected);
     denied.scope.unknownDevice = FILE_DEVICE_DISK;
     ok = ok && !ValidD4Review(denied, selected);
@@ -4018,8 +4028,44 @@ int PrivateIpcMutationTests() {
     denied.slot = 0;
     ++denied.scope.uncertain;
     ok = ok && !ValidD4Review(denied, selected);
-    const auto inconsistent = D4Reply(D4ReviewStatus::Eligible, ERROR_SUCCESS, &selected, 4, &review.scope);
+    const auto eligible = D4Reply(D4ReviewStatus::Eligible, ERROR_SUCCESS, &selected, 4, &review.scope);
+    ok = ok && ValidD4Review(eligible, selected);
+    auto inconsistent = eligible;
+    inconsistent.scope = selectedUncertain;
     ok = ok && !ValidD4Review(inconsistent, selected);
+    inconsistent = eligible;
+    inconsistent.scope.flags = 3;
+    inconsistent.scope.candidates = kScopedReviewCandidateLimit;
+    ok = ok && !ValidD4Review(inconsistent, selected);
+    inconsistent = eligible;
+    ++inconsistent.scope.invalidRecords;
+    ++inconsistent.scope.uncertain;
+    ++inconsistent.scope.candidates;
+    ok = ok && !ValidD4Review(inconsistent, selected);
+    inconsistent = eligible;
+    ++inconsistent.scope.matches;
+    ++inconsistent.scope.sameObjectMatches;
+    ++inconsistent.scope.candidates;
+    ok = ok && !ValidD4Review(inconsistent, selected);
+    auto bound = selected;
+    bound.slot = 8;
+    ok = ok && !ValidD4Review(eligible, bound);
+    ScopedHolderObservation partial{};
+    partial.flags = 1;
+    partial.candidates = 59;
+    partial.matches = partial.sameObjectMatches = 1;
+    partial.unknownTypes = 4;
+    partial.unknownDevice = FILE_DEVICE_UNKNOWN;
+    partial.identityFailures = 2;
+    partial.firstIdentityError = ERROR_INVALID_PARAMETER;
+    partial.identityDevice = FILE_DEVICE_DISK;
+    partial.attributeDevice = FILE_DEVICE_DISK_FILE_SYSTEM;
+    partial.uncertain = 6;
+    RecordScopedAttributeFailure(partial, ERROR_ACCESS_DENIED, 0);
+    const auto partialReply = D4Reply(D4ReviewStatus::Eligible, ERROR_SUCCESS, &selected, 4, &partial);
+    ok = ok && ValidD4Review(partialReply, selected) && partialReply.scope.uncertain == 7;
+    const auto wrongScope = D4Reply(D4ReviewStatus::Uncertain, ERROR_INVALID_DATA, nullptr, 0, &partial);
+    ok = ok && !ValidD4Review(wrongScope, selected);
     qa::Random rng{0x4c504944u};
     const auto encoded = EncodeIdentity(expected.file);
     for (size_t i = 0; i < 2048; ++i) {
