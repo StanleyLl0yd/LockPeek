@@ -307,6 +307,11 @@ constexpr bool ValidScopedHolderObservation(const ScopedHolderObservation& s, bo
              (s.firstAttributeError != ERROR_ACCESS_DENIED || denied != 0)) :
              denied == (s.firstAttributeError == ERROR_ACCESS_DENIED ? s.attributeFailures : 0u));
 }
+// Other candidate gaps do not invalidate a verified single slot.
+constexpr bool D4ScopedSelectionReady(const ScopedHolderObservation& s) noexcept {
+    return ValidScopedHolderObservation(s, true) && !s.limited() && !s.invalidRecords &&
+        s.matches == 1 && s.sameObjectMatches == 1 && !s.objectRecheckFailed;
+}
 struct D3ReviewResult {
     D3ReviewStatus status = D3ReviewStatus::Unavailable;
     DWORD error = ERROR_GEN_FAILURE;

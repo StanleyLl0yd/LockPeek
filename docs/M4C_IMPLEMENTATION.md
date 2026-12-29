@@ -4,6 +4,8 @@ Historical baseline: 2026-12-07. The prototype-era records below remain historic
 
 ## Current scope clarification — 2026-12-16
 
+The [2026-12-29 owner decision](https://github.com/StanleyLl0yd/LockPeek/issues/32#issuecomment-8179723215) permits a positively verified single selected regular-file slot despite unresolved other candidates within that process. Their uncertainty is preserved and they are never action targets. The current UI still refuses multiple known matches. Selected-object, malformed, limited, freshness, rights, role and confirmation failures still refuse.
+
 Global scan incompleteness is not by itself a reason to deny fresh read-only review of an exact selected row. Positively established unrelated-process gaps are not an independent D4 action-review veto. The historical complete-report requirement below is superseded to that extent. Unattributed gaps remain uncertain; independent current selected-object identity, role, context, rights, confirmation and actual owned qualification remain mandatory. Do not infer an action permit from a selected row or synthetic review. D4 uses a fresh selected-process scope and preserves uncertainty; see TESTING.md for exact qualification results.
 
 ## Owner-ratified direction and independent review response

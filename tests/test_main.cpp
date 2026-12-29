@@ -160,7 +160,12 @@ int D4HoldWithDirectory(const wchar_t* ready, const wchar_t* stop) {
         FILE_ATTRIBUTE_TAG_INFO info{};
         if (folder.good() && GetFileInformationByHandleEx(folder.get(), FileAttributeTagInfo, &info, sizeof(info)) &&
             (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        {
             result = HoldFile(filename.c_str(), ready, stop, false);
+            FILE_ATTRIBUTE_TAG_INFO after{};
+            if (!GetFileInformationByHandleEx(folder.get(), FileAttributeTagInfo, &after, sizeof(after)) ||
+                !(after.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) result = 3;
+        }
     }
     return RemoveDirectoryW(path.c_str()) ? result : 3;
 }
@@ -2176,6 +2181,8 @@ void UnitTests() {
             sample.identityDevice = 7;
             sample.uncertain = 9;
             RecordScopedAttributeFailure(sample, ERROR_ACCESS_DENIED, 0);
+            sample.sameObjectMatches = 0;
+            sample.objectRecheckFailed = 1;
             const auto ru = D4ReviewDescription(refusal, false);
             const auto en = D4ReviewDescription(refusal, true);
             Check(ValidScopedHolderObservation(sample, true) && !D4ActionElevationOffer(refusal) &&
@@ -2188,6 +2195,17 @@ void UnitTests() {
                   ru.find(L"0/7/7") != std::wstring::npos &&
                   en.find(L"identity failures 2") != std::wstring::npos,
                   "D4 refusal explains scoped uncertainty without offering action or elevation");
+            auto eligible = refusal;
+            eligible.status = D4ReviewStatus::Eligible;
+            eligible.error = ERROR_SUCCESS;
+            eligible.slot = 0x1234;
+            eligible.scope.sameObjectMatches = 1;
+            eligible.scope.objectRecheckFailed = 0;
+            Check(D4ScopedSelectionReady(eligible.scope) &&
+                  D4ReviewDescription(eligible, false).find(L"неопределённых других кандидатов: 10") != std::wstring::npos &&
+                  D4ReviewDescription(eligible, true).find(L"uncertain other candidates: 10") != std::wstring::npos &&
+                  !D4ScopedSelectionReady(refusal.scope),
+                  "D4 admits verified single slot with reported other uncertainty, not selected-object uncertainty");
         }
         Check(D4ActionElevationOffer({D4ReviewStatus::ActionAccessDenied, ERROR_ACCESS_DENIED}) &&
               !D4ActionElevationOffer({D4ReviewStatus::AccessDenied, ERROR_ACCESS_DENIED}) &&

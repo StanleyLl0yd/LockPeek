@@ -1004,7 +1004,7 @@ class App {
     }
     bool D4PreflightAccepted(const D4ReviewResult& review, ULONGLONG now) const noexcept {
         return kD4HandleCloseUiAvailable && review.status == D4ReviewStatus::Eligible &&
-            !review.error && review.observedAt && review.slot && review.retained &&
+            !review.error && D4ScopedSelectionReady(review.scope) && review.observedAt && review.slot && review.retained &&
             review.retained->value && review.retained->value != INVALID_HANDLE_VALUE &&
             now >= review.observedAt && now - review.observedAt <= kD3PreflightFreshMs;
     }

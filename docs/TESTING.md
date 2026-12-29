@@ -440,3 +440,8 @@ Before integration, require exact-head Windows Native, Stable C++23, Analyze/ASa
 ## D4 candidate exclusions (0.6.2)
 
 The reported 0.6.1 D4.1 refusal had 59 candidates, one match and ten unresolved records (7 unknown types, 1 attribute denial, 2 identity failures). The localized regression uses synthetic first type and identity error codes. Test two distinct opens of one disposable NTFS file and a different concurrently open control. Neither a matching index nor unavailable metadata may exclude a candidate. Only the original full identity and object checks may select a handle. Keep the two-match refusal, owned UI close, process survival and rescan checks. This does not reproduce Office or establish client acceptance.
+
+
+## D4 selected-object scope (2026-12-29)
+
+[Owner decision](https://github.com/StanleyLl0yd/LockPeek/issues/32#issuecomment-8179723215): other unclassified handles in the same process no longer veto a verified single slot. The exact 59/1/7 report shape is a synthetic wire-validation regression, not a reproduced Excel run. Selected-object recheck failure, invalid/limited evidence, multiple known matches, stale slot and malformed replies still refuse. Existing native single-owned-file closure, child survival, independent directory-handle preservation, failure/slot-race and GUI consent/rescan fixtures qualify the unchanged executor. Report actual native uncertainty separately; real Excel client acceptance remains open.
