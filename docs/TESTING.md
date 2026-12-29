@@ -473,3 +473,9 @@ M5 code and security: PASS
 ```
 
 Include the underlying results in that comment; the example is not evidence. Dispatch the ordinary release workflow on main with the numeric ID of that exact acceptance comment. The push-triggered workflow will not publish 1.0.0. The dispatch checks the comment, exact native artifact, protected PR checks and successful sustained soak provenance before publication.
+
+### Owner-approved 1.0.0 coverage exception (2026-12-29)
+
+The [specific acceptance record](https://github.com/StanleyLl0yd/LockPeek/issues/2#issuecomment-8186206422) authorizes publication after the unchanged exact-binary hosted sustained resource gate succeeds. The working Windows 11 x64 client (26200.9711) passed the exact-final preflight and the owner reports manual success. Windows 10 is NOT TESTED; the clean VM / PowerShell 5.1 client protocol, Windows system UAC prompt/cancellation and full client stress matrix were not established. Do not relabel them PASS. The owner accepts these coverage limitations for 1.0.0 only.
+
+The release workflow now binds the exact approved comment, source commit and executable SHA-256. A single signed protected metadata-only child can publish the original qualified source and executable after verifying original exact PR/native/soak evidence and the metadata PR release-review check. The release tag and corresponding source archive refer to the actual compiled source, not the documentation child. All runtime code, technical exclusions, audits, required hosted resource screening and public byte checks remain unchanged. No broader waiver applies to future releases.

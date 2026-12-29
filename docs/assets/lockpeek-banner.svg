@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="330" viewBox="0 0 1280 330" role="img" aria-labelledby="title desc">
+  <title id="title">LockPeek</title><desc id="desc">A magnifying glass examining a locked file.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0b2447"/><stop offset="1" stop-color="#1f5f9b"/></linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#f1f7ff"/><stop offset="1" stop-color="#b8d9f3"/></linearGradient>
+    <pattern id="grid" width="44" height="44" patternUnits="userSpaceOnUse"><path d="M44 0H0V44" fill="none" stroke="#dcecff" stroke-opacity=".07"/></pattern>
+  </defs>
+  <rect width="1280" height="330" rx="27" fill="url(#bg)"/>
+  <rect width="1280" height="330" rx="27" fill="url(#grid)"/>
+  <circle cx="1045" cy="165" r="182" fill="#76b7ed" opacity=".06"/>
+  <circle cx="1045" cy="165" r="146" fill="none" stroke="#9fcef3" stroke-opacity=".25" stroke-dasharray="4 12" stroke-width="2"/>
+  <rect x="62" y="77" width="120" height="120" rx="27" fill="#1e5b96" stroke="#c5e1ff" stroke-opacity=".25"/>
+  <circle cx="114" cy="124" r="27" fill="none" stroke="white" stroke-width="10"/>
+  <path d="M135 145l24 27" stroke="white" stroke-width="10" stroke-linecap="round"/>
+  <text x="220" y="154" font-family="Segoe UI,Arial,sans-serif" font-size="91" font-weight="700" fill="#fff" letter-spacing="-2">LockPeek</text>
+  <text x="225" y="205" font-family="Segoe UI,Arial,sans-serif" font-size="25" font-weight="400" fill="#c6e6ff" letter-spacing="4">FIND · UNDERSTAND · UNLOCK</text>
+  <path d="M871 55h135l50 50v154H871Q854 259 854 242V72Q854 55 871 55z" fill="url(#paper)"/>
+  <path d="M1006 55v50h50" fill="#81b7e5"/>
+  <path d="M883 129h120M883 149h97M883 229h99" stroke="#528ab9" stroke-width="7" stroke-linecap="round"/>
+  <rect x="918" y="172" width="62" height="47" rx="8" fill="#1e5b96"/>
+  <path d="M931 172v-11a18 18 0 0136 0v11" fill="none" stroke="#1e5b96" stroke-width="8"/>
+  <circle cx="949" cy="191" r="5" fill="#fff"/><path d="M949 194v11" stroke="#fff" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="1040" cy="164" r="70" fill="#0b2447" fill-opacity=".34" stroke="#e5f5ff" stroke-width="15"/>
+  <path d="M1093 217l54 57" stroke="#e5f5ff" stroke-width="22" stroke-linecap="round"/>
+  <path d="M1013 117a54 54 0 0160 1" fill="none" stroke="#fff" stroke-opacity=".7" stroke-width="5" stroke-linecap="round"/>
+</svg>
