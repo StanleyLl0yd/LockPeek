@@ -131,6 +131,7 @@ class App {
     bool d3Confirming_ = false, d3ConfirmationChanged_ = false;
     // D4 opt-in is process-session only; restart always resets it to off.
     bool sessionHandleClose_ = false;
+    std::wstring d4Origin_;
     StatusKind d3PreviousStatus_ = StatusKind::Scan;
     volatile LONG stop_ = 0;
     bool busy_ = false;
@@ -599,6 +600,8 @@ class App {
         }
         if (result_.debugPrivilegeStatus == DebugPrivilegeStatus::Enabled) {
             details += L" SeDebugPrivilege: ON.";
+        } else if (result_.debugPrivilegeStatus == DebugPrivilegeStatus::DisabledForAction) {
+            details += Text(L" SeDebugPrivilege: OFF (Expert Mode).", L" SeDebugPrivilege: выключена (экспертный режим).");
         } else if (result_.debugPrivilegeStatus == DebugPrivilegeStatus::NotAssigned ||
                    result_.debugPrivilegeStatus == DebugPrivilegeStatus::Failed) {
             details += L" SeDebugPrivilege: unavailable.";
@@ -733,11 +736,11 @@ class App {
             ShowStatus(Text(L"Elevation failed: ", L"Не удалось повысить права: ") + std::to_wstring(statusError_));
             break;
         case StatusKind::ElevationDeclined:
-            ShowStatus(Text(L"Diagnostic elevation declined.", L"Повышение для диагностики отменено."),
+            ShowStatus(Text(L"Elevation declined.", L"Повышение отменено."),
                        Text(L"No handle was closed.", L"Дескрипторы не закрывались."));
             break;
         case StatusKind::ElevationRequested:
-            ShowStatus(Text(L"Administrator diagnostic requested.", L"Запрошена диагностика с повышением."),
+            ShowStatus(Text(L"New elevated instance requested.", L"Запрошен новый экземпляр с повышением."),
                        Text(L"Use the new instance for a fresh scan. No operation was replayed.",
                             L"В новом экземпляре выполните новую проверку. Операция не повторялась."));
             break;
@@ -860,9 +863,11 @@ class App {
                 try {
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
                     auto scan = regressionCheck_ && !regressionD3Owned_ && !regressionMappingOwned_ ?
-                        RegressionScan(path) : (extended ? RunExtendedDiagnosticScan(path, &stop_) : RunIsolatedScan(path, &stop_));
+                        RegressionScan(path) : (!d4Origin_.empty() ? RunIsolatedScan(path, &stop_, true) :
+                        (extended ? RunExtendedDiagnosticScan(path, &stop_) : RunIsolatedScan(path, &stop_)));
 #else
-                    auto scan = extended ? RunExtendedDiagnosticScan(path, &stop_) : RunIsolatedScan(path, &stop_);
+                    auto scan = !d4Origin_.empty() ? RunIsolatedScan(path, &stop_, true) :
+                        (extended ? RunExtendedDiagnosticScan(path, &stop_) : RunIsolatedScan(path, &stop_));
 #endif
                     std::lock_guard<std::mutex> lock(resultMutex_);
                     pendingResult_.Publish(currentGeneration, std::move(scan));
@@ -998,9 +1003,12 @@ class App {
         if (!current || !D3ConfirmationCurrent(selection, *current, started, GetTickCount64(), D3ForceRequested())) return;
         StartD3Review(selectedRow, D3ReviewPurpose::ConfirmedPreflight, started);
     }
+    bool D4CallerContext() const {
+        return d4Origin_.empty() ? Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS :
+            ValidateD4ElevationOrigin(d4Origin_);
+    }
     bool D4HandleActionRequested() const {
-        return kD4HandleCloseUiAvailable && Ordinary() && sessionHandleClose_ &&
-            RequireOrdinaryToken() == ERROR_SUCCESS;
+        return kD4HandleCloseUiAvailable && sessionHandleClose_ && D4CallerContext();
     }
     bool D4PreflightAccepted(const D4ReviewResult& review, ULONGLONG now) const noexcept {
         return kD4HandleCloseUiAvailable && review.status == D4ReviewStatus::Eligible &&
@@ -1012,7 +1020,7 @@ class App {
         const auto index = ProcessIndex(row);
         if (!index || !D4HandleActionRequested() || !observed.slot) return;
         const auto current = D4ActionSelectionFor(result_, *index, generation_, GetCurrentProcessId(),
-            Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS, D4HandleActionRequested());
+            D4CallerContext(), D4HandleActionRequested(), !d4Origin_.empty());
         if (!current || current->process != observed.process || current->file != observed.file ||
             current->generation != observed.generation) return;
         std::wstring warning = ProcessDetails(result_.hits[*index], english_, false);
@@ -1050,7 +1058,7 @@ class App {
         const auto currentIndex = ProcessIndex(selectedRow);
         if (!currentIndex) return;
         const auto updated = D4ActionSelectionFor(result_, *currentIndex, generation_, GetCurrentProcessId(),
-            Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS, D4HandleActionRequested());
+            D4CallerContext(), D4HandleActionRequested(), !d4Origin_.empty());
         if (!updated || !D4ConfirmationCurrent(observed, *updated, started, GetTickCount64(),
                 D4HandleActionRequested())) return;
         StartD4Close(selectedRow, observed, review.retained, started);
@@ -1101,8 +1109,7 @@ class App {
                     if (row < 0 || !ListView_GetItem(list_, &item) || item.lParam < 0 ||
                         static_cast<size_t>(item.lParam) >= result_.hits.size()) return false;
                     const auto current = D4ActionSelectionFor(result_, static_cast<size_t>(item.lParam),
-                        generation_, GetCurrentProcessId(), Ordinary() &&
-                        RequireOrdinaryToken() == ERROR_SUCCESS, D4HandleActionRequested());
+                        generation_, GetCurrentProcessId(), D4CallerContext(), D4HandleActionRequested(), !d4Origin_.empty());
                     // The offer starts a fresh scan and transfers no slot, so the
                     // confirmed selection's slot must not gate the fresh offer.
                     return current && current->process == review.d4Selection.process &&
@@ -1113,13 +1120,13 @@ class App {
                 if (stillSelected()) {
                     settingsOpen_ = true;
                     const int choice = MessageBoxW(window_,
-                        Text(L"The confirmed handle action was blocked by access denial before any source-close call. No handle was closed and the action will not be retried. Open a separate elevated diagnostic instance for a fresh scan? No file, process, slot or consent will be transferred.",
-                             L"Подтверждённое действие заблокировано отказом в доступе до вызова закрытия источника. Ни один дескриптор не закрыт, повтор действия не выполняется. Открыть отдельный диагностический экземпляр с повышением для новой проверки? Файл, процесс, слот и согласие не передаются."),
-                        Text(L"LockPeek - Fresh diagnostic only", L"LockPeek - Только новая диагностика"),
+                        Text(L"The confirmed handle action was blocked by access denial before any source-close call. No handle was closed and the action will not be retried. Open a separate elevated Expert Mode instance for a fresh scan and confirmation? No file, process, slot or consent will be transferred.",
+                             L"Подтверждённое действие заблокировано отказом в доступе до вызова закрытия источника. Ни один дескриптор не закрыт, повтор действия не выполняется. Открыть отдельный экземпляр экспертного режима с повышением для новой проверки и подтверждения? Файл, процесс, слот и согласие не передаются."),
+                        Text(L"LockPeek - Fresh Expert Mode", L"LockPeek - Новый экспертный режим"),
                         MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
                     settingsOpen_ = false;
                     if (choice == IDYES && selected_ == path && stillSelected())
-                        Elevate(true, true);
+                        Elevate(true, true, true);
                 }
             }
             d4PostActionPath_ = selected_;
@@ -1133,7 +1140,7 @@ class App {
             if (!index || !IsWindowVisible(window_) || !IsWindowEnabled(window_) ||
                 InterlockedCompareExchange(&stop_, 0, 0)) return;
             const auto current = D4ActionSelectionFor(result_, *index, generation_, GetCurrentProcessId(),
-                Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS, D4HandleActionRequested());
+                D4CallerContext(), D4HandleActionRequested(), !d4Origin_.empty());
             if (!current || current->process != review.d4Selection.process ||
                 current->file != review.d4Selection.file ||
                 current->generation != review.d4Selection.generation) return;
@@ -1156,18 +1163,18 @@ class App {
                 !IsWindowVisible(window_) || !IsWindowEnabled(window_) ||
                 !D4ActionElevationCurrent(review.d4Selection,
                     D4ActionSelectionFor(result_, *currentIndex, generation_, GetCurrentProcessId(),
-                        Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS,
-                        D4HandleActionRequested()))) return;
+                        D4CallerContext(),
+                        D4HandleActionRequested(), !d4Origin_.empty()))) return;
             const auto path = selected_;
             settingsOpen_ = true;
             const int choice = MessageBoxW(window_,
-                Text(L"Access was denied during the handle closure review. Open a new administrator diagnostic instance? "
+                Text(L"Access was denied during the handle closure review. Open a separate administrator Expert Mode instance? "
                      L"No handle will be closed, no confirmation or slot is transferred, and the new instance starts a fresh scan with fresh selection. "
-                     L"Elevated handle closure is not available in this build.",
-                     L"При проверке закрытия дескриптора получен отказ в доступе. Открыть новый экземпляр диагностики с правами администратора? "
+                     L"The same split-token user and logon are required. No debug privilege is used for the action.",
+                     L"При проверке закрытия дескриптора получен отказ в доступе. Открыть отдельный экземпляр экспертного режима с правами администратора? "
                      L"Дескрипторы не будут закрыты, подтверждение и слот не передаются, а новый экземпляр начнёт новую проверку с новым выбором. "
-                     L"Закрытие дескрипторов с повышением в этой сборке недоступно."),
-                Text(L"LockPeek - Request diagnostic elevation", L"LockPeek - Запрос повышения для диагностики"),
+                     L"Требуется тот же пользователь и связанный сеанс входа. Привилегия отладки для действия не используется."),
+                Text(L"LockPeek - Request Expert Mode elevation", L"LockPeek - Запрос повышения для экспертного режима"),
                 MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
             settingsOpen_ = false;
             const auto finalIndex = ProcessIndex(ListView_GetNextItem(list_, -1, LVNI_SELECTED));
@@ -1175,9 +1182,9 @@ class App {
                 !IsWindowEnabled(window_) || InterlockedCompareExchange(&stop_, 0, 0) ||
                 !D4ActionElevationCurrent(review.d4Selection,
                     D4ActionSelectionFor(result_, *finalIndex, generation_, GetCurrentProcessId(),
-                        Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS,
-                        D4HandleActionRequested()))) return;
-            if (choice == IDYES) Elevate(true, true);
+                        D4CallerContext(),
+                        D4HandleActionRequested(), !d4Origin_.empty()))) return;
+            if (choice == IDYES) Elevate(true, true, true);
             else if (choice == IDNO) {
                 statusKind_ = StatusKind::ElevationDeclined;
                 RenderStatus();
@@ -1232,11 +1239,11 @@ class App {
         const auto path = selected_;
         settingsOpen_ = true;
         const int choice = MessageBoxW(window_,
-            Text(L"Access was denied during the read-only review. Open a new administrator diagnostic instance? "
-                 L"No handle will be closed and no operation will be replayed. Elevated handle closure is not available in this build.",
-                 L"При проверке получен отказ в доступе. Открыть новый экземпляр диагностики с правами администратора? "
-                 L"Дескрипторы не будут закрыты, операция не будет повторена. Закрытие дескрипторов с повышением в этой сборке недоступно."),
-            Text(L"LockPeek - Request diagnostic elevation", L"LockPeek - Запрос повышения для диагностики"),
+            Text(L"Access was denied during the read-only review. Open a separate administrator Expert Mode instance? "
+                 L"No handle will be closed and no operation will be replayed. The same split-token user and logon are required. No debug privilege is used for the action.",
+                 L"При проверке получен отказ в доступе. Открыть отдельный экземпляр экспертного режима с правами администратора? "
+                 L"Дескрипторы не будут закрыты, операция не будет повторена. Требуется тот же пользователь и связанный сеанс входа. Привилегия отладки для действия не используется."),
+            Text(L"LockPeek - Request Expert Mode elevation", L"LockPeek - Запрос повышения для экспертного режима"),
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
         settingsOpen_ = false;
         const auto finalIndex = ProcessIndex(ListView_GetNextItem(list_, -1, LVNI_SELECTED));
@@ -1304,11 +1311,11 @@ class App {
         }
     }
     void StartD4Preflight(int row) {
-        if (!D4HandleActionRequested() || !Ordinary() || !RevealPathEligible(selected_)) return;
+        if (!D4HandleActionRequested() || !RevealPathEligible(selected_)) return;
         const auto index = ProcessIndex(row);
         if (!index) return;
         const auto captured = D4ActionSelectionFor(result_, *index, generation_, GetCurrentProcessId(),
-            Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS, D4HandleActionRequested());
+            D4CallerContext(), D4HandleActionRequested(), !d4Origin_.empty());
         if (!captured || generation_ == UINT64_MAX) return;
         if (thread_.joinable()) thread_.join();
         InterlockedExchange(&stop_, 0);
@@ -1336,7 +1343,7 @@ class App {
                                    selection]() {
                 D4ReviewResult review{};
                 try {
-                    review = RunIsolatedD4Preflight(path, selection, image, &stop_);
+                    review = RunIsolatedD4Preflight(path, selection, image, &stop_, d4Origin_);
                 }
                 catch (const std::bad_alloc&) { review = {D4ReviewStatus::Unavailable, ERROR_NOT_ENOUGH_MEMORY}; }
                 catch (...) {}
@@ -1360,12 +1367,12 @@ class App {
     }
     void StartD4Close(int row, const D4Selection& observed,
                       std::shared_ptr<D4RetainedObject> confirmedObject, ULONGLONG started) {
-        if (!D4HandleActionRequested() || !Ordinary() || !RevealPathEligible(selected_)) return;
+        if (!D4HandleActionRequested() || !RevealPathEligible(selected_)) return;
         const auto index = ProcessIndex(row);
         if (!index || !observed.slot || !confirmedObject || !confirmedObject->value ||
             confirmedObject->value == INVALID_HANDLE_VALUE || generation_ == UINT64_MAX) return;
         const auto current = D4ActionSelectionFor(result_, *index, generation_, GetCurrentProcessId(),
-            Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS, D4HandleActionRequested());
+            D4CallerContext(), D4HandleActionRequested(), !d4Origin_.empty());
         if (!current || current->process != observed.process || current->file != observed.file ||
             current->generation != observed.generation) return;
         if (thread_.joinable()) thread_.join();
@@ -1395,7 +1402,7 @@ class App {
                 D4CloseResult outcome{};
                 try {
                     outcome = RunConfirmedD4Close(path, selection, image, confirmedObject,
-                                                  sessionOptIn, started, &stop_);
+                                                  sessionOptIn, started, &stop_, d4Origin_);
                 }
                 catch (const std::bad_alloc&) { outcome = {D4CloseStatus::Refused, ERROR_NOT_ENOUGH_MEMORY, 0}; }
                 catch (...) {}
@@ -1674,6 +1681,7 @@ class App {
                   std::to_wstring(result_.workersUsed) + L"\r\n";
         const wchar_t* debugState = Text(L"not elevated", L"обычный режим");
         switch (result_.debugPrivilegeStatus) {
+        case DebugPrivilegeStatus::DisabledForAction: debugState = Text(L"disabled for Expert Mode", L"выключена для экспертного режима"); break;
         case DebugPrivilegeStatus::Enabled: debugState = Text(L"enabled and verified", L"включена и проверена"); break;
         case DebugPrivilegeStatus::NotAssigned: debugState = Text(L"not assigned to token", L"не назначена токену"); break;
         case DebugPrivilegeStatus::Failed: debugState = Text(L"verification/activation failed", L"ошибка включения или проверки"); break;
@@ -1857,7 +1865,7 @@ class App {
             kD4Review, Text(L"Review file handles (read-only)…", L"Проверить дескрипторы файла…"));
         AppendMenuW(menu, MF_STRING | (RevealPathEligible(selected_) && D4HandleActionRequested() &&
             D4ActionSelectionFor(result_, *index, generation_, GetCurrentProcessId(),
-                Ordinary() && RequireOrdinaryToken() == ERROR_SUCCESS, D4HandleActionRequested()) ? MF_ENABLED : MF_GRAYED),
+                D4CallerContext(), D4HandleActionRequested(), !d4Origin_.empty()) ? MF_ENABLED : MF_GRAYED),
             kD4Close, Text(L"Close selected file handle… (expert)", L"Закрыть выбранный дескриптор файла… (эксперт)"));
         SetMenuDefaultItem(menu, kProcessDetails, FALSE);
         settingsOpen_ = true;
@@ -1874,7 +1882,7 @@ class App {
         else if (action == kD4Review) StartD3Review(row, D3ReviewPurpose::HandleDiagnostic);
         else if (action == kD4Close) StartD4Preflight(row);
     }
-    void Elevate(bool diagnosticReview = false, bool freshSelection = false) {
+    void Elevate(bool diagnosticReview = false, bool freshSelection = false, bool d4Action = false) {
         if (busy_ || settingsOpen_ || (diagnosticReview && waiting_) ||
             !Ordinary() || RequireOrdinaryToken() != ERROR_SUCCESS) return;
         std::wstring exe(32768, L'\0');
@@ -1889,8 +1897,18 @@ class App {
             return;
         }
         exe.resize(n);
-        const auto quoted = (selected_.empty() || freshSelection) ? std::wstring(L"--show") :
+        auto quoted = (selected_.empty() || freshSelection) ? std::wstring(L"--show") :
             L"--file " + QuoteArgument(selected_);
+        if (d4Action) {
+            const auto origin = D4ElevationOrigin();
+            if (origin.empty()) {
+                statusKind_ = StatusKind::ElevationFailed;
+                statusError_ = ERROR_INVALID_DATA;
+                RenderStatus();
+                return;
+            }
+            quoted = L"--d4-elevated " + origin;
+        }
         SHELLEXECUTEINFOW info{};
         info.cbSize = sizeof(info);
         info.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -2857,7 +2875,17 @@ public:
         if (rowHeightImages_) ImageList_Destroy(rowHeightImages_);
         if (trayMutex_) CloseHandle(trayMutex_);
     }
-    int Run(const std::wstring& initialFile, int show, bool resident) {
+    int Run(const std::wstring& initialFile, int show, bool resident, const std::wstring& d4Origin = {}) {
+        if (!d4Origin.empty()) {
+            if (!kD4HandleCloseUiAvailable || !ValidateD4ElevationOrigin(d4Origin)) {
+                MessageBoxW(nullptr,
+                    Text(L"Expert Mode elevation refused: the original ordinary session and linked administrator token could not be verified.",
+                         L"Повышение экспертного режима отклонено: не удалось подтвердить исходный обычный сеанс и связанный токен администратора."),
+                    L"LockPeek", MB_OK | MB_ICONWARNING);
+                return ERROR_ACCESS_DENIED;
+            }
+            d4Origin_ = d4Origin;
+        }
         // Explorer's medium-integrity notification callbacks are not an
         // activation channel for elevated windows. Never hide an elevated
         // instance behind an icon that would require relaxing UIPI.
@@ -2920,7 +2948,17 @@ public:
             UpdateWindow(window_);
             SetFocus(choose_);
         }
-        if (!initialFile.empty()) Select(initialFile);
+        if (!d4Origin_.empty()) {
+            SetWindowTextW(window_, Text(L"LockPeek - Elevated Expert Mode", L"LockPeek - Экспертный режим с повышением"));
+            sessionHandleClose_ = MessageBoxW(window_,
+                Text(L"Enable Expert Mode for this elevated instance only? Choose the file again, perform a fresh scan, and separately confirm any handle closure. Keep the original LockPeek instance open. Closing foreign handles can corrupt application state or lose data; use normal application closure first.",
+                     L"Включить экспертный режим только для этого экземпляра с повышением? Снова выберите файл, выполните новую проверку и отдельно подтвердите закрытие дескриптора. Оставьте исходный экземпляр LockPeek открытым. Закрытие чужих дескрипторов может повредить состояние приложения или привести к потере данных; сначала попробуйте обычное закрытие приложения."),
+                L"LockPeek", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
+            if (!sessionHandleClose_) { DestroyWindow(window_); return 0; }
+            preferences_.handleClose = sessionHandleClose_;
+            UpdateButtons();
+        }
+        if (!initialFile.empty() && d4Origin_.empty()) Select(initialFile);
         MSG msg{};
         BOOL received = 0;
         while ((received = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
@@ -3474,9 +3512,9 @@ private:
 };
 } // namespace
 
-int RunApplication(HINSTANCE instance, const std::wstring& initialFile, int show, bool resident) {
+int RunApplication(HINSTANCE instance, const std::wstring& initialFile, int show, bool resident, const std::wstring& d4Origin) {
     App app(instance);
-    return app.Run(initialFile, show, resident);
+    return app.Run(initialFile, show, resident, d4Origin);
 }
 #ifdef LOCKPEEK_UI_REGRESSION_TESTS
 namespace {

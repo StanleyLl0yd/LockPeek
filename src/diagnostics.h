@@ -270,10 +270,10 @@ inline bool D4DiagnosticElevationCurrent(const D3Selection& reviewed,
 // selected-process preflight. Failed, interrupted, truncated, provisional or
 // ambiguous selection evidence refuses. Availability is not authority.
 inline std::optional<D4Selection> D4ActionSelectionFor(const ScanResult& result, size_t index,
-        uint64_t generation, DWORD self, bool ordinaryContext, bool optedIn) noexcept {
-    if (!optedIn || !ordinaryContext || result.truncated || result.timeout ||
+        uint64_t generation, DWORD self, bool verifiedContext, bool optedIn, bool elevated = false) noexcept {
+    if (!optedIn || !verifiedContext || result.truncated || result.timeout ||
         result.canceled || result.win32Error || result.ntstatus || !result.provisional.empty() ||
-        result.debugPrivilegeStatus != DebugPrivilegeStatus::NotElevated || result.debugPrivilegeError)
+        result.debugPrivilegeStatus != (elevated ? DebugPrivilegeStatus::DisabledForAction : DebugPrivilegeStatus::NotElevated) || result.debugPrivilegeError)
         return {};
     const auto selected = D3SelectionFor(result, index, generation, self);
     if (!selected) return {};
@@ -496,8 +496,8 @@ inline std::wstring D4ReviewDescription(const D4ReviewResult& review, bool engli
         detail = text(L"Access was denied before required process role and selected-handle checks were complete. No handle was closed.",
                       L"При проверке выбранного дескриптора отказано в доступе. Ни один дескриптор не закрыт."); break;
     case D4ReviewStatus::ActionAccessDenied:
-        detail = text(L"The selected ordinary-process role and handle review passed, but access needed for the read-only local reference was denied. No handle was closed; only a fresh elevated diagnostic may be offered.",
-                      L"Роль выбранного обычного процесса и проверка дескриптора пройдены, но отказано в доступе для чтения локальной ссылки. Дескриптор не закрыт; может быть предложена только новая диагностика с повышением."); break;
+        detail = text(L"The selected ordinary-process role and handle review passed, but access needed for the read-only local reference was denied. No handle was closed; a fresh elevated Expert Mode review may be offered.",
+                      L"Роль выбранного обычного процесса и проверка дескриптора пройдены, но отказано в доступе для чтения локальной ссылки. Дескриптор не закрыт; может быть предложена новая проверка экспертного режима с повышением."); break;
     case D4ReviewStatus::Canceled:
         detail = text(L"Review canceled.", L"Проверка отменена."); break;
     case D4ReviewStatus::TimedOut:
