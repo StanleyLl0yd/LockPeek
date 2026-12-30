@@ -17,7 +17,6 @@
 
 namespace lockpeek {
 namespace {
-constexpr wchar_t kSettings[] = L"Software\\StanleyLl0yd\\LockPeek";
 constexpr wchar_t kPreferences[] = L"UiPreferencesV3";
 constexpr wchar_t kPreviousPreferences[] = L"UiPreferencesV2";
 constexpr wchar_t kOriginalPreferences[] = L"UiPreferencesV1";
@@ -32,20 +31,9 @@ constexpr int kDialog = 301, kLanguageLabel = 310, kLanguage = 311,
 constexpr int kAboutDialog = 302, kAboutText = 324, kBatchText = 326,
               kBatchFile = 327, kBatchInspect = 328, kBatchCopy = 329, kBatchFileLabel = 330;
 
-class Key {
-public:
-    HKEY value = nullptr;
-    ~Key() { if (value) RegCloseKey(value); }
-    Key() = default;
-    Key(const Key&) = delete;
-    Key& operator=(const Key&) = delete;
-};
-
 DWORD StartupCommand(std::wstring& command) {
-    std::wstring path(32768, L'\0');
-    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (!length || length >= path.size()) return ERROR_BAD_PATHNAME;
-    path.resize(length);
+    const auto path = ModuleName();
+    if (path.empty()) return ERROR_BAD_PATHNAME;
     // Run commands have a documented 260-character limit. Use a quoted
     // absolute executable path, never a shell or a search-path command.
     command = QuoteArgument(path) + L" --startup";
@@ -457,7 +445,7 @@ DWORD SavePreferences(Preferences preferences) {
     stored.handleClose = false;
     const DWORD value = EncodePreferences(stored);
     if (DecodePreferences(value) != stored) return ERROR_INVALID_DATA;
-    Key settings;
+    RegistryKey settings;
     const LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, kSettings, 0, nullptr, 0,
         KEY_SET_VALUE, nullptr, &settings.value, nullptr);
     if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
@@ -474,7 +462,7 @@ DWORD QueryAutostart(bool& enabled) {
     std::wstring command;
     const DWORD error = StartupCommand(command);
     if (error) return error;
-    Key key;
+    RegistryKey key;
     const LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &key.value);
     if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
     if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
@@ -489,7 +477,7 @@ DWORD SetAutostart(bool enabled) {
     std::wstring command;
     const DWORD error = StartupCommand(command);
     if (error) return error;
-    Key key;
+    RegistryKey key;
     const LSTATUS status = enabled ?
         RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE,
             nullptr, &key.value, nullptr) :
@@ -715,22 +703,6 @@ struct BatchState {
         }
     }
 };
-bool LaunchFreshFileScan(const std::wstring& path) {
-    if (!RevealPathEligible(path) || RequireOrdinaryToken() != ERROR_SUCCESS) return false;
-    std::wstring exe(32768, L'\0');
-    const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-    if (!length || length >= exe.size()) return false;
-    exe.resize(length);
-    std::wstring command = QuoteArgument(exe) + L" --file " + QuoteArgument(path);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
-                        nullptr, nullptr, &si, &pi)) return false;
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
-}
 void EnableBatchInspection(HWND dialog, BatchState& state) {
     const auto selected = SendDlgItemMessageW(dialog, kBatchFile, CB_GETCURSEL, 0, 0);
     bool allowed = false;
@@ -796,7 +768,8 @@ INT_PTR CALLBACK BatchDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) 
                             static_cast<size_t>(selected) >= state->inspectionPaths.size()) return TRUE;
                         path = state->inspectionPaths[static_cast<size_t>(selected)];
                     }
-                    launched = LaunchFreshFileScan(path);
+                    launched = RevealPathEligible(path) &&
+                        LaunchDiagnosticProcess(L" --file " + QuoteArgument(path));
                 } catch (...) {}
                 if (!launched) MessageBoxW(dialog,
                     state->Text(L"Could not open a new file scan.", L"Не удалось открыть новую проверку файла."),
@@ -893,9 +866,7 @@ INT_PTR CALLBACK BatchDialogProc(HWND dialog, UINT message, WPARAM w, LPARAM l) 
     if (message == WM_DESTROY) InterlockedExchange(&state->cancel, 1);
     return FALSE;
 }
-} // namespace
 
-namespace {
 int RunDiagnosticDialog(std::span<const std::wstring> paths, const std::wstring& folder) {
     if (folder.empty() ? (paths.size() < 2 || !ValidDiagnosticPaths(paths)) :
         (!paths.empty() || !RevealPathEligible(folder))) return 2;
@@ -910,6 +881,21 @@ int RunDiagnosticDialog(std::span<const std::wstring> paths, const std::wstring&
     } catch (...) { return 5; }
 }
 } // namespace
+
+bool LaunchDiagnosticProcess(const std::wstring& arguments) {
+    if (RequireOrdinaryToken() != ERROR_SUCCESS) return false;
+    const auto exe = ModuleName();
+    if (exe.empty()) return false;
+    std::wstring command = QuoteArgument(exe) + arguments;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+                        nullptr, nullptr, &si, &pi)) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
 
 int RunBatchDialog(std::span<const std::wstring> paths) {
     return RunDiagnosticDialog(paths, {});

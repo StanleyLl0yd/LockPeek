@@ -176,6 +176,7 @@ size_t ScanShardForObject(uintptr_t object, size_t position, size_t workers) noe
 std::vector<size_t> FairHandleOrder(const std::vector<uint32_t>& pids);
 bool ValidateExtendedHandleBuffer(const void* data, size_t capacity, size_t bytes, size_t& count) noexcept;
 std::wstring NormalizePath(const std::wstring& path);
+std::wstring ModuleName();
 std::wstring QuoteArgument(const std::wstring& s);
 ScanResult ScanHandles(const std::wstring& filename, HANDLE progressPipe = nullptr); // INTERNAL SUBPROCESS ONLY
 int RunScanWorker(const std::wstring& filename, bool noDebug = false);

@@ -16,19 +16,9 @@ namespace lockpeek {
 namespace {
 constexpr wchar_t kFileVerb[] = L"Software\\Classes\\*\\shell\\StanleyLl0yd.LockPeek.CheckFile";
 constexpr wchar_t kFolderVerb[] = L"Software\\Classes\\Directory\\shell\\StanleyLl0yd.LockPeek.CheckFolder";
-constexpr wchar_t kSettings[] = L"Software\\StanleyLl0yd\\LockPeek";
 constexpr wchar_t kDisabled[] = L"ExplorerMenuDisabled";
 constexpr wchar_t kOwnerName[] = L"LockPeekOwner";
 constexpr wchar_t kOwner[] = L"StanleyLl0yd/LockPeek";
-
-class Key {
-public:
-    HKEY value = nullptr;
-    ~Key() { if (value) RegCloseKey(value); }
-    Key() = default;
-    Key(const Key&) = delete;
-    Key& operator=(const Key&) = delete;
-};
 
 DWORD WriteString(HKEY key, const wchar_t* name, const std::wstring& value) {
     return static_cast<DWORD>(RegSetValueExW(key, name, 0, REG_SZ,
@@ -47,7 +37,7 @@ DWORD VerifyOwner(HKEY key) {
 }
 
 DWORD RememberDisabled(bool disabled) {
-    Key settings;
+    RegistryKey settings;
     const LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, kSettings, 0, nullptr, 0,
                                          KEY_SET_VALUE, nullptr, &settings.value, nullptr);
     if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
@@ -59,7 +49,7 @@ DWORD RememberDisabled(bool disabled) {
 DWORD QueryVerb(const wchar_t* path, bool& owned, bool* ready = nullptr) {
     owned = false;
     if (ready) *ready = false;
-    Key verb;
+    RegistryKey verb;
     const LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_QUERY_VALUE, &verb.value);
     if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
     if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
@@ -75,7 +65,7 @@ DWORD QueryVerb(const wchar_t* path, bool& owned, bool* ready = nullptr) {
                     nullptr, model, &bytes) != ERROR_SUCCESS ||
         bytes != sizeof(L"Single") || std::wcscmp(model, L"Single") != 0)
         return ERROR_SUCCESS;
-    Key commandKey;
+    RegistryKey commandKey;
     if (RegOpenKeyExW(verb.value, L"command", 0, KEY_QUERY_VALUE, &commandKey.value) != ERROR_SUCCESS)
         return ERROR_SUCCESS;
     DWORD commandBytes = 0, type = 0;
@@ -102,13 +92,11 @@ DWORD QueryVerb(const wchar_t* path, bool& owned, bool* ready = nullptr) {
 }
 
 DWORD InstallVerb(const wchar_t* path, bool folder) {
-    std::wstring exe(32768, L'\0');
-    const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-    if (!length || length >= exe.size()) return ERROR_BAD_PATHNAME;
-    exe.resize(length);
+    const auto exe = ModuleName();
+    if (exe.empty()) return ERROR_BAD_PATHNAME;
     // Percent placeholders belong to the shell verb template, not the EXE path.
     if (exe.find(L'%') != std::wstring::npos) return ERROR_INVALID_NAME;
-    Key verb;
+    RegistryKey verb;
     DWORD disposition = 0;
     LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, nullptr, 0,
         KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_CREATE_SUB_KEY, nullptr, &verb.value, &disposition);
@@ -122,7 +110,7 @@ DWORD InstallVerb(const wchar_t* path, bool folder) {
     if (!error) error = WriteString(verb.value, L"Icon", QuoteArgument(exe) + L",0");
     if (!error) error = WriteString(verb.value, L"MultiSelectModel", L"Single");
     if (!error) {
-        Key command;
+        RegistryKey command;
         status = RegCreateKeyExW(verb.value, L"command", 0, nullptr, 0, KEY_SET_VALUE,
                                  nullptr, &command.value, nullptr);
         error = static_cast<DWORD>(status);
@@ -136,7 +124,7 @@ DWORD InstallVerb(const wchar_t* path, bool folder) {
 }
 
 DWORD RemoveVerb(const wchar_t* path) {
-    Key verb;
+    RegistryKey verb;
     const LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_QUERY_VALUE, &verb.value);
     if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
     if (status != ERROR_SUCCESS) return static_cast<DWORD>(status);
