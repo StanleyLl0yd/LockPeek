@@ -28,6 +28,7 @@ inline std::vector<std::wstring> DecodeFileSelection(std::span<const wchar_t> bu
     if (pos == buffer.size() || paths.size() < 2 || !ValidDiagnosticPaths(paths)) return {};
     return paths;
 }
+bool LaunchDiagnosticProcess(const std::wstring& arguments);
 int RunBatchDialog(std::span<const std::wstring> paths);
 int RunFolderDialog(const std::wstring& folder);
 }

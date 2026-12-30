@@ -8,6 +8,7 @@
 #include "shell_integration.h"
 #include <shellapi.h>
 #include <string>
+#include <string_view>
 #pragma comment(lib, "shell32.lib")
 
 int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ int show) {
@@ -20,67 +21,43 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 2;
-    if (argc >= 2 && std::wstring_view(argv[1]) == L"--group-worker") {
-        if (argc < 4 || argc > static_cast<int>(lockpeek::kScanGroupSize) + 2) {
-            LocalFree(argv); return 2;
+    const std::wstring_view arg = argc >= 2 ? argv[1] : L"";
+    const bool group = arg == L"--group-worker";
+    const bool batch = arg == L"--files";
+    if (group || batch || arg == L"--diagnose" || arg == L"--wait-file") {
+        DWORD waitMs = 0;
+        int first = 2;
+        if (arg == L"--wait-file") {
+            waitMs = argc == 4 ? lockpeek::ParseDiagnosticWaitMs(argv[2]) : 0;
+            if (!waitMs || !argv[3][0]) {
+                LocalFree(argv); return 2;
+            }
+            first = 3;
+        } else {
+            const int limit = static_cast<int>(group ? lockpeek::kScanGroupSize : lockpeek::kDiagnosticMaxFiles);
+            if (argc - 2 < (group || batch ? 2 : 1) || argc - 2 > limit) {
+                LocalFree(argv); return 2;
+            }
         }
         std::vector<std::wstring> paths;
-        try { paths.assign(argv + 2, argv + argc); }
+        try { paths.assign(argv + first, argv + argc); }
         catch (...) { LocalFree(argv); return 5; }
         LocalFree(argv);
-        return lockpeek::RunDiagnosticGroupWorker(paths);
-    }
-    if (argc >= 2 && std::wstring_view(argv[1]) == L"--wait-file") {
-        const DWORD waitMs = argc == 4 ? lockpeek::ParseDiagnosticWaitMs(argv[2]) : 0;
-        if (!waitMs || !argv[3][0]) { LocalFree(argv); return 2; }
-        std::vector<std::wstring> paths;
-        try { paths.emplace_back(argv[3]); }
-        catch (...) { LocalFree(argv); return 5; }
-        LocalFree(argv);
+        if (group) return lockpeek::RunDiagnosticGroupWorker(paths);
+        if (batch) return lockpeek::RunBatchDialog(paths);
         return lockpeek::RunDiagnosticCli(paths, {}, waitMs);
     }
-    if (argc >= 2 && std::wstring_view(argv[1]) == L"--diagnose-folder") {
-        if (argc != 3 || !argv[2][0]) { LocalFree(argv); return 2; }
+    const bool folderWorker = arg == L"--folder-worker";
+    const bool folderDialog = arg == L"--folder";
+    if (folderWorker || folderDialog || arg == L"--diagnose-folder") {
+        if (argc != 3 || (!folderWorker && !argv[2][0])) { LocalFree(argv); return 2; }
         std::wstring folder;
         try { folder = argv[2]; }
         catch (...) { LocalFree(argv); return 5; }
         LocalFree(argv);
+        if (folderWorker) return lockpeek::RunFolderWorker(folder);
+        if (folderDialog) return lockpeek::RunFolderDialog(folder);
         return lockpeek::RunDiagnosticCli({}, folder);
-    }
-    if (argc == 3 && std::wstring_view(argv[1]) == L"--folder-worker") {
-        std::wstring folder;
-        try { folder = argv[2]; }
-        catch (...) { LocalFree(argv); return 5; }
-        LocalFree(argv);
-        return lockpeek::RunFolderWorker(folder);
-    }
-    if (argc >= 2 && std::wstring_view(argv[1]) == L"--folder") {
-        if (argc != 3 || !argv[2][0]) { LocalFree(argv); return 2; }
-        std::wstring folder;
-        try { folder = argv[2]; }
-        catch (...) { LocalFree(argv); return 5; }
-        LocalFree(argv);
-        return lockpeek::RunFolderDialog(folder);
-    }
-    if (argc >= 2 && std::wstring_view(argv[1]) == L"--files") {
-        if (argc < 4 || argc > static_cast<int>(lockpeek::kDiagnosticMaxFiles) + 2) {
-            LocalFree(argv); return 2;
-        }
-        std::vector<std::wstring> paths;
-        try { paths.assign(argv + 2, argv + argc); }
-        catch (...) { LocalFree(argv); return 5; }
-        LocalFree(argv);
-        return lockpeek::RunBatchDialog(paths);
-    }
-    if (argc >= 2 && std::wstring_view(argv[1]) == L"--diagnose") {
-        if (argc < 3 || argc > static_cast<int>(lockpeek::kDiagnosticMaxFiles) + 2) {
-            LocalFree(argv); return 2;
-        }
-        std::vector<std::wstring> paths;
-        try { paths.assign(argv + 2, argv + argc); }
-        catch (...) { LocalFree(argv); return 5; }
-        LocalFree(argv);
-        return lockpeek::RunDiagnosticCli(paths);
     }
     std::wstring path;
     bool noDebug = false;
@@ -88,14 +65,12 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
     Mode mode = Mode::Invalid;
     if (argc == 1) mode = Mode::Tray;
     else if (argc == 2) {
-        const std::wstring arg = argv[1];
         if (arg == L"--startup") mode = Mode::Tray;
         else if (arg == L"--show") mode = Mode::Window;
         else if (arg == L"--register-menu") mode = Mode::Register;
         else if (arg == L"--unregister-menu") mode = Mode::Unregister;
         else if (!arg.empty() && !arg.starts_with(L"--")) { path = arg; mode = Mode::Window; }
     } else if (argc == 3) {
-        const std::wstring arg = argv[1];
         if (arg == L"--scan-worker" || arg == L"--scan-worker-no-debug") {
             mode = Mode::Worker; path = argv[2]; noDebug = arg == L"--scan-worker-no-debug";
         }
@@ -112,58 +87,58 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
         }
         else if (arg == L"--file" && argv[2][0]) { mode = Mode::Window; path = argv[2]; }
     }
-    if (argc == 6 && std::wstring_view(argv[1]) == L"--d3-preflight-worker" && argv[5][0]) {
+    if (argc == 6 && arg == L"--d3-preflight-worker" && argv[5][0]) {
         const std::wstring filename = argv[2], identity = argv[3], process = argv[4], image = argv[5];
         LocalFree(argv);
         return lockpeek::RunD3ReviewWorker(filename, identity, process, image);
     }
-    if (argc == 5 && std::wstring_view(argv[1]) == L"--d3-review-worker") {
+    if (argc == 5 && arg == L"--d3-review-worker") {
         const std::wstring filename = argv[2], identity = argv[3], process = argv[4];
         LocalFree(argv);
         return lockpeek::RunD3ReviewWorker(filename, identity, process);
     }
-    if (argc == 3 && (std::wstring_view(argv[1]) == L"--d4-retained-file-worker" ||
-        std::wstring_view(argv[1]) == L"--d4-elevated-retained-file-worker")) {
+    if (argc == 3 && (arg == L"--d4-retained-file-worker" ||
+        arg == L"--d4-elevated-retained-file-worker")) {
         const std::wstring identity = argv[2];
-        const bool elevated = std::wstring_view(argv[1]) == L"--d4-elevated-retained-file-worker";
+        const bool elevated = arg == L"--d4-elevated-retained-file-worker";
         LocalFree(argv);
         return lockpeek::RunD4RetainedFileWorker(identity, elevated);
     }
-    if (argc == 6 && (std::wstring_view(argv[1]) == L"--d4-preflight-worker" ||
-        std::wstring_view(argv[1]) == L"--d4-elevated-preflight-worker") && argv[5][0]) {
+    if (argc == 6 && (arg == L"--d4-preflight-worker" ||
+        arg == L"--d4-elevated-preflight-worker") && argv[5][0]) {
         const std::wstring filename = argv[2], identity = argv[3], process = argv[4], image = argv[5];
-        const bool elevated = std::wstring_view(argv[1]) == L"--d4-elevated-preflight-worker";
+        const bool elevated = arg == L"--d4-elevated-preflight-worker";
         LocalFree(argv);
         return lockpeek::RunD4PreflightWorker(filename, identity, process, image, {}, false, elevated);
     }
-    if (argc == 7 && (std::wstring_view(argv[1]) == L"--d4-pinned-preflight-worker" ||
-        std::wstring_view(argv[1]) == L"--d4-elevated-pinned-preflight-worker") &&
+    if (argc == 7 && (arg == L"--d4-pinned-preflight-worker" ||
+        arg == L"--d4-elevated-pinned-preflight-worker") &&
         argv[5][0] && argv[6][0]) {
         const std::wstring filename = argv[2], identity = argv[3], process = argv[4], image = argv[5], slot = argv[6];
-        const bool elevated = std::wstring_view(argv[1]) == L"--d4-elevated-pinned-preflight-worker";
+        const bool elevated = arg == L"--d4-elevated-pinned-preflight-worker";
         LocalFree(argv);
         return lockpeek::RunD4PreflightWorker(filename, identity, process, image, slot, true, elevated);
     }
-    if (argc == 4 && (std::wstring_view(argv[1]) == L"--d3-final-file-worker" ||
-        std::wstring_view(argv[1]) == L"--d4-elevated-final-file-worker")) {
+    if (argc == 4 && (arg == L"--d3-final-file-worker" ||
+        arg == L"--d4-elevated-final-file-worker")) {
         const std::wstring filename = argv[2], identity = argv[3];
-        const bool elevated = std::wstring_view(argv[1]) == L"--d4-elevated-final-file-worker";
+        const bool elevated = arg == L"--d4-elevated-final-file-worker";
         LocalFree(argv);
         return lockpeek::RunD3FinalFileWorker(filename, identity, elevated);
     }
-    if (argc == 3 && std::wstring_view(argv[1]) == L"--mapping-names-worker") {
+    if (argc == 3 && arg == L"--mapping-names-worker") {
         std::wstring encoded;
         try { encoded = argv[2]; }
         catch (...) { LocalFree(argv); return 5; }
         LocalFree(argv);
         return lockpeek::RunMappingNamesWorker(encoded);
     }
-    if (argc == 5 && std::wstring_view(argv[1]) == L"--mapping-worker") {
+    if (argc == 5 && arg == L"--mapping-worker") {
         const std::wstring filename = argv[2], identity = argv[3], deadline = argv[4];
         LocalFree(argv);
         return lockpeek::RunMappingWorker(filename, identity, deadline);
     }
-    if (argc == 4 && std::wstring(argv[1]) == L"--delete-probe-worker") {
+    if (argc == 4 && arg == L"--delete-probe-worker") {
         const std::wstring filename = argv[2], identity = argv[3];
         LocalFree(argv);
         return lockpeek::RunDeleteProbeWorker(filename, identity);

@@ -4,6 +4,17 @@
 #include <cwchar>
 
 namespace lockpeek {
+inline constexpr wchar_t kSettings[] = L"Software\\StanleyLl0yd\\LockPeek";
+
+class RegistryKey {
+public:
+    HKEY value = nullptr;
+    ~RegistryKey() { if (value) RegCloseKey(value); }
+    RegistryKey() = default;
+    RegistryKey(const RegistryKey&) = delete;
+    RegistryKey& operator=(const RegistryKey&) = delete;
+};
+
 // Serializes cooperating versions across sessions, not arbitrary HKCU writers.
 class IntegrationLock {
     HANDLE mutex_ = nullptr;

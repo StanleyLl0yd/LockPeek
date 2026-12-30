@@ -183,14 +183,6 @@ public:
     ScopedDebugPrivilege& operator=(const ScopedDebugPrivilege&) = delete;
 };
 
-std::wstring ModuleName() {
-    std::wstring s(32768, L'\0');
-    DWORD count = GetModuleFileNameW(nullptr, s.data(), static_cast<DWORD>(s.size()));
-    if (count == 0 || count >= s.size()) return {};
-    s.resize(count);
-    return s;
-}
-
 DWORD ToWin32(LONG status) {
     auto* ntdll = GetModuleHandleW(L"ntdll.dll");
     auto* f = ntdll ? reinterpret_cast<NtStatusToDos>(GetProcAddress(ntdll, "RtlNtStatusToDosError")) : nullptr;
@@ -475,6 +467,14 @@ std::wstring NormalizePath(const std::wstring& input) {
     absolute.resize(n);
     for (auto& ch : absolute) if (ch == L'/') ch = L'\\';
     return absolute;
+}
+
+std::wstring ModuleName() {
+    std::wstring s(32768, L'\0');
+    DWORD count = GetModuleFileNameW(nullptr, s.data(), static_cast<DWORD>(s.size()));
+    if (count == 0 || count >= s.size()) return {};
+    s.resize(count);
+    return s;
 }
 
 std::wstring QuoteArgument(const std::wstring& in) {

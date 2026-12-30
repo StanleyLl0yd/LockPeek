@@ -1481,23 +1481,8 @@ class App {
         settingsOpen_ = false;
     }
     bool LaunchDiagnosticWindow(const std::wstring& arguments) {
-        if (!Ordinary() || RequireOrdinaryToken() != ERROR_SUCCESS ||
-            d3Executing_ || d3Confirming_ || settingsOpen_) return false;
-        // Separate nonresident diagnostic window; no single-file action
-        // state, credentials or inheritable handles cross this boundary.
-        std::wstring exe(32768, L'\0');
-        const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-        if (!length || length >= exe.size()) return false;
-        exe.resize(length);
-        std::wstring command = QuoteArgument(exe) + arguments;
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
-                            nullptr, nullptr, &si, &pi)) return false;
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return true;
+        return Ordinary() && !d3Executing_ && !d3Confirming_ && !settingsOpen_ &&
+            LaunchDiagnosticProcess(arguments);
     }
     void DiagnosticWindowError() {
         settingsOpen_ = true;
